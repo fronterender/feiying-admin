@@ -239,6 +239,10 @@ function lmRenderResult(r) {
   const steps = Array.isArray(r.steps) ? r.steps : [];
   const submitted = Array.isArray(r.submitted) ? r.submitted : [];
   const cookies = Array.isArray(r.cookies) ? r.cookies : [];
+  const menus = Array.isArray(r.menus) ? r.menus : [];
+  const frames = Array.isArray(r.iframes) ? r.iframes : [];
+  const frame = r.frame && typeof r.frame === "object" ? r.frame : null;
+  const engine = r.engine === "browser" ? "无头浏览器" : (r.engine === "http" ? "HTTP 探测" : "");
 
   const stepRows = steps
     .map((s) => {
@@ -246,6 +250,10 @@ function lmRenderResult(r) {
       if (s.url) bits.push(escapeHtml(s.url));
       if (s.submitUrl && s.submitUrl !== s.url) bits.push("→ " + escapeHtml(s.submitUrl));
       if (s.status) bits.push(`HTTP ${s.status}`);
+      if (s.browser) bits.push(escapeHtml(s.browser));
+      if (s.frameUrl) bits.push(escapeHtml(s.frameUrl));
+      if (s.menuState) bits.push(escapeHtml(s.menuState));
+      if (s.reason) bits.push(escapeHtml(s.reason));
       if (s.ms !== undefined) bits.push(`${s.ms}ms`);
       return `<div class="lm-step"><span class="lm-dot"></span>
         <div class="lm-step-main"><b>${escapeHtml(s.step || "")}</b>
@@ -260,6 +268,42 @@ function lmRenderResult(r) {
     )
     .join("");
 
+  const menuChips = menus.map((m) => `<span class="lm-chip">${escapeHtml(m)}</span>`).join("");
+  const frameChips = frames
+    .map((f) => `<span class="lm-chip mono">${escapeHtml(f)}</span>`)
+    .join("");
+
+  const inputChips = frame && Array.isArray(frame.inputs)
+    ? frame.inputs
+        .map(
+          (i) =>
+            `<span class="lm-chip"><b>${escapeHtml(i.name || "(无名)")}</b>${i.ph ? " · " + escapeHtml(i.ph) : ""}</span>`
+        )
+        .join("")
+    : "";
+  const btnChips = frame && Array.isArray(frame.buttons)
+    ? frame.buttons.map((b) => `<span class="lm-chip">${escapeHtml(b)}</span>`).join("")
+    : "";
+
+  const shot = r.shot
+    ? `<div class="lm-sec-t">登录后页面截图<span class="lm-sec-x">点图片可放大</span></div>
+       <img class="lm-shot" src="${r.shot}" alt="登录后页面" onclick="this.classList.toggle('zoom')">`
+    : "";
+
+  const frameBlock = frame
+    ? `<div class="lm-sec-t">列表页（基础服务支持 iframe）</div>
+       <div class="lm-grid">
+         <div class="lm-kv"><span>地址</span><code>${escapeHtml(frame.url || "-")}</code></div>
+         <div class="lm-kv"><span>标题</span><code>${escapeHtml(frame.title || "-")}</code></div>
+       </div>
+       <div class="lm-sec-s">输入框</div>
+       <div class="lm-chips">${inputChips || `<span class="lm-empty">无</span>`}</div>
+       <div class="lm-sec-s">按钮</div>
+       <div class="lm-chips">${btnChips || `<span class="lm-empty">无</span>`}</div>
+       <div class="lm-sec-s">页面正文</div>
+       <pre class="lm-page">${escapeHtml(frame.text || "")}</pre>`
+    : "";
+
   box.innerHTML = `
     <div class="lm-banner ${ok ? "ok" : "bad"}">
       <span class="lm-banner-t">${ok ? "登录成功" : "登录失败"}</span>
@@ -268,8 +312,18 @@ function lmRenderResult(r) {
     </div>
     <div class="lm-grid">
       <div class="lm-kv"><span>最终地址</span><code>${escapeHtml(r.finalUrl || "-")}</code></div>
+      <div class="lm-kv"><span>页面标题</span><code>${escapeHtml(r.title || "-")}</code></div>
+      <div class="lm-kv"><span>执行方式</span><code>${escapeHtml(engine || "-")}</code></div>
       <div class="lm-kv"><span>会话 cookie</span><code>${cookies.length ? escapeHtml(cookies.join(", ")) : "无"}</code></div>
     </div>
+    ${shot}
+    <div class="lm-sec-t">页面上的菜单</div>
+    <div class="lm-chips">${menuChips || `<span class="lm-empty">没抓到可见菜单</span>`}</div>
+    <div class="lm-sec-t">页面里的 iframe</div>
+    <div class="lm-chips">${frameChips || `<span class="lm-empty">没有 iframe</span>`}</div>
+    ${frameBlock}
+    <div class="lm-sec-t">顶层页面正文</div>
+    <pre class="lm-page">${escapeHtml(r.pageText || "")}</pre>
     <div class="lm-sec-t">过程</div>
     <div class="lm-steps">${stepRows || `<div class="lm-empty">无步骤</div>`}</div>
     <div class="lm-sec-t">提交字段</div>

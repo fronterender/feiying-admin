@@ -16,7 +16,8 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::response::Html;
-use axum::{extract::Form, Json};
+use axum::extract::{Form, State};
+use axum::Json;
 use serde_json::{json, Value};
 
 use super::{FieldSpec, FieldType, ModuleContext, ModuleError, ModuleMeta, WorkModule};
@@ -474,6 +475,74 @@ pub struct TicketReq {
 /// 「服务单号」输入框字段名 → 按 EasyUI 分页参数提交 → 解析 rows[0]。
 /// 查单入口：默认走无头浏览器（真在页面上点）；机器上没有 Chrome/Edge 时
 /// 退回 HTTP 探测（直接找列表页的 datagrid 接口）。
+// ---------------------------------------------------------------- 执行登录（页面调试）
+
+/// `POST /api/modules/liman/run`：用无头浏览器真登录一次，并把登录后的页面内容
+/// （标题、地址、菜单、正文、列表页输入框、截图）一起返回，方便对着真实系统调。
+/// 本机没有 Chrome/Edge 时退回 HTTP 探测版，只是看不到页面内容。
+pub async fn run_api(
+    State(state): State<crate::state::AppState>,
+    Json(body): Json<Value>,
+) -> Json<ApiResponse<Value>> {
+    let s = |k: &str| {
+        body.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let url = s("url");
+    let account = s("account");
+    let password = body
+        .get("password")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let org_code = s("org_code");
+    let login_method = {
+        let m = s("login_method");
+        if m.is_empty() { "lm".to_string() } else { m }
+    };
+
+    if url.is_empty() || account.is_empty() || password.is_empty() {
+        return ApiResponse::fail("登录地址、LM 账号、密码都不能为空");
+    }
+
+    let login_url = normalize_url(&url);
+    match crate::modules::liman_browser::login_probe(&login_url, &account, &password, &org_code)
+        .await
+    {
+        Ok(v) => ApiResponse::ok(v),
+        Err(e) => {
+            if !e.contains("没找到 Chrome") {
+                return ApiResponse::ok(json!({
+                    "ok": false,
+                    "engine": "browser",
+                    "stage": "browser",
+                    "message": e,
+                    "steps": [],
+                }));
+            }
+            let req = LoginReq {
+                url: login_url,
+                account,
+                password,
+                org_code,
+                login_method,
+            };
+            let mut v = login(&state.http, req).await;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("engine".into(), json!("http"));
+                obj.insert(
+                    "engineNote".into(),
+                    json!("本机没装 Chrome/Edge，已退回 HTTP 探测；装浏览器后能看到页面内容"),
+                );
+            }
+            ApiResponse::ok(v)
+        }
+    }
+}
+
 pub async fn ticket(http: &reqwest::Client, req: TicketReq) -> Value {
     if req.service_no.trim().is_empty() {
         return json!({

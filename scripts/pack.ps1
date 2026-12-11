@@ -166,6 +166,9 @@ else {
     $lines += "数据写在 exe 同目录的 .platform_data\\，请放在有写权限的目录（不要放 C:\\Program Files）。"
 }
 $lines += ""
+$lines += "端口被占用时（比如之前启动的还没退出）：程序不会自己动手，会列出占用进程让你选"
+$lines += "  [1] 结束它并接管 8899   [2] 改用下一个空闲端口   [3] 退出（30 秒不选自动退出）"
+$lines += ""
 $lines += "未包含的模块在界面上不会出现，对应接口返回 404。"
 $readme = Join-Path $Out "README.txt"
 [System.IO.File]::WriteAllText($readme, ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))

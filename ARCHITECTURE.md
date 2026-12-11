@@ -1194,25 +1194,33 @@ liman_login(url, account, password, org_code?, login_method?)   # login_method: 
 
 实测：`GDGJ-1-3` → `7EFF0921010101010101FED1EF`、`GDGJ-1-1` → `7EFF0603000001FEF7EF`、`GDGJ-2-7-2` → `7EFF072102070207FEC7EF`；`GDGJ-0-5` 被拦下并提示「指令格式不对，写成 GDGJ-曲目-次数」。
 
-## 端口占用：旧实例接管（v4.23）
+## 端口占用：交给用户决定（v4.25）
 
-双击 exe 时 8899 上常常还挂着上一次启动的实例。旧逻辑在端口被占时只会「把浏览器指向已有服务然后自己退出」，
-一旦那个旧实例是从别处（比如压缩包临时目录）跑起来的、旁边没有 `frontend/`，用户看到的就是
-`127.0.0.1:8899` 的 **HTTP ERROR 404**，而新解压目录里的 `frontend/` 明明在。
+双击 exe 时 8899 上常常还挂着上一次启动的实例。**程序不再自己动手**：不自动结束、也不自动换端口，
+先在窗口里列出占用者，给三个选择，等用户按。
 
-现在的启动流程（`src/main.rs` bind 失败分支）：
+```
+⚠️  端口 8899 已被占用，没有自动处理，请你决定怎么走。
+   占用进程：D:\Temp\platform.exe  (pid 1234)
+   判断：是本程序之前启动、还没退出的实例
+   [1] 结束这个进程，接管 8899（只结束进程，不删文件）
+   [2] 不结束它，改用下一个空闲端口启动
+   [3] 退出，我自己处理
+30 秒内不选就退出。请输入 1 / 2 / 3：
+```
 
-1. `GET /api/ping` 判活；新版本 `ping` 返回 `{ok, app:"platform", version, pid}`。
-2. 对面是本程序（`data.app == "platform"`，或退回进程名判断）→ 用 `taskkill /PID <pid> /F`（Windows）/ `kill -9`（macOS、Linux）结束它，
-   然后最多等 6 秒重新 bind，由当前这份代码接管 8899。
-3. 对面是别的程序 → 不再占用用户视线，直接往后退：8899 → 8900 → … → 8909 找可用端口，
-   窗口首行打印「✅ 本地服务已启动: http://127.0.0.1:<真实端口>」，浏览器打开真实端口。
-4. 跨平台定位进程：Windows 用 `netstat -ano -p tcp` 取 PID、`tasklist` / PowerShell 取进程名、`taskkill` 结束；
-   macOS / Linux 用 `lsof` 取 PID、`ps -o comm=` 取进程名。全部走 `resolve_cmd`（绝对路径优先），
-   因为双击启动时 PATH 可能很干净，直接 `Command::new("kill")` 会 `No such file or directory`。
+- 判活靠 `GET /api/ping` 回来的 `{app:"platform", pid}`；老版本没这个字段时退回进程名比较。
+- 选 1 → `taskkill /PID /F`（Windows）或 `kill -9`，最多等 6 秒重新 bind，接管原端口；
+  结束失败会打印原因并提示去任务管理器处理 pid。
+- 选 2 → 8899 → 8900 → … → 8909 找空端口，窗口打印「✅ 本地服务已启动: http://127.0.0.1:<真实端口>」。
+- 不选 / 回车 / 超时 → 直接退出，不打开浏览器、不残留进程。等待秒数可用 `PLATFORM_CONFLICT_WAIT` 调，默认 30。
+- stdin 不是终端（服务化/重定向运行）时按「退出」处理，避免卡住无人值守的进程。
+- 跨平台定位进程：Windows 用 `netstat -ano -p tcp` + `tasklist` / PowerShell + `taskkill`；
+  macOS / Linux 用 `lsof` + `ps -o comm=`。全部走 `resolve_cmd`（绝对路径优先）——
+  双击启动时 PATH 很干净，直接 `Command::new("kill")` 会 `No such file or directory`。
 
-实测（macOS）：同端口起第二个实例 → 打印「端口 8899 上是本程序的旧实例（pid 19668），先结束它…」，旧进程被杀、新进程接管 8899；
-用 python 的 `http.server` 占住 8895 → 打印「端口 8895 被 Python 占用，换端口启动」，自动落到 8896，且没有误杀。
+实测（pty 模拟真终端）：按 1 → 旧 pid 被杀、新实例接管 8896；按 2 → 旧实例不动、新实例起在 8897；
+不选 → 打印「等太久了，退出」，退出码 0，原实例继续服务。
 
 ## 发布产物：默认单文件 exe（v4.24）
 
@@ -1227,4 +1235,25 @@ liman_login(url, account, password, org_code?, login_method?)   # login_method: 
   只有 release 才真正内嵌。所以验证单文件必须用 `--release`，debug 版把 `frontend/` 移走会 404（这是预期，不是 bug）。
 - 实测（release，light,liman,embed-frontend）：把 exe 单拷到空目录、同时移走源码 `frontend/`，启动日志打印
   「📦 前端目录: 已编进二进制（内嵌）」，首页 4441 字节、`/css/base.css` 200 正常返回；macOS aarch64 体积 5.8 MB。
+
+## 理文提单「开始登录」：登录 + 抓页面内容（v4.26）
+
+`POST /api/modules/liman/run` 之前只在注释里写过、**路由没注册**，所以点「开始登录」其实打不到后端。
+现在补上了，并且走无头浏览器真实登录：
+
+1. `liman_browser::login_probe()`：开 headless Chrome/Edge → 打开登录地址 → 填账号密码（`loginMethod=false` 即 LM 账号）→ 点登录。
+2. 等进系统（菜单出现「IT服务支持」或出现 `BasicServiceSupports` 的 iframe），再顺手点进「IT服务支持 → 基础服务支持」。
+3. 抓两份快照返回：顶层页面（`finalUrl` / `title` / `pageText` / `menus` / `iframes`）和列表页 iframe
+   （`frame.url` / `frame.title` / `frame.text` / `frame.inputs` / `frame.buttons`），外加 `shot`（PNG 的 data URL）、
+   `steps`（每步耗时）、`submitted`（提交字段，密码只写「已提交」）、`cookies`（`document.cookie` 的键名）。
+4. 登录失败也照样抓当前页面 + 截图返回，能直接看出卡在哪个画面（比如「账号或密码错误」的提示）。
+5. 本机没有 Chrome/Edge 时退回 HTTP 探测版（`engine: "http"`），只是看不到页面内容。
+
+前端「执行结果」卡片按这个结构渲染：横幅、地址/标题/执行方式/cookie、可点放大的截图、菜单 chips、
+iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、过程步骤、提交字段。
+
+实测（示例系统）：点「开始登录」2.9s 返回「登录成功，已进入 IT服务支持 / 基础服务支持」，
+抓到菜单 `IT服务支持 / 基础服务支持`、iframe 的 `serviceNo` 输入框与「查询」按钮；
+接着点「查询」，`LMIT2026120001` → 返回 1 条，字段为服务单号 / 标题 / 状态 / 申请人。
+截图：`shots/liman-debug-login-ticket.png`。
 

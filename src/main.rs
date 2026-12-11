@@ -140,14 +140,14 @@ async fn main() {
     crate::modules::blessing::spawn_refresh_loop(state.http.clone());
     let app = http::router(state);
 
-    // 3. 拿端口：被旧实例占着就结束它；被别的程序占着就往后挪，绝不把用户送到别人的页面上。
+    // 3. 拿端口：被占用时不擅自处理 —— 打印占用者信息，交给用户决定
+    //    （结束旧进程、换端口、还是自己动手）。
     let listener = loop {
         let addr = format!("{host}:{actual_port}");
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(l) => break l,
             Err(e) => {
                 let probe = format!("http://127.0.0.1:{actual_port}/api/ping");
-                let mut alive = false;
                 let mut same_app_pid: Option<u32> = None;
                 if let Ok(resp) = reqwest::Client::new()
                     .get(&probe)
@@ -156,7 +156,6 @@ async fn main() {
                     .await
                 {
                     if resp.status().is_success() {
-                        alive = true;
                         if let Ok(v) = resp.json::<serde_json::Value>().await {
                             if v["data"]["app"] == "platform" {
                                 same_app_pid = v["data"]["pid"].as_u64().map(|x| x as u32);
@@ -166,73 +165,47 @@ async fn main() {
                 }
                 let pid = same_app_pid.or_else(|| listener_pid(actual_port));
                 let exe = pid.and_then(process_exe);
-                // 对面是不是同一个程序：优先看 /api/ping 回里的 app 标识（跨平台可靠），
-                // 老版本没有这个字段时退回进程名比较。
                 let same_app =
                     same_app_pid.is_some() || exe.as_deref().map(is_same_program).unwrap_or(false);
 
-                if same_app {
-                    match pid {
-                        Some(pid) => {
-                            println!(
-                                "端口 {actual_port} 上是本程序的旧实例（pid {pid}），先结束它，再由当前这份代码接管…"
-                            );
-                            let kill_err = kill_pid(pid);
-                            if !kill_err.is_empty() {
-                                println!("结束旧实例失败：{kill_err}");
+                match ask_port_conflict(actual_port, pid, exe.clone(), same_app, &e.to_string()) {
+                    PortChoice::Kill => {
+                        let Some(pid) = pid else {
+                            println!("拿不到占用进程的 pid，没法结束它；改用端口启动。");
+                            if !move_port(&host, &mut actual_port).await {
+                                std::process::exit(1);
                             }
-                            let mut freed = false;
-                            for _ in 0..40 {
-                                tokio::time::sleep(Duration::from_millis(150)).await;
-                                if tokio::net::TcpListener::bind(&addr).await.is_ok() {
-                                    freed = true;
-                                    break;
-                                }
-                            }
-                            if freed {
-                                continue;
-                            }
-                            eprintln!("旧实例结束失败，端口 {actual_port} 仍被占用：{e}");
+                            continue;
+                        };
+                        let kill_err = kill_pid(pid);
+                        if !kill_err.is_empty() {
+                            println!("结束失败：{kill_err}");
+                            println!("可以自己到任务管理器结束 pid {pid}，或改用端口启动。");
                         }
-                        None => {
-                            println!("端口 {actual_port} 上是本程序的旧实例，但拿不到进程号，只能换端口");
-                        }
-                    }
-                } else {
-                    match (pid, exe) {
-                        (Some(pid), Some(exe)) => {
-                            println!("端口 {actual_port} 被 {exe}（pid {pid}）占用，换端口启动");
-                        }
-                        (Some(pid), None) => {
-                            println!("端口 {actual_port} 被 pid {pid} 占用，换端口启动");
-                        }
-                        (None, _) => {
-                            if alive {
-                                println!("端口 {actual_port} 被别的程序占用，换端口启动");
-                            } else {
-                                eprintln!("端口 {actual_port} 不能用：{e}");
+                        let mut freed = false;
+                        for _ in 0..40 {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            if tokio::net::TcpListener::bind(&addr).await.is_ok() {
+                                freed = true;
+                                break;
                             }
                         }
+                        if freed {
+                            continue;
+                        }
+                        println!("端口 {actual_port} 仍然被占着，改用端口启动。");
+                        if !move_port(&host, &mut actual_port).await {
+                            std::process::exit(1);
+                        }
                     }
-                }
-
-                // 往后找可用端口
-                let mut next = None;
-                for p in (actual_port + 1)..=(actual_port + 10) {
-                    if let Ok(l) = tokio::net::TcpListener::bind(format!("{host}:{p}")).await {
-                        actual_port = p;
-                        next = Some(l);
-                        break;
+                    PortChoice::MovePort => {
+                        if !move_port(&host, &mut actual_port).await {
+                            std::process::exit(1);
+                        }
                     }
-                }
-                match next {
-                    Some(l) => {
-                        println!("已改用端口 {actual_port}");
-                        break l;
-                    }
-                    None => {
-                        eprintln!("{port}–{} 都被占用，服务起不来", port + 10);
-                        std::process::exit(1);
+                    PortChoice::Exit => {
+                        println!("已退出，没有启动服务。");
+                        std::process::exit(0);
                     }
                 }
             }
@@ -300,6 +273,90 @@ fn resolve_cmd(cands: &[String]) -> String {
 fn win_sys(sub: &str) -> String {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     format!("{root}\\System32\\{sub}")
+}
+
+/// 端口冲突时用户的三个选择。
+enum PortChoice {
+    Kill,
+    MovePort,
+    Exit,
+}
+
+/// 端口被占用时问用户怎么办。没有可交互的控制台就直接退出，绝不自作主张。
+fn ask_port_conflict(
+    port: u16,
+    pid: Option<u32>,
+    exe: Option<String>,
+    same_app: bool,
+    bind_err: &str,
+) -> PortChoice {
+    use std::io::IsTerminal;
+
+    println!();
+    println!("⚠️  端口 {port} 已被占用，没有自动处理，请你决定怎么走。");
+    println!();
+    match (&pid, &exe) {
+        (Some(p), Some(x)) => println!("   占用进程：{x}  (pid {p})"),
+        (Some(p), None) => println!("   占用进程：pid {p}"),
+        _ => println!("   占用进程：查不到（{bind_err}）"),
+    }
+    if same_app {
+        println!("   判断：是本程序之前启动、还没退出的实例");
+        println!("   常见原因：双击过两次，或上次的窗口关了但进程还在后台");
+    } else if pid.is_some() {
+        println!("   判断：不是本程序，结束它可能影响别的软件");
+    }
+    println!();
+    println!("   [1] 结束这个进程，接管 {port}（只结束进程，不删文件）");
+    println!("   [2] 不结束它，改用下一个空闲端口启动");
+    println!("   [3] 退出，我自己处理");
+    println!();
+    println!("   自己处理：任务管理器 → 详细信息 → 找 platform.exe → 结束任务");
+    println!();
+
+    if !std::io::stdin().is_terminal() {
+        println!("当前没有可交互的控制台，按「退出」处理。");
+        return PortChoice::Exit;
+    }
+
+    // 等待秒数可用 PLATFORM_CONFLICT_WAIT 调（测试时用得上），默认 30 秒
+    let wait: u64 = std::env::var("PLATFORM_CONFLICT_WAIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    println!("{wait} 秒内不选就退出。请输入 1 / 2 / 3：");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    match rx.recv_timeout(Duration::from_secs(wait)) {
+        Ok(line) => match line.trim() {
+            "1" => PortChoice::Kill,
+            "2" => PortChoice::MovePort,
+            _ => PortChoice::Exit,
+        },
+        Err(_) => {
+            println!("等太久了，退出。");
+            PortChoice::Exit
+        }
+    }
+}
+
+/// 往后找一个空闲端口（最多试 10 个），成功后更新 actual_port。
+async fn move_port(host: &str, actual_port: &mut u16) -> bool {
+    let start = *actual_port;
+    for p in (start + 1)..=(start + 10) {
+        if tokio::net::TcpListener::bind(format!("{host}:{p}")).await.is_ok() {
+            *actual_port = p;
+            println!("改用端口 {p}");
+            return true;
+        }
+    }
+    eprintln!("{start}–{} 都被占用，服务起不来", start + 10);
+    false
 }
 
 /// 谁在监听这个端口：Windows 用 netstat，macOS / Linux 用 lsof。

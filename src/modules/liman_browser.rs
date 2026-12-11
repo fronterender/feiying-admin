@@ -355,6 +355,277 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// 只登录、不查单：登录成功后顺手点进「IT服务支持 → 基础服务支持」，
+/// 把页面内容抓回来（标题、地址、菜单、正文、iframe、输入框、截图）。
+/// 给「开始登录」按钮做调试用 —— 用户要能看见系统里到底拿到了什么。
+pub async fn login_probe(
+    login_url: &str,
+    account: &str,
+    password: &str,
+    org_code: &str,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let br = Browser::launch()?;
+    let exe = br.exe_name();
+    let mut cdp = Cdp::attach(br.port).await?;
+    cdp.call("Page.enable", json!({})).await?;
+    cdp.call("Runtime.enable", json!({})).await?;
+
+    let mut steps: Vec<Value> = vec![json!({
+        "step": "启动无头浏览器",
+        "browser": exe,
+        "ms": t0.elapsed().as_millis() as u64,
+    })];
+
+    // 1. 登录页
+    cdp.call("Page.navigate", json!({ "url": login_url }))
+        .await?;
+    let _ = wait_for(
+        &mut cdp,
+        None,
+        "document.readyState === 'complete' ? 'ready' : ''",
+        Duration::from_secs(20),
+    )
+    .await;
+    steps.push(json!({
+        "step": "打开登录页",
+        "url": login_url,
+        "title": cdp.eval("document.title").await.unwrap_or(Value::Null),
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+
+    // 2. 填表提交（与查单流程用同一套选择器）
+    let login_js = format!(
+        r#"(function(){{
+  const acc = {acc}, pwd = {pwd}, org = {org};
+  const q = (s) => document.querySelector(s);
+  const pw = q('input[type=password]');
+  if (!pw) return {{ ok: false, reason: '页面上没有密码框' }};
+  const setv = (el, v) => {{
+    el.focus(); el.value = v;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }};
+  let user = q('input[name*=user i]') || q('input[id*=user i]')
+          || q('input[name*=account i]') || q('input[id*=account i]');
+  if (!user) {{
+    user = [...document.querySelectorAll('input')].find(i =>
+      (i.type === 'text' || i.type === 'tel' || i.type === '') && !/org|code/i.test(i.name || i.id || ''));
+  }}
+  if (user) setv(user, acc);
+  setv(pw, pwd);
+  if (org) {{ const o = q('input[name*=org i]') || q('input[id*=org i]'); if (o) setv(o, org); }}
+  const radios = [...document.querySelectorAll('input[name=loginMethod]')];
+  if (radios.length) {{
+    const lm = radios.find(r => r.value === 'false') || radios[radios.length - 1];
+    lm.click();
+  }}
+  const btn = [...document.querySelectorAll('button,input[type=submit],a')]
+    .find(b => b.offsetParent !== null && /^(登录|登陆|提交|立即登录)$/.test((b.innerText || b.value || '').trim()));
+  if (btn) {{ btn.click(); return {{ ok: true, via: 'button', user: !!user }}; }}
+  if (pw.form) {{ pw.form.submit(); return {{ ok: true, via: 'form', user: !!user }}; }}
+  return {{ ok: false, reason: '没找到登录按钮' }};
+}})()"#,
+        acc = js_str(account),
+        pwd = js_str(password),
+        org = js_str(org_code)
+    );
+    let submitted = cdp.eval(&login_js).await?;
+    let sub_ok = submitted
+        .get("ok")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    steps.push(json!({
+        "step": "填入账号密码并提交",
+        "ok": sub_ok,
+        "via": submitted.get("via").cloned().unwrap_or(Value::Null),
+        "reason": submitted.get("reason").cloned().unwrap_or(Value::Null),
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+    if !sub_ok {
+        return Ok(json!({
+            "ok": false, "engine": "browser", "stage": "login-form",
+            "message": submitted
+                .get("reason")
+                .and_then(|x| x.as_str())
+                .unwrap_or("登录表单没提交成功"),
+            "steps": steps,
+            "elapsedMs": t0.elapsed().as_millis() as u64,
+        }));
+    }
+
+    // 3. 等进系统
+    let home_js = r#"(() => {
+  const pw = document.querySelector('input[type=password]');
+  const txt = (document.body && document.body.innerText) || '';
+  const menu = /基础服务支持|IT服务支持/.test(txt);
+  const frame = [...document.querySelectorAll('iframe')].some(f => /BasicServiceSupports/i.test(f.src || f.getAttribute('src') || ''));
+  if (frame || menu) return 'home';
+  if (pw) return 'login';
+  return 'pending';
+})()"#;
+    let mut state = String::new();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        state = cdp
+            .eval(home_js)
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        if state == "home" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let login_ok = state == "home";
+    steps.push(json!({
+        "step": "登录结果",
+        "ok": login_ok,
+        "url": cdp.eval("location.href").await.unwrap_or(Value::Null),
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+    if !login_ok {
+        // 登录没成也把当前页面抓回去，用户能看到卡在哪个画面（比如错误提示）
+        let shot = cdp.screenshot().await;
+        let snap = cdp.eval(SNAP_TOP_JS).await.unwrap_or(Value::Null);
+        return Ok(json!({
+            "ok": false, "engine": "browser", "stage": "login",
+            "message": if state == "login" { "账号或密码没通过，页面还停在登录页" }
+                       else { "登录后没看到系统首页（菜单里没有 IT服务支持）" },
+            "finalUrl": snap.get("url").cloned().unwrap_or(Value::Null),
+            "title": snap.get("title").cloned().unwrap_or(Value::Null),
+            "pageText": snap.get("text").cloned().unwrap_or(Value::Null),
+            "menus": snap.get("menus").cloned().unwrap_or(Value::Null),
+            "iframes": snap.get("frames").cloned().unwrap_or(Value::Null),
+            "shot": shot.map(|b| format!("data:image/png;base64,{b}")).unwrap_or_default(),
+            "steps": steps,
+            "elapsedMs": t0.elapsed().as_millis() as u64,
+        }));
+    }
+
+    // 4. 顺手进「基础服务支持」（点不到不影响登录成功判定，只是页面停在首页）
+    let menu_js = r#"(() => {
+  const has = [...document.querySelectorAll('iframe')].some(f => /BasicServiceSupports/i.test(f.src || f.getAttribute('src') || ''));
+  if (has) return 'frame-ready';
+  const norm = (s) => (s || '').replace(/\s+/g, '');
+  const all = [...document.querySelectorAll('div,span,a,li')].filter(el => el.offsetParent !== null);
+  const sub = all.filter(el => norm(el.innerText) === '基础服务支持');
+  if (sub.length) { sub[sub.length - 1].click(); return 'clicked-sub'; }
+  const top = all.filter(el => norm(el.innerText) === 'IT服务支持');
+  if (top.length) { top[top.length - 1].click(); return 'clicked-top'; }
+  return 'not-found';
+})()"#;
+    let mut menu_state = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        menu_state = cdp
+            .eval(menu_js)
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        if menu_state == "frame-ready" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let frame = cdp.find_frame("BasicServiceSupports").await?;
+    let frame_url = frame.as_ref().map(|f| f.1.clone()).unwrap_or_default();
+    steps.push(json!({
+        "step": "进入 IT服务支持 / 基础服务支持",
+        "ok": frame.is_some(),
+        "menuState": menu_state,
+        "frameUrl": frame_url,
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+
+    // 5. 抓页面内容
+    let snap = cdp.eval(SNAP_TOP_JS).await.unwrap_or(Value::Null);
+    let mut frame_snap = Value::Null;
+    if let Some((frame_id, _)) = frame {
+        if let Ok(ctx) = cdp.world(&frame_id).await {
+            let _ = wait_for(
+                &mut cdp,
+                Some(ctx),
+                "document.readyState === 'complete' ? 'ready' : ''",
+                Duration::from_secs(15),
+            )
+            .await;
+            frame_snap = cdp.eval_in(SNAP_FRAME_JS, Some(ctx)).await.unwrap_or(Value::Null);
+        }
+    }
+    let shot = cdp.screenshot().await;
+    let cookies = cdp.eval("document.cookie").await.unwrap_or(Value::Null);
+
+    Ok(json!({
+        "ok": true,
+        "engine": "browser",
+        "cookies": cookies.as_str()
+            .map(|c| c.split(';').map(|x| x.trim().split('=').next().unwrap_or("").to_string())
+                     .filter(|x| !x.is_empty()).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        // 提交了哪些字段：账号和登录方式照实说，密码只写「已提交」不落值
+        "submitted": [
+            {"field": "username", "value": account},
+            {"field": "password", "value": "已提交"},
+            {"field": "loginMethod", "value": "LM 账号(false)"},
+        ],
+        "stage": if frame_snap.is_null() { "home" } else { "basic" },
+        "message": if frame_snap.is_null() {
+            "登录成功（没自动点进基础服务支持，页面停在首页）"
+        } else {
+            "登录成功，已进入 IT服务支持 / 基础服务支持"
+        },
+        "finalUrl": snap.get("url").cloned().unwrap_or(Value::Null),
+        "title": snap.get("title").cloned().unwrap_or(Value::Null),
+        "pageText": snap.get("text").cloned().unwrap_or(Value::Null),
+        "menus": snap.get("menus").cloned().unwrap_or(Value::Null),
+        "iframes": snap.get("frames").cloned().unwrap_or(Value::Null),
+        "frame": frame_snap,
+        "shot": shot.map(|b| format!("data:image/png;base64,{b}")).unwrap_or_default(),
+        "steps": steps,
+        "elapsedMs": t0.elapsed().as_millis() as u64,
+    }))
+}
+
+/// 顶层页面快照：地址、标题、正文（截断）、可见菜单、iframe 列表。
+const SNAP_TOP_JS: &str = r#"(() => {
+  const clean = (s) => (s || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  const text = clean(document.body ? document.body.innerText : '');
+  const items = [...document.querySelectorAll('li,a,span,div')]
+    .filter(el => el.offsetParent !== null && el.children.length === 0)
+    .map(el => clean(el.innerText))
+    .filter(t => t && t.length <= 20);
+  return {
+    url: location.href,
+    title: document.title,
+    text: text.slice(0, 4000),
+    menus: [...new Set(items)].slice(0, 40),
+    frames: [...document.querySelectorAll('iframe')].map(f => f.src || f.getAttribute('src') || '')
+  };
+})()"#;
+
+/// iframe（基础服务支持列表页）快照：标题、正文、可填写的输入框、按钮。
+const SNAP_FRAME_JS: &str = r#"(() => {
+  const clean = (s) => (s || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  const text = clean(document.body ? document.body.innerText : '');
+  const inputs = [...document.querySelectorAll('input')]
+    .filter(i => i.offsetParent !== null)
+    .map(i => ({ name: i.name || i.id || '', type: i.type || 'text', ph: i.placeholder || '' }));
+  const btns = [...document.querySelectorAll('a,button,input[type=button]')]
+    .filter(b => b.offsetParent !== null)
+    .map(b => clean(b.innerText || b.value || ''))
+    .filter(t => t && t.length <= 8);
+  return {
+    url: location.href,
+    title: document.title,
+    text: text.slice(0, 4000),
+    inputs: inputs.slice(0, 20),
+    buttons: [...new Set(btns)].slice(0, 20)
+  };
+})()"#;
+
 /// 主流程：登录 → 进「基础服务支持」→ 输单号 → 查询 → 取第一条。
 pub async fn run(
     login_url: &str,
