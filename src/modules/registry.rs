@@ -1,0 +1,118 @@
+//! 模块注册表：启动时静态注册，新模块在此追加一行即可。
+//!
+//! 每个模块由同名 cargo feature 控制（见 Cargo.toml）。打包时用
+//! `--no-default-features --features light` 这类参数，只有被选中的模块会
+//! 出现在模块广场里，其余模块的路由也不挂载。
+#[cfg(feature = "ai_usage")]
+use super::ai_usage::AiUsageModule;
+#[cfg(feature = "audit_app")]
+use super::audit_app::AuditAppModule;
+#[cfg(feature = "blessing")]
+use super::blessing::BlessingModule;
+#[cfg(feature = "file_view")]
+use super::file_view::FileViewModule;
+#[cfg(feature = "light")]
+use super::light::LightModule;
+#[cfg(feature = "logs")]
+use super::logs::LogModule;
+#[cfg(feature = "stubs")]
+use super::stub::{meta as stub_meta, StubModule};
+use super::WorkModule;
+
+pub struct Registry {
+    modules: Vec<Box<dyn WorkModule>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        #[allow(unused_mut)]
+        let mut modules: Vec<Box<dyn WorkModule>> = Vec::new();
+
+        // 真实接入：应用审计
+        #[cfg(feature = "audit_app")]
+        modules.push(Box::new(AuditAppModule::new()));
+
+        // 真实接入：文件查看（默认已开通）
+        #[cfg(feature = "file_view")]
+        modules.push(Box::new(FileViewModule::new()));
+
+        // 真实接入：祝福卡片（默认已开通）
+        #[cfg(feature = "blessing")]
+        modules.push(Box::new(BlessingModule::new()));
+
+        // 真实接入：AI 用量查询（默认已开通）
+        #[cfg(feature = "ai_usage")]
+        modules.push(Box::new(AiUsageModule::new()));
+
+        // 真实接入：飞书灯控（默认已开通）
+        #[cfg(feature = "light")]
+        modules.push(Box::new(LightModule::new()));
+
+        // 占位：可开通模块
+        #[cfg(feature = "stubs")]
+        {
+            modules.push(Box::new(StubModule::new(stub_meta(
+                "report",
+                "数据报表",
+                "Data Report",
+                "多维度统计与可视化报表，支持导出经营数据。",
+                "chart",
+                "purple",
+                Some("数据分析"),
+                None,
+                None,
+                None,
+            ))));
+            modules.push(Box::new(StubModule::new(stub_meta(
+                "permission",
+                "权限管理",
+                "Permission",
+                "管理成员角色与访问权限，保障账号与数据安全。",
+                "lock",
+                "cyan",
+                Some("账户安全"),
+                None,
+                None,
+                None,
+            ))));
+            modules.push(Box::new(StubModule::new(stub_meta(
+                "notify",
+                "消息通知",
+                "Notification",
+                "配置告警通知渠道，异常情况第一时间触达。",
+                "bell",
+                "pink",
+                Some("运维告警"),
+                None,
+                None,
+                None,
+            ))));
+            modules.push(Box::new(StubModule::new(stub_meta(
+                "debugger",
+                "接口调试",
+                "API Debugger",
+                "在线测试平台开放接口，查看请求与响应详情。",
+                "code",
+                "green",
+                Some("开发工具"),
+                None,
+                None,
+                None,
+            ))));
+        }
+
+        // 真实接入：日志检索（长连接事件留痕）
+        #[cfg(feature = "logs")]
+        modules.push(Box::new(LogModule::new()));
+
+        Self { modules }
+    }
+
+    pub fn list(&self) -> &[Box<dyn WorkModule>] {
+        &self.modules
+    }
+
+    pub fn get(&self, key: &str) -> Option<&dyn WorkModule> {
+        self.modules.iter().find(|m| m.meta().key == key).map(|m| m.as_ref())
+    }
+}

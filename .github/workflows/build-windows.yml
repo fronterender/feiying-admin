@@ -1,0 +1,47 @@
+name: Build Rust Windows EXE
+
+on:
+  push:
+    branches: [ "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. 检出代码
+        uses: actions/checkout@v4
+
+      - name: 2. 安装 Rust 工具链 (指定 MSVC 目标)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: 3. 执行自定义打包脚本
+        run: |
+          .\scripts\pack.ps1 light -Single
+
+        env:
+          # 静态链接运行库，确保打出来的 exe 在任何 Win10 免安装直接跑
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          # 防止脚本内部有阻塞（如 pause 或交互提示）
+          CI: true 
+
+      - name: 4. 准备上传目录
+        run: |
+          mkdir upload
+          
+          # 从你指定的路径复制整个文件夹的内容到 upload 目录
+          # -Recurse 表示递归复制文件夹，-Force 表示覆盖已有文件（防报错）
+          cp -r dist\platform-light\* upload\ -Force
+          
+          # 如果你不仅需要那一个文件夹，之前默认的 target 产物也怕漏，可以保留这两行作为兜底：
+          cp target/x86_64-pc-windows-msvc/release/*.exe upload/ -ErrorAction SilentlyContinue
+          cp target/release/*.exe upload/ -ErrorAction SilentlyContinue
+          
+      - name: 5. 上传生成的产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: feiyin-platform-windows
+          path: upload/

@@ -1,0 +1,757 @@
+/* =========================================================
+   工具：MCP 连接测试 + 妙搭数据库 + MCP 转发
+   - 侧栏「工具」入口，页面内三个子页
+   - MCP 测试：发一次 initialize，读服务名 / 版本 / 协议
+   - 妙搭：连接配置 + 真实测试连接
+   - MCP 转发：平台暴露 /api/mcp，把 JSON-RPC 转给上游
+   ========================================================= */
+
+const TOOLS_TAB = "mcp";
+let TOOL_CONNS = [];
+let TOOL_EDIT_ID = "";
+
+function toolsTop(tab) {
+  document.getElementById("main-top").innerHTML = `
+    <div class="crumb">
+      <span class="link" onclick="switchSquare()">工作台</span>
+      <span class="sep">›</span>
+      <span class="current">工具</span>
+    </div>
+    <div class="top-actions"></div>`;
+  document.getElementById("title-page").innerText = "工具";
+}
+
+function openTools(tab) {
+  view = "tools";
+  currentModule = null;
+  const content = document.getElementById("content");
+  content.classList.remove("audit-mode");
+  content.classList.remove("log-mode");
+  content.classList.remove("authz-mode");
+  if (typeof navSetPath === "function") navSetPath("tools", tab ? { tab } : undefined);
+  renderSideNav();
+  toolsTop(tab);
+  content.innerHTML = `
+    <div class="tools-page">
+      <div class="tools-tabs">
+        <button class="log-tab active" id="tool-tab-mcp" onclick="toolsTab('mcp')">MCP 连接测试</button>
+        <button class="log-tab" id="tool-tab-miaoda" onclick="toolsTab('miaoda')">妙搭数据库</button>
+        <button class="log-tab" id="tool-tab-proxy" onclick="toolsTab('proxy')">MCP 转发</button>
+        <button class="log-tab" id="tool-tab-test" onclick="toolsTab('test')">测试 MCP</button>
+      </div>
+
+      <div id="tool-panel-mcp">
+        <div class="log-card tools-card">
+          <div class="tools-form">
+            <label class="tool-field tool-field-wide">
+              <span>MCP 服务地址</span>
+              <input id="mcp-url" placeholder="https://example.com/mcp（streamable HTTP 端点）" />
+            </label>
+            <div class="tool-field tool-field-wide">
+              <span>请求头</span>
+              <div id="mcp-headers" class="hdr-list"></div>
+              <button class="hdr-add" onclick="toolsHdrAdd()">＋ 添加请求头</button>
+            </div>
+            <div class="tools-acts">
+              <button class="btn btn-primary" id="mcp-probe-btn" onclick="toolsMcpProbe()">测试连接</button>
+            </div>
+          </div>
+          <div id="mcp-result"></div>
+        </div>
+      </div>
+
+      <div id="tool-panel-miaoda" style="display:none">
+        <div class="log-card tools-card">
+          <div class="tools-form tools-grid">
+            <label class="tool-field"><span>数据库类型</span>
+              <select id="miao-kind" onchange="toolsKindChange()">
+                <option value="mysql">MySQL</option>
+                <option value="postgres">PostgreSQL</option>
+              </select>
+            </label>
+            <label class="tool-field span2"><span>连接 URL</span>
+              <input id="miao-dsn" placeholder="粘贴连接 URL，如 mysql://user:pass@host:3306/db" oninput="toolsParseDsn(this.value)" />
+            </label>
+            <label class="tool-field"><span>名称</span><input id="miao-name" placeholder="如 妙搭测试库" /></label>
+            <label class="tool-field"><span>主机</span><input id="miao-host" placeholder="db.example.com" /></label>
+            <label class="tool-field tool-field-sm"><span>端口</span><input id="miao-port" value="3306" /></label>
+            <label class="tool-field"><span>库名</span><input id="miao-db" placeholder="database" /></label>
+            <label class="tool-field"><span>账号</span><input id="miao-user" placeholder="username" /></label>
+            <label class="tool-field"><span>密码</span><input id="miao-pwd" type="password" placeholder="留空表示不改动" /></label>
+            <label class="tool-field tool-field-wide"><span>备注</span><input id="miao-note" placeholder="选填" /></label>
+            <div class="tools-acts">
+              <button class="btn btn-primary" onclick="toolsConnSave()" id="miao-save-btn">保存连接</button>
+              <button class="btn btn-light" onclick="toolsConnTest()" id="miao-test-btn">测试连接</button>
+              <button class="btn btn-light" onclick="toolsConnReset()">清空</button>
+            </div>
+            <div id="miao-test-result" class="miao-test"></div>
+          </div>
+        </div>
+        <div class="log-card tools-card">
+          <div class="log-list-head">
+            <span class="log-list-title">已保存连接 <span class="log-count" id="miao-count"></span></span>
+            <span class="log-dir" id="miao-dir"></span>
+          </div>
+          <div id="miao-list"><div class="log-empty">正在读取…</div></div>
+        </div>
+      </div>
+  
+      <div id="tool-panel-proxy" style="display:none">
+        <div class="log-card tools-card">
+          <div class="tools-form tools-grid">
+            <label class="tool-field"><span>状态</span>
+              <select id="proxy-enabled">
+                <option value="1">启用</option>
+                <option value="0">停用</option>
+              </select>
+            </label>
+            <label class="tool-field span2"><span>上游 MCP 地址</span>
+              <input id="proxy-upstream" placeholder="https://example.com/mcp" />
+            </label>
+            <div class="tool-field span3">
+              <span>发往上游的请求头</span>
+              <div id="proxy-headers" class="hdr-list"></div>
+              <button class="hdr-add" onclick="toolsHdrAdd('', '', 'proxy-headers')">＋ 添加请求头</button>
+            </div>
+            <div class="tools-acts">
+              <button class="btn btn-primary" onclick="toolsProxySave()" id="proxy-save-btn">保存</button>
+            </div>
+            <div id="proxy-msg" class="miao-test"></div>
+          </div>
+        </div>
+
+        <div class="log-card tools-card">
+          <div class="log-list-head">
+            <span class="log-list-title">转发地址</span>
+          </div>
+          <div class="proxy-url-row">
+            <input id="proxy-endpoint" class="proxy-url" readonly value="http://127.0.0.1:8899/api/mcp" />
+            <button class="btn btn-light" onclick="toolsProxyCopy()">复制</button>
+          </div>
+        </div>
+
+        <div class="log-card tools-card">
+          <div class="log-list-head">
+            <span class="log-list-title">最近转发 <span class="log-count" id="proxy-count"></span></span>
+            <span class="log-dir" id="proxy-dir"></span>
+          </div>
+          <div id="proxy-list"><div class="log-empty">正在读取…</div></div>
+        </div>
+      </div>
+
+      <div id="tool-panel-test" style="display:none">
+        <div class="log-card tools-card">
+          <div class="tm-switch-row">
+            <label class="tm-switch">
+              <input type="checkbox" id="tm-enabled" onchange="toolsTestToggle(this.checked)" />
+              <span>开启测试 MCP</span>
+            </label>
+            <span class="tm-switch-tip" id="tm-enabled-tip">关闭时外部调用一律 403，实例与 token 保留</span>
+          </div>
+          <div class="tools-form tools-grid">
+            <label class="tool-field span2"><span>名称</span>
+              <input id="tm-name" placeholder="如 给小王试的 MCP" />
+            </label>
+            <label class="tool-field"><span>有效期</span>
+              <select id="tm-hours">
+                <option value="2">2 小时</option>
+                <option value="8">8 小时</option>
+                <option value="24" selected>24 小时</option>
+                <option value="0">永久</option>
+              </select>
+            </label>
+            <div class="tool-field span3">
+              <span>工具</span>
+              <div class="tm-tools">
+                <label><input type="checkbox" class="tm-tool" value="echo" checked /> echo（回显文本）</label>
+                <label><input type="checkbox" class="tm-tool" value="add" /> add（两数相加）</label>
+                <label><input type="checkbox" class="tm-tool" value="now" /> now（当前时间）</label>
+              </div>
+            </div>
+            <div class="tools-acts">
+              <button class="btn btn-primary" onclick="toolsTestCreate()" id="tm-create-btn">创建</button>
+            </div>
+            <div id="tm-msg" class="miao-test"></div>
+          </div>
+          <div id="tm-result"></div>
+        </div>
+
+        <div class="log-card tools-card">
+          <div class="log-list-head">
+            <span class="log-list-title">已创建的测试 MCP <span class="log-count" id="tm-count"></span></span>
+            <span class="log-dir" id="tm-dir"></span>
+          </div>
+          <div id="tm-list"><div class="log-empty">正在读取…</div></div>
+        </div>
+      </div>
+    </div>`;
+  toolsTab(tab === "miaoda" || tab === "proxy" || tab === "test" ? tab : "mcp", true);
+  toolsHdrReset();
+  toolsConnSync();
+  toolsProxySync();
+  toolsTestSync();
+}
+
+function toolsTab(which, silent) {
+  const panels = { mcp: "tool-panel-mcp", miaoda: "tool-panel-miaoda", proxy: "tool-panel-proxy", test: "tool-panel-test" };
+  const tabs = { mcp: "tool-tab-mcp", miaoda: "tool-tab-miaoda", proxy: "tool-tab-proxy", test: "tool-tab-test" };
+  for (const k of Object.keys(panels)) {
+    const p = document.getElementById(panels[k]);
+    const b = document.getElementById(tabs[k]);
+    if (p) p.style.display = k === which ? "" : "none";
+    if (b) b.classList.toggle("active", k === which);
+  }
+  if (!silent && typeof navSetPath === "function") navSetPath("tools", { tab: which });
+}
+
+/* ---------------- MCP 连接测试 ---------------- */
+
+function toolsHdrRow(k, v) {
+  const row = document.createElement("div");
+  row.className = "hdr-row";
+  row.innerHTML = `
+    <input class="hdr-k" placeholder="Header，如 Authorization" value="${escapeHtml(k || "")}" />
+    <input class="hdr-v" placeholder="值，如 Bearer xxx" value="${escapeHtml(v || "")}" />
+    <button class="hdr-del" title="删除" onclick="this.parentNode.remove()">✕</button>`;
+  return row;
+}
+
+function toolsHdrAdd(k, v, boxId) {
+  const box = document.getElementById(boxId || "mcp-headers");
+  if (!box) return;
+  box.appendChild(toolsHdrRow(k, v));
+  const last = box.lastElementChild;
+  const first = last && last.querySelector(".hdr-k");
+  if (first) first.focus();
+}
+
+function toolsHdrReset(boxId) {
+  const box = document.getElementById(boxId || "mcp-headers");
+  if (!box) return;
+  box.innerHTML = "";
+  box.appendChild(toolsHdrRow("", ""));
+}
+
+function toolsCollectHeaders(boxId) {
+  const box = document.getElementById(boxId || "mcp-headers");
+  const out = {};
+  if (!box) return out;
+  for (const row of box.querySelectorAll(".hdr-row")) {
+    const k = ((row.querySelector(".hdr-k") || {}).value || "").trim();
+    const v = ((row.querySelector(".hdr-v") || {}).value || "").trim();
+    if (!k) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+async function toolsMcpProbe() {
+  const url = ((document.getElementById("mcp-url") || {}).value || "").trim();
+  if (!url) return toast("请填写 MCP 服务地址");
+  const headers = toolsCollectHeaders();
+  const btn = document.getElementById("mcp-probe-btn");
+  const out = document.getElementById("mcp-result");
+  if (btn) { btn.disabled = true; btn.innerText = "连接中…"; }
+  if (out) out.innerHTML = `<div class="mcp-hint">正在握手…</div>`;
+  let res;
+  try {
+    res = await apiSend("POST", "/api/tools/mcp/probe", { url, headers });
+  } catch (e) {
+    res = { success: false, error: String((e && e.message) || e) };
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "测试连接"; }
+  }
+  if (!out) return;
+  if (!res || res.success === false) {
+    out.innerHTML = `<div class="mcp-result bad"><div class="mcp-verdict">连接失败</div>
+      <div class="mcp-line">${escapeHtml((res && (res.error || res.message)) || "本地服务未响应")}</div></div>`;
+    return;
+  }
+  const d = res.data || {};
+  if (!d.ok) {
+    out.innerHTML = `<div class="mcp-result bad">
+      <div class="mcp-verdict">连接失败</div>
+      <div class="mcp-line">${escapeHtml(d.error || "未知错误")}</div>
+      <div class="mcp-line muted">${d.status ? `HTTP ${d.status} · ` : ""}${escapeHtml(String(d.ms || 0))} ms</div>
+      ${d.raw ? `<pre class="mcp-raw">${escapeHtml(d.raw)}</pre>` : ""}
+    </div>`;
+    return;
+  }
+  const srv = d.server || {};
+  out.innerHTML = `<div class="mcp-result ok">
+    <div class="mcp-verdict">握手成功</div>
+    <div class="mcp-kv">
+      <div><span>服务</span><b>${escapeHtml(srv.name || "—")}${srv.version ? ` · ${escapeHtml(srv.version)}` : ""}</b></div>
+      <div><span>协议</span><b>${escapeHtml(d.protocol || "—")}</b></div>
+      <div><span>耗时</span><b>${escapeHtml(String(d.ms || 0))} ms</b></div>
+      <div><span>传输</span><b>${d.sse ? "SSE" : "JSON"}</b></div>
+    </div>
+    ${d.sessionId ? `<div class="mcp-line muted">会话 ${escapeHtml(d.sessionId)}</div>` : ""}
+    ${d.instructions ? `<div class="mcp-line">${escapeHtml(d.instructions)}</div>` : ""}
+  </div>`;
+}
+
+/* ---------------- 妙搭数据库连接配置 ---------------- */
+
+/** 类型切换：端口还停在另一种默认值时跟着换。 */
+function toolsKindChange() {
+  const kind = ((document.getElementById("miao-kind") || {}).value || "mysql");
+  const port = document.getElementById("miao-port");
+  const dsn = document.getElementById("miao-dsn");
+  if (dsn) {
+    dsn.placeholder =
+      kind === "postgres"
+        ? "粘贴连接 URL，如 postgresql://user:pass@host:5432/db"
+        : "粘贴连接 URL，如 mysql://user:pass@host:3306/db";
+  }
+  if (!port) return;
+  const cur = String(port.value || "").trim();
+  if (!cur || cur === "3306" || cur === "5432") {
+    port.value = kind === "postgres" ? "5432" : "3306";
+  }
+}
+
+/** 粘贴整串连接 URL（DSN）：解析出类型、主机、端口、库名、账号、密码。 */
+function toolsParseDsn(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return;
+  const lower = s.toLowerCase();
+  if (!/^(jdbc:)?(postgres|postgresql|mysql)|:\/\//.test(lower)) return;
+  const set = (k, v) => { const el = document.getElementById(k); if (el && v) el.value = v; };
+  const clean = s.replace(/^jdbc:/i, "");
+  let kind = "";
+  if (/^postgres/i.test(clean)) kind = "postgres";
+  else if (/^mysql/i.test(clean)) kind = "mysql";
+  let host = "", port = "", db = "", user = "", pwd = "";
+  try {
+    const u = new URL(clean);
+    host = u.hostname;
+    port = u.port;
+    db = decodeURIComponent(u.pathname.replace(/^\//, "").split("?")[0]);
+    user = decodeURIComponent(u.username);
+    pwd = decodeURIComponent(u.password);
+    if (!kind) {
+      kind = /postgres/i.test(u.protocol) ? "postgres" : /mysql/i.test(u.protocol) ? "mysql" : "";
+    }
+  } catch (e) {
+    const m = clean.match(/^([^:\/]+):(\d+)\/?(\S*)$/);
+    if (m) { host = m[1]; port = m[2]; db = m[3] || ""; }
+  }
+  if (!host) return;
+  const kindEl = document.getElementById("miao-kind");
+  if (kind && kindEl) kindEl.value = kind;
+  set("miao-host", host);
+  set("miao-port", port || (kind === "postgres" ? "5432" : ""));
+  set("miao-db", db);
+  set("miao-user", user);
+  set("miao-pwd", pwd);
+}
+
+async function toolsConnSync() {
+  let res;
+  try { res = await apiGet("/api/tools/miaoda/conns"); } catch (e) { return; }
+  const d = (res && res.data) || {};
+  TOOL_CONNS = d.items || [];
+  const cnt = document.getElementById("miao-count");
+  if (cnt) cnt.innerText = TOOL_CONNS.length ? `· ${TOOL_CONNS.length}` : "";
+  const dir = document.getElementById("miao-dir");
+  if (dir) dir.innerText = d.dir ? `数据目录 ${d.dir}` : "";
+  toolsConnRender();
+}
+
+function toolsConnRender() {
+  const box = document.getElementById("miao-list");
+  if (!box) return;
+  if (!TOOL_CONNS.length) {
+    box.innerHTML = `<div class="log-empty">还没有连接配置，填好上面的信息保存即可。</div>`;
+    return;
+  }
+  box.innerHTML = TOOL_CONNS.map((c) => `
+    <div class="miao-row">
+      <div class="miao-name">${escapeHtml(c.name || c.host)}<span class="miao-kind">${c.kind === "postgres" ? "PostgreSQL" : "MySQL"}</span></div>
+      <div class="miao-addr" title="${escapeHtml(`${c.host}:${c.port}/${c.db || ""}`)}">${escapeHtml(`${c.host}:${c.port}${c.db ? "/" + c.db : ""}`)}</div>
+      <div class="miao-user">${escapeHtml(c.user || "—")}</div>
+      <div class="miao-pwd">${c.hasPassword ? "已保存" : "未设置"}</div>
+      <div class="miao-note">${escapeHtml(c.note || "")}</div>
+      <div class="miao-acts">
+        <button class="tool-btn" onclick="toolsConnTest('${c.id}')">测试</button>
+        <button class="tool-btn" onclick="toolsConnEdit('${c.id}')">编辑</button>
+        <button class="tool-btn cred-del" onclick="toolsConnDel('${c.id}')">删除</button>
+      </div>
+    </div>`).join("");
+}
+
+function toolsConnReset() {
+  TOOL_EDIT_ID = "";
+  for (const [id, v] of [["miao-kind", "mysql"], ["miao-dsn", ""], ["miao-name", ""], ["miao-host", ""], ["miao-port", "3306"], ["miao-db", ""], ["miao-user", ""], ["miao-pwd", ""], ["miao-note", ""]]) {
+    const el = document.getElementById(id);
+    if (el) el.value = v;
+  }
+  const btn = document.getElementById("miao-save-btn");
+  if (btn) btn.innerText = "保存连接";
+}
+
+function toolsConnEdit(id) {
+  const c = TOOL_CONNS.find((x) => x.id === id);
+  if (!c) return;
+  TOOL_EDIT_ID = id;
+  const set = (k, v) => { const el = document.getElementById(k); if (el) el.value = v; };
+  set("miao-kind", c.kind === "postgres" ? "postgres" : "mysql");
+  set("miao-name", c.name);
+  set("miao-host", c.host);
+  set("miao-port", String(c.port));
+  set("miao-db", c.db);
+  set("miao-user", c.user);
+  set("miao-pwd", "");
+  set("miao-note", c.note);
+  const btn = document.getElementById("miao-save-btn");
+  if (btn) btn.innerText = "保存修改";
+}
+
+async function toolsConnSave() {
+  const host = ((document.getElementById("miao-host") || {}).value || "").trim();
+  if (!host) return toast("请填写主机地址");
+  const portRaw = ((document.getElementById("miao-port") || {}).value || "").trim();
+  const port = parseInt(portRaw, 10);
+  if (portRaw && (!port || port < 1 || port > 65535)) return toast("端口要在 1–65535 之间");
+  const body = {
+    id: TOOL_EDIT_ID,
+    kind: ((document.getElementById("miao-kind") || {}).value || "mysql"),
+    name: ((document.getElementById("miao-name") || {}).value || "").trim(),
+    host,
+    port: port || 3306,
+    db: ((document.getElementById("miao-db") || {}).value || "").trim(),
+    user: ((document.getElementById("miao-user") || {}).value || "").trim(),
+    password: ((document.getElementById("miao-pwd") || {}).value || ""),
+    note: ((document.getElementById("miao-note") || {}).value || "").trim(),
+  };
+  const btn = document.getElementById("miao-save-btn");
+  if (btn) { btn.disabled = true; }
+  let res;
+  try {
+    res = await apiSend("POST", "/api/tools/miaoda/conns", body);
+  } catch (e) {
+    res = { success: false, error: String((e && e.message) || e) };
+  } finally {
+    if (btn) { btn.disabled = false; }
+  }
+  if (!res || res.success === false) return toast((res && (res.error || res.message)) || "保存失败");
+  toast(TOOL_EDIT_ID ? "已更新连接配置" : "已保存连接配置");
+  toolsConnReset();
+  toolsConnSync();
+}
+
+/** 测试连接：传 id 时用已存配置补密码；不传则用表单当前值。 */
+async function toolsConnTest(id) {
+  const box = document.getElementById("miao-test-result");
+  const btn = id ? null : document.getElementById("miao-test-btn");
+  let body;
+  if (id) {
+    body = { id };
+  } else {
+    const host = ((document.getElementById("miao-host") || {}).value || "").trim();
+    if (!host) return toast("请填写主机地址");
+    const kind = ((document.getElementById("miao-kind") || {}).value || "mysql");
+    const portRaw = ((document.getElementById("miao-port") || {}).value || "").trim();
+    body = {
+      id: TOOL_EDIT_ID,
+      kind,
+      host,
+      port: portRaw ? parseInt(portRaw, 10) : (kind === "postgres" ? 5432 : 3306),
+      db: ((document.getElementById("miao-db") || {}).value || "").trim(),
+      user: ((document.getElementById("miao-user") || {}).value || "").trim(),
+      password: ((document.getElementById("miao-pwd") || {}).value || ""),
+    };
+  }
+  if (box) box.innerHTML = `<span class="miao-test-run">正在连接…</span>`;
+  if (btn) { btn.disabled = true; btn.innerText = "连接中…"; }
+  let res;
+  try {
+    res = await apiSend("POST", "/api/tools/miaoda/test", body);
+  } catch (e) {
+    res = { success: false, error: String((e && e.message) || e) };
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "测试连接"; }
+  }
+  if (!box) return;
+  if (!res || res.success === false) {
+    box.innerHTML = `<span class="miao-test-bad">连接失败：${escapeHtml((res && (res.error || res.message)) || "本地服务未响应")}</span>`;
+    return;
+  }
+  const d = res.data || {};
+  if (!d.ok) {
+    box.innerHTML = `<span class="miao-test-bad">连接失败：${escapeHtml(d.error || "未知错误")}</span><span class="miao-test-ms">${escapeHtml(String(d.ms || 0))} ms</span>`;
+    return;
+  }
+  const tables = Array.isArray(d.tables) ? d.tables : null;
+  let tbl = "";
+  if (tables) {
+    const shown = tables.slice(0, 80).map((t) => escapeHtml(t)).join("、");
+    const more = tables.length > 80 ? ` …等 ${tables.length} 个` : "";
+    tbl = tables.length
+      ? `<div class="miao-tables"><span class="miao-tables-h">表 ${tables.length} 个</span><span class="miao-tables-l">${shown}${more}</span></div>`
+      : `<div class="miao-tables"><span class="miao-tables-h">表 0 个</span><span class="miao-tables-l muted">这个库没有表，或账号没有查看权限</span></div>`;
+  }
+  box.innerHTML = `<span class="miao-test-ok">连接成功</span><span class="miao-test-ver">${escapeHtml(d.version || "")}</span><span class="miao-test-ms">${escapeHtml(String(d.ms || 0))} ms</span>${tbl}`;
+}
+
+async function toolsConnDel(id) {
+  if (!confirm("删除这条连接配置？")) return;
+  try { await apiSend("DELETE", `/api/tools/miaoda/conns/${encodeURIComponent(id)}`); } catch (e) { /* 忽略 */ }
+  if (TOOL_EDIT_ID === id) toolsConnReset();
+  toast("已删除该连接配置");
+  toolsConnSync();
+}
+
+/* ---------------- MCP 转发 ---------------- */
+
+let PROXY_LOG_OPEN = "";
+
+async function toolsProxySync() {
+  const box = document.getElementById("proxy-headers");
+  try {
+    const r = await apiGet("/api/tools/mcp/proxy");
+    const d = (r && r.data) || {};
+    const en = document.getElementById("proxy-enabled");
+    const up = document.getElementById("proxy-upstream");
+    const ep = document.getElementById("proxy-endpoint");
+    if (en) en.value = d.enabled ? "1" : "0";
+    if (up) up.value = d.upstream || "";
+    if (ep && d.endpoint) ep.value = d.endpoint;
+    if (box) {
+      box.innerHTML = "";
+      const hs = d.headers || {};
+      const keys = Object.keys(hs);
+      if (keys.length) {
+        for (const k of keys) box.appendChild(toolsHdrRow(k, hs[k]));
+      } else {
+        box.appendChild(toolsHdrRow("", ""));
+      }
+    }
+  } catch (e) {
+    toast("读取转发配置失败：" + e.message);
+  }
+  toolsProxyLogs();
+}
+
+async function toolsProxySave() {
+  const btn = document.getElementById("proxy-save-btn");
+  const msg = document.getElementById("proxy-msg");
+  const upstream = ((document.getElementById("proxy-upstream") || {}).value || "").trim();
+  const enabled = ((document.getElementById("proxy-enabled") || {}).value || "1") === "1";
+  if (enabled && !upstream) {
+    if (msg) msg.innerHTML = '<span class="miao-fail">请填写上游 MCP 地址</span>';
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.innerText = "保存中…"; }
+  try {
+    const r = await apiSend("POST", "/api/tools/mcp/proxy", {
+      enabled, upstream, headers: toolsCollectHeaders("proxy-headers"),
+    });
+    if (r && r.success === false) throw new Error(r.message || "保存失败");
+    if (msg) msg.innerHTML = '<span class="miao-ok">已保存</span>';
+    toolsProxyLogs();
+  } catch (e) {
+    if (msg) msg.innerHTML = '<span class="miao-fail">保存失败：' + escapeHtml(e.message) + "</span>";
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "保存"; }
+  }
+}
+
+function toolsProxyCopy() {
+  const el = document.getElementById("proxy-endpoint");
+  if (!el) return;
+  el.select();
+  try {
+    document.execCommand("copy");
+    toast("已复制");
+  } catch (e) {
+    toast("复制失败，请手动选择");
+  }
+}
+
+async function toolsProxyLogs() {
+  const list = document.getElementById("proxy-list");
+  if (!list) return;
+  try {
+    const r = await apiGet("/api/tools/mcp/proxy/logs?limit=50");
+    const d = (r && r.data) || {};
+    const items = d.items || [];
+    const cnt = document.getElementById("proxy-count");
+    const dir = document.getElementById("proxy-dir");
+    if (cnt) cnt.innerText = d.total ? "共 " + d.total + " 条" : "";
+    if (dir) dir.innerText = "数据目录 " + (d.dir || "");
+    if (!items.length) {
+      list.innerHTML = '<div class="log-empty">还没有转发请求。客户端连上转发地址后，这里会出现记录。</div>';
+      return;
+    }
+    list.innerHTML = items.map((it, i) => {
+      const ok = it.status >= 200 && it.status < 400 && !it.err;
+      const st = it.err ? "失败" : String(it.status);
+      const req = escapeHtml(it.req || "");
+      const resp = escapeHtml(it.resp || it.err || "");
+      return `<div class="proxy-row" id="px-${i}">
+        <div class="proxy-line" onclick="toolsProxyOpen(${i})">
+          <span class="proxy-t">${escapeHtml(it.time || "")}</span>
+          <span class="proxy-m">${escapeHtml(it.method || "(无方法)")}</span>
+          <span class="proxy-s ${ok ? "ok" : "bad"}">${st}</span>
+          <span class="proxy-ms">${it.ms} ms</span>
+        </div>
+        <div class="proxy-detail" style="display:none">
+          <div class="proxy-k">请求</div><pre>${req}</pre>
+          <div class="proxy-k">响应</div><pre>${resp}</pre>
+        </div>
+      </div>`;
+    }).join("");
+  } catch (e) {
+    list.innerHTML = '<div class="log-empty">读取失败：' + escapeHtml(e.message) + "</div>";
+  }
+}
+
+function toolsProxyOpen(i) {
+  const row = document.getElementById("px-" + i);
+  if (!row) return;
+  const d = row.querySelector(".proxy-detail");
+  if (d) d.style.display = d.style.display === "none" ? "" : "none";
+}
+
+/* ---------------- 测试 MCP ---------------- */
+
+function tmExpireText(it) {
+  if (!it.expiresAt) return "永久";
+  if (it.expired) return "已过期";
+  const left = Math.max(0, Math.round((it.expiresAt - Date.now()) / 60000));
+  if (left >= 60) return "剩 " + Math.floor(left / 60) + " 小时 " + (left % 60) + " 分";
+  return "剩 " + left + " 分钟";
+}
+
+async function toolsTestToggle(on) {
+  const tip = document.getElementById("tm-enabled-tip");
+  if (tip) tip.innerText = on ? "正在开启…" : "正在关闭…";
+  try {
+    const r = await apiSend("POST", "/api/tools/mcp/test/enable", { enabled: !!on });
+    if (!r || !r.success) throw new Error((r && r.message) || "切换失败");
+  } catch (e) {
+    alert("切换失败：" + e.message);
+  }
+  toolsTestSync();
+}
+
+async function toolsTestSync() {
+  const list = document.getElementById("tm-list");
+  if (!list) return;
+  try {
+    const r = await apiGet("/api/tools/mcp/test");
+    const d = (r && r.data) || {};
+    const items = d.items || [];
+    const cnt = document.getElementById("tm-count");
+    const dir = document.getElementById("tm-dir");
+    const en = document.getElementById("tm-enabled");
+    const tip = document.getElementById("tm-enabled-tip");
+    const on = !!d.enabled;
+    if (en) en.checked = on;
+    if (tip) {
+      tip.innerText = on
+        ? "已开启：外部可用地址 + token 调用"
+        : "已关闭：外部调用一律 403；点「创建」会自动开启";
+    }
+    if (cnt) cnt.innerText = items.length ? "共 " + items.length + " 个" : "";
+    if (dir) dir.innerText = "端口 " + (d.port || 8899) + " · 数据目录 " + (d.dir || "");
+    if (!items.length) {
+      list.innerHTML = '<div class="log-empty">还没有测试 MCP，填好名称点「创建」就会生成地址和 token。</div>';
+      return;
+    }
+    list.innerHTML = items.map((it) => {
+      const tools = (it.tools || []).map((t) => `<span class="tm-tag">${escapeHtml(t)}</span>`).join("");
+      const state = it.expired ? '<span class="tm-state bad">已过期</span>' : '<span class="tm-state ok">' + escapeHtml(tmExpireText(it)) + "</span>";
+      return `<div class="tm-item" id="tm-${escapeHtml(it.id)}">
+        <div class="tm-line">
+          <span class="tm-name">${escapeHtml(it.name)}</span>
+          ${tools}
+          ${state}
+          <span class="tm-acts">
+            <button class="tool-btn" onclick="toolsTestCopy('${escapeHtml(it.id)}')">复制脚本</button>
+            <button class="tool-btn danger" onclick="toolsTestDel('${escapeHtml(it.id)}')">删除</button>
+          </span>
+        </div>
+      </div>`;
+    }).join("");
+  } catch (e) {
+    list.innerHTML = '<div class="log-empty">读取失败：' + escapeHtml(e.message) + "</div>";
+  }
+}
+
+async function toolsTestCreate() {
+  const msg = document.getElementById("tm-msg");
+  const btn = document.getElementById("tm-create-btn");
+  const tools = Array.from(document.querySelectorAll(".tm-tool:checked")).map((x) => x.value);
+  const body = {
+    name: ((document.getElementById("tm-name") || {}).value || "").trim(),
+    tools,
+    hours: parseInt(((document.getElementById("tm-hours") || {}).value || "24"), 10),
+  };
+  if (btn) { btn.disabled = true; btn.innerText = "创建中…"; }
+  try {
+    const r = await apiSend("POST", "/api/tools/mcp/test", body);
+    if (!r || r.success === false) throw new Error((r && r.message) || "创建失败");
+    if (msg) msg.innerHTML = '<span class="miao-ok">已创建</span>';
+    tmRenderScript((r.data && r.data.script) || "");
+    const n = document.getElementById("tm-name");
+    if (n) n.value = "";
+    toolsTestSync();
+  } catch (e) {
+    if (msg) msg.innerHTML = '<span class="miao-fail">' + escapeHtml(e.message) + "</span>";
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "创建"; }
+  }
+}
+
+function tmRenderScript(script) {
+  const box = document.getElementById("tm-result");
+  if (!box || !script) return;
+  box.innerHTML = `<div class="tm-script-head">
+      <span>测试脚本（复制后粘到终端运行，能直接看到返回结果）</span>
+      <button class="tool-btn" onclick="tmCopyBtn(this)">复制</button>
+    </div>
+    <pre class="tm-script-body">${escapeHtml(script)}</pre>`;
+  box.dataset.script = script;
+}
+
+async function toolsTestCopy(id) {
+  try {
+    const r = await apiGet("/api/tools/mcp/test/" + encodeURIComponent(id) + "/script");
+    if (!r || r.success === false) throw new Error((r && r.message) || "读取失败");
+    const script = (r.data && r.data.script) || "";
+    if (!script) throw new Error("脚本为空");
+    tmCopyText(script);
+    toast("脚本已复制");
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+function tmCopyText(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch (e) { toast("复制失败，请手动选择"); }
+  document.body.removeChild(ta);
+}
+
+function tmCopyBtn(btn) {
+  const box = btn.closest("#tm-result");
+  tmCopyText((box && box.dataset.script) || "");
+  toast("脚本已复制");
+}
+
+async function toolsTestDel(id) {
+  if (!confirm("删除这个测试 MCP？删掉后别人再用这个地址会直接失败。")) return;
+  try {
+    const r = await apiSend("DELETE", "/api/tools/mcp/test/" + encodeURIComponent(id), undefined);
+    if (!r || r.success === false) throw new Error((r && r.message) || "删除失败");
+    toolsTestSync();
+  } catch (e) {
+    toast(e.message);
+  }
+}

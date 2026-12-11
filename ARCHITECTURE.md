@@ -1,0 +1,1096 @@
+# 飞鹰服务辅助平台 — 架构设计
+
+## 1. 背景与目标
+
+本地桌面工具：用户双击 Rust 二进制 → 后台启动本地 HTTP 服务 → 自动打开浏览器访问页面。平台包含两种使用模式：
+
+- **AI 模式**：用户提问，平台通过大模型通道给出智能回答（预留知识增强能力）。
+- **工作模式**：以功能模块为单位开通和使用，每个模块提供对应的 Demo 工具。示例：**应用审计模块**——输入 `app_id` / `app_secret`，查询名下应用清单及各应用开启 / 关闭状态。
+
+设计目标：
+
+1. 模块可插拔：新增功能模块不改动框架代码，只实现一个模块 trait 并注册。
+2. AI 通道可替换：模型提供方（内部网关 / OpenAI 兼容中转）通过接口抽象隔离。
+3. 单用户本地部署：只监听 `127.0.0.1`，无多租户体系，不做服务端授权门槛。
+4. 前后端分离：前端是独立纯静态目录 `frontend/`（html/css/js 分层、零构建），后端只做 `/api/*` + CORS；本地运行由后端顺带托管该目录，保证双击即用。
+
+## 2. 总体架构
+
+### 2.1 进程模型
+
+```
+┌─────────────────────────────── 单个 Rust 二进制 ───────────────────────────────┐
+│                                                                                  │
+│  main.rs                                                                         │
+│  ├─ 绑定 0.0.0.0:8899 (axum + tokio)                                          │
+│  ├─ webbrowser::open 延迟打开默认浏览器                                          │
+│  ├─ 生命周期：常驻运行，仅 /api/shutdown 或手动结束进程才退出                      │
+│  └─ 装配 Router：静态页面 + /api/* 路由                                          │
+│                                                                                  │
+│  ┌────────────── 前端（内嵌 index.html，浏览器内运行）──────────────┐           │
+│  │  模式切换：AI 助手 / 工作台                                       │           │
+│  │  · AI 视图：聊天面板，SSE 流式接收回答                            │           │
+│  │  · 工作台视图：模块目录 → 已开通模块 → 通用表单 → 结果表格/卡片    │           │
+│  └─────────────────────────────────────────────────────────────────┘           │
+│                                  │ HTTP / SSE                                    │
+│  ┌────────────── 后端分层（src/）───────────────────────────────────┐           │
+│  │  http/        路由装配、中间件、统一响应、错误处理                  │           │
+│  │  modules/     工作模块 trait + 注册表 + 各模块实现                 │           │
+│  │  ai/          AI Provider trait + 模型调用 + 上下文组装            │           │
+│  │  services/   上游开放接口封装（鉴权换 token、应用查询等）          │           │
+│  │  store/       本地配置、开通状态、凭证存储                         │           │
+│  └──────────────────────────────────────────────────────────────────┘           │
+│                                  │ reqwest                                        │
+│                  上游：内部开放接口 / 飞书开放接口 / 模型网关                       │
+└────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### 2.2 关键决策
+
+| 决策点 | 选择 | 说明 |
+|---|---|---|
+| HTTP 框架 | axum 0.7 + tokio | 沿用现有骨架 |
+| 前端形态 | 独立静态目录 `frontend/`，后端 `ServeDir` 托管 + CORS | 前后端可分别部署；改前端刷新即生效 |
+| 模块扩展 | Rust trait + 静态注册表 | 新模块实现 trait、加入注册列表即可 |
+| AI 通道 | `AiProvider` trait 抽象 | 配置切换模型提供方，业务代码不感知 |
+| 本地存储 | 第一版 JSON 文件，后续可换 SQLite | 存配置、开通状态；凭证优先不落盘 |
+| 网络暴露 | 仅 `127.0.0.1` | 不监听局域网，不做服务端鉴权 |
+
+## 3. 后端目录结构
+
+```
+src/
+├── main.rs                 # 启动入口：端口（已被占用则复用已有实例）、开浏览器、装配路由
+├── config.rs               # 本地配置加载/保存（端口、AI 通道、开通模块）
+├── state.rs               # AppState：注册表、配置、HTTP 客户端、AI 客户端
+│
+├── http/
+│   ├── mod.rs              # Router 装配、共享中间件
+│   ├── response.rs         # 统一响应包装 ApiResponse<T>、错误转换
+│   ├── health.rs           # GET /api/ping 心跳
+│   ├── module.rs          # 模块目录、开通、执行
+│   ├── ai.rs               # POST /api/ai/chat（SSE 流式）
+│   └── settings.rs         # 配置读写
+│
+├── modules/
+│   ├── mod.rs              # WorkModule trait、ModuleMeta、FieldSpec
+│   ├── registry.rs         # 模块注册表（启动时静态注册）
+│   └── audit_app/          # 示例：应用审计模块
+│       ├── mod.rs          # WorkModule 实现
+│       ├── schema.rs       # 输入/输出 DTO
+│       └── client.rs       # 上游接口调用（换 token、查应用列表）
+│
+├── ai/
+│   ├── mod.rs              # AiProvider trait、ChatRequest/AiEvent
+│   ├── provider_openapi.rs # OpenAI 兼容通道实现（可接内部网关）
+│   ├── client.rs           # reqwest 调用、SSE 解析与转发
+│   └── prompt.rs           # 系统提示词、上下文组装（预留检索增强）
+│
+├── services/
+│   └── feishu.rs           # 上游开放接口公共封装（tenant token 等）
+│
+└── store/
+    ├── mod.rs
+    ├── config_store.rs     # JSON 配置读写
+    └── credentials.rs      # 凭证存取（短期缓存 / 后续接系统 keyring）
+```
+
+现有 `src/api.rs` 中的零散接口应按上表拆分：通用响应进 `http/response.rs`，飞书查询逻辑迁入对应模块，不再在 `api.rs` 里堆业务代码。
+
+## 4. 核心抽象一：工作模块插件化
+
+### 4.1 元数据与表单描述
+
+模块的标题、描述、输入表单字段由后端元数据驱动，前端据此通用渲染，新增模块不必改前端框架代码：
+
+```rust
+/// 表单字段描述
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FieldSpec {
+    pub key: String,            // 字段名，如 "app_secret"
+    pub label: String,          // 展示名
+    pub field_type: FieldType,  // Text / Password / Textarea / Select
+    pub required: bool,
+    pub placeholder: Option<String>,
+    pub default: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ModuleMeta {
+    pub key: String,            // 稳定标识，如 "audit_app"
+    pub title: String,
+    pub description: String,
+    pub icon: String,
+    pub version: String,
+    pub inputs: Vec<FieldSpec>,
+    pub has_demo: bool,         // 是否提供内置示例数据（当前模块均为 false）
+}
+```
+
+### 4.2 模块 trait
+
+```rust
+#[async_trait::async_trait]
+pub trait WorkModule: Send + Sync {
+    fn meta(&self) -> ModuleMeta;
+
+    /// 执行模块 Demo。input 为表单提交的原始 JSON；
+    /// ctx 提供 HTTP 客户端、配置、凭证存储等共享能力。
+    async fn run(
+        &self,
+        input: serde_json::Value,
+        ctx: &ModuleContext,
+    ) -> Result<serde_json::Value, ModuleError>;
+
+    /// 模块内行级操作（如应用启停）。默认不支持，模块按需覆写。
+    async fn act(
+        &self,
+        action: &str,
+        input: serde_json::Value,
+        ctx: &ModuleContext,
+    ) -> Result<serde_json::Value, ModuleError> {
+        Err(ModuleError::InvalidInput(format!("该模块不支持操作：{action}")))
+    }
+}
+```
+
+- `ModuleContext`：持有共享 `reqwest::Client`、配置句柄、日志记录器。
+- `ModuleError` 分类：`InvalidInput(String)` / `UpstreamAuthFailed` / `UpstreamError(String)` / `NetworkError(String)`，统一转换为前端可读的错误消息，内部细节不外泄。
+- 注册表在启动时构造：
+
+```rust
+pub struct Registry {
+    modules: Vec<Box<dyn WorkModule>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self {
+            modules: vec![
+                Box::new(audit_app::AuditAppModule::new()),
+                // 后续新模块在此追加一行
+            ],
+        }
+    }
+    pub fn get(&self, key: &str) -> Option<&dyn WorkModule> { ... }
+    pub fn list(&self) -> &[Box<dyn WorkModule>] { ... }
+}
+```
+
+### 4.3 模块执行链路
+
+```
+前端 POST /api/modules/{key}/run  { 字段 key: value ... }
+  → http/module.rs 查表找到模块实例
+  → 按 FieldSpec 校验必填/类型
+  → 调用 module.run(input, ctx)
+  → 统一包装为 ApiResponse<Value> 返回
+```
+
+## 5. 核心抽象二：AI 通道
+
+### 5.1 Provider trait
+
+```rust
+pub struct ChatRequest {
+    pub message: String,
+    pub history: Vec<ChatMessage>,
+    /// 可选的检索增强上下文（后续接入知识库召回后填充）
+    pub context: Option<String>,
+}
+
+pub enum AiEvent {
+    Delta(String),          // 增量文本
+    Done,
+    Error(String),
+}
+
+#[async_trait::async_trait]
+pub trait AiProvider: Send + Sync {
+    async fn chat_stream(
+        &self,
+        req: ChatRequest,
+        tx: tokio::sync::mpsc::Sender<AiEvent>,
+    ) -> Result<(), AiError>;
+}
+```
+
+### 5.2 链路预留
+
+第一版 AI 模式为「纯模型对话 + 系统提示词」。后续若要答内部问题，按可插拔方式扩展：
+
+```
+用户提问
+  → Retriever（可选 trait：本地索引 / ByteRAG / 知识库 API）
+  → 组装上下文（问题 + 召回片段 + 引用标记）
+  → AiProvider.chat_stream
+  → SSE 增量回传前端
+```
+
+模型接入点走 OpenAI 兼容协议（`base_url` / `api_key` / `model` 由本地配置填写）；内部使用时优先接公司合规模型网关，密钥只保存在后端，不下发给前端。
+
+## 6. HTTP API 设计
+
+统一响应包装：
+
+```json
+{ "success": true, "message": "ok", "data": { } }
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 前端首页（`frontend/index.html`） |
+| GET | `/css/*`、`/js/*` | 前端静态资源（文件系统直出，按扩展名回 Content-Type） |
+| GET | `/api/ping` | 心跳，前端定时上报；仅记录最后心跳时间，默认不据此退出 |
+| POST | `/api/auth/tenant_token` | 应用身份换 tenant_access_token，进程内按 app_id 缓存到过期前 2 分钟 |
+| POST | `/api/shutdown` | 唯一退出入口：左下角「设置 → 退出程序」调用，400ms 后结束进程 |
+| GET | `/api/modules` | 模块目录：元数据 + 各自开通状态 |
+| POST | `/api/modules/{key}/enable` | 开通模块（写入本地配置） |
+| POST | `/api/modules/{key}/run` | 执行模块 Demo，body 为模块输入 JSON |
+| POST | `/api/modules/{key}/act` | 模块内行级操作，body 形如 `{ "action": "toggle", "app_id": "..." }` |
+| GET | `/api/modules/blessing/config` | 读祝福卡片配置（模板 / 成员数据 / 场景开关 / 自动发送），不含密钥 |
+| POST·PUT | `/api/modules/blessing/config` | 整份覆盖保存祝福卡片配置，写 `.platform_data/blessing_config.json` |
+| GET | `/api/modules/blessing/history` | 发送历史（`days`/`limit`），读 `.platform_data/blessing_history.json` |
+| POST | `/api/modules/blessing/recall` | 撤回一条已发卡片（按 `message_id`），成功后历史状态改为 recalled |
+| GET | `/api/modules/blessing/chats` | 机器人已加入的群列表（`app_id`），节日祝福选群用 |
+| POST | `/api/ai/chat` | AI 对话，SSE 流式返回 |
+| GET | `/api/config` | 读取本地配置（不含密钥明文） |
+| POST | `/api/config` | 保存配置（AI 通道参数等） |
+
+错误响应同样走统一包装：`success: false`，`message` 为用户可读信息；HTTP 状态码区分 400（参数）/ 401（授权）/ 502（上游）/ 500（内部）。
+
+## 7. 示例模块：应用审计
+
+### 7.1 输入
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `app_id` | Text | 是 | 应用 AppID |
+| `app_secret` | Password | 是 | 应用 Secret |
+
+### 7.2 处理流程
+
+1. 前端只传 `app_id`（App Secret 在「凭证管理」里录过一次），后端用 `credentials::secret_for(app_id)` 兜底取密钥；取不到才报「这条凭证还没有保存 App Secret…」；
+2. `POST {base}/open-apis/auth/v3/tenant_access_token/internal` 换取 tenant_access_token（仅本次查询使用，不落盘、不打日志）；
+3. `GET {base}/open-apis/application/v6/applications?lang=zh_cn&page_size=50` 循环翻页：每页读取 `data.app_list`，按 `data.has_more` / `data.page_token` 继续，直到没有更多页（硬上限 200 页防死循环）；
+4. 归一化：`status=1` 视为已开启，`0`（停用）/`2`（未启用）视为已关闭；`avatar_url` 作为头像下发；
+5. 所有者与来源：列表项里的 `owner.type` 直接给出所有者类型（`0` 飞书科技 / `1` 飞书合作伙伴 / `2` 企业内成员）。**不传 `owner_type` 参数时接口不返回 `create_source`**（第一页全是商店应用时尤其明显），所以发现有「企业内成员」且来源为空的应用，再按 `owner_type=2` 补拉一遍并按 `app_id` 回填；补拉失败不影响主结果（这些行的来源显示「—」）。
+6. 汇总开启 / 关闭数量，返回翻页次数 `pages`。
+
+### 7.2.2 查询进度（异步任务 + 轮询）
+
+查询一次约 60–70 秒，界面不能干等，所以改成「启动任务 + 轮询进度」：
+
+- `POST /api/modules/audit_app/start` — 校验凭证后立刻返回 `{started:true}`，真正的拉取在 tokio 后台任务里跑；同一时刻只允许一个任务（重复启动返回「上一次查询还在进行中，请稍候」）。
+- `GET /api/modules/audit_app/progress` — 返回 `{running, done, count, pages, elapsedSec, phase, message, data}`：
+  - `count` / `pages` 由翻页循环每页累加，前端显示「已获取 N 个应用 · 第 P 页 · 已用 T 秒」；
+  - `phase` 在补拉「企业内成员」结果阶段会切到「补全创建来源」；
+  - `done=true` 时，`message` 非空即为失败原因，否则 `data` 直接带 `apps` / `summary` / `pages` / `elapsed_ms` / `queried_at`，前端一次渲染完，不再单独请求 `/run`。
+- 前端 `runAuditQuery()`：先查一次 progress，若已有任务在跑就直接接上进度，否则 start；随后每 1.2 秒轮询，期间按钮置「查询中…」、状态卡上方显示不定进度条。
+
+### 7.2.3 本地缓存与事件刷新
+
+查询不再每次打开放平台：结果落本地加密缓存（`.data/audit_cache.json`，AES-256-GCM，0600），页面查询只读缓存。
+
+- `GET /api/modules/audit_app/cache?app_id=…` — 命中返回 `{hit:true, updated_at, updated_by, data}`（约 0.19 秒返回 2011 条）；未命中返回 `{hit:false}`。指定 `app_id` 时要求缓存属于同一条凭证，避免切企业看到旧数据。
+- 缓存字段：原查询结果 + `app_id`（归属凭证）+ `updated_at`（更新时间）+ `updated_by`（`query` 首次建立 / `event` 事件刷新）。
+- 更新只在收到「应用创建」事件时发生：`ws_relay` 收到 `application.application.created_v6`（或旧版 `application.application.created`）后调用 `audit_app::ingest_event` → `refresh_bg` 在 tokio 后台全量重拉并覆盖缓存。事件按「合并串行」处理：同一时刻只跑一轮全量，刷新期间再来事件记一个 pending，跑完自动补跑一轮，不会丢；前台查询在跑时跳过（它自己会把新数据写进缓存）。
+- 首次（缓存为空）点查询仍走 `start` + 进度轮询把全量拉一遍建缓存；之后都是缓存直出。
+- 事件来源是应用长连接，所以缓存自动刷新的前提是：凭证已连上长连接，且在开放平台「事件订阅」里勾选了 `application.application.created_v6`。
+
+### 7.2.1 分类映射
+
+| 字段 | 原始值 → 展示 |
+|---|---|
+| `scene_type` | 0 自建应用 / 1 应用商店应用 / 2 个人应用商店应用 / 3 未知应用类型 |
+| `owner.type` | 0 飞书科技 / 1 飞书合作伙伴 / 2 企业内成员 |
+| `create_source` | `developer_console` 开发者后台 / `base` 多维表格自动化流程创建的应用 / `app_engine` 飞书 aPaaS / `bot_builder` 机器人助手 / `aily` aily(智能伙伴搭建平台) / `unknown` 未知来源 |
+| `status` | 0 停用状态 / 1 启用状态 / 2 未启用状态 / 其它未知状态 |
+| `mobile_default_ability`、`pc_default_ability` | `gadget` 小程序 / `web_app` 网页应用 / 其余（含空）机器人 |
+
+列表按「应用类型、所有者类型、创建来源、状态」成列展示，顶部分类 tab 与状态下拉按 `status` 三态（启用 / 停用 / 未启用）过滤；移动端与 PC 端默认能力放在详情弹窗；导出 CSV 带全部分类列。
+
+上游地址默认 `https://open.feishu.cn`，可用环境变量 `FEISHU_OPEN_BASE` 覆盖（联调/私有化场景）。
+
+权限与错误：该接口要求应用具备「获取企业内全部应用的信息」权限并已发布版本。错误码映射到可读提示——`10003/10014/99991663` → 凭证无效；`211006` → 权限缺失；`99991663/99991661`（列表阶段）→ token 失效；其余原样回传 code/msg。
+
+只保留真实接口，无演示数据兜底；应用启停不在本平台执行，操作列统一展示「后台启停」提示，引导到开放平台管理后台操作。
+
+### 7.2.4 文件查看：并发遍历
+
+文件查看一次要翻几百页，原来是「队列串行 + 断点续查」：每轮取队首目录拉一页，把子目录推回队尾。现在是同一套队列、多个 worker 并行消费：
+
+- worker 数量 = CPU 核数，`clamp(3, 5)`，即 3–5 个文件夹同时在被查询（日志会打印「并发线程数 N（CPU X 核）」）。
+- 每个 worker 的处理粒度是「一个文件夹的一页」：按 `page_token` 翻页，还有下一页就把同目录带新 token 放回队列，谁空闲谁接着翻。
+- 发现子文件夹就推回队列，等价于当前 worker 继续往下一层递归，但其他 worker 可以同时处理别的分支。
+- 用 `in_flight` 计数防止提前收尾（队列空但还有请求在飞时不算完成）；云盘队列清空、且没有在飞的请求时，由一个 worker 拉知识空间列表并切到知识库阶段。
+- 断点保存按 900ms 节流，阶段切换 / 达到上限 / 完成时强制保存；`visited` 去重和队列操作都在锁内，不会重复拉同一个目录。
+- 频率控制沿用「预约槽位」：云盘 100ms 一次、知识库 600ms 一次，多个 worker 共享槽位排队，不会超过飞书接口限制。
+
+### 7.3 输出 DTO
+
+```rust
+#[derive(Serialize, Clone)]
+pub struct AppEntry {
+    pub app_id: String,
+    pub name: String,
+    pub enabled: bool,           // 开启 / 关闭（status=1 为开启）
+    pub created_at: String,      // 列表接口不返回，展示「—」
+    pub icon: String,            // 前端图标 key
+    pub color: String,           // 图标配色 key
+    pub avatar: Option<String>,  // 飞书返回的应用头像
+    pub owner_type: i32,         // 0 飞书科技 / 1 飞书合作伙伴 / 2 企业内成员（缺失为 -1）
+    pub create_source: String,   // developer_console / base / aily … 缺失为空串
+    pub status_code: i32,        // 0 停用 / 1 启用 / 2 未启用
+    pub scene_type: i32,         // 0 自建 / 1 应用商店 / 2 个人应用商店 / 3 未知
+    pub mobile_ability: String,  // gadget / web_app / 其它（前端映射成小程序/网页应用/机器人）
+    pub pc_ability: String,      // 同上
+}
+
+#[derive(Serialize)]
+pub struct AuditAppOutput {
+    pub apps: Vec<AppEntry>,
+    pub summary: AppSummary,
+    pub elapsed_ms: u64,         // 查询耗时
+    pub queried_at: String,      // 查询时刻
+    pub pages: u32,              // 接口翻页次数
+}
+
+#[derive(Serialize, Clone)]
+pub struct AppSummary {
+    pub total: usize,
+    pub enabled: usize,
+    pub disabled: usize,
+}
+```
+
+前端按 `AuditAppOutput` 渲染查询凭证卡、带状态筛选与搜索的应用表格及分页，表格上方标明数据来源（「飞书开放平台 · 循环 N 页 · X ms」）；状态用圆点区分开启 / 关闭，行内「详情」弹窗展示应用信息，启停列只提示到开放平台后台操作。查询失败时在凭证卡下方展示红色错误条（含错误码与排查建议）。审计页整体撑满内容区、不出现纵向滚动条：表格卡按可用高度计算每页条数（`fitAuditRows()`），窗口尺寸变化时重算重渲染，卡片底边与内容区底部对齐并留白。
+
+### 7.4 模块：文件查看（file_view）
+
+输入 `user_access_token`（`u-` 开头，代表具体用户），以该用户身份遍历三个来源，单个来源失败不影响其余结果。
+
+| 来源 | 接口 | 说明 |
+|---|---|---|
+| 云盘（我的云空间） | `GET /open-apis/drive/v1/files` | `folder_token` 为空取根目录，每页 200 条；接口不递归，逐层对 `type=folder` 继续翻页递归（同层 8 并发、单目录最多 10 页），深度上限 12；文件夹只用于下钻，不作为结果行展示 |
+| 知识库 | `GET /open-apis/wiki/v2/spaces` + `GET /open-apis/wiki/v2/spaces/:space_id/nodes` | 先列出可见空间（每页 50），再按 `parent_node_token` 递归子节点（`has_child=true`） |
+| 我的文档库 | `GET /open-apis/wiki/v2/spaces/my_library/nodes` | `space_id` 可直接写 `my_library`（空间列表接口本身不返回我的文档库） |
+
+身份与提示：`GET /open-apis/authen/v1/user_info` 取当前用户名称与 `open_id` 用于页面标识（失败仅记提示）。单来源失败按错误码翻译成中文提示收集到 `warnings`，前端在列表上方集中展示，例如 `1061004` 云盘目录无权访问、`131006` 知识库缺少空间/节点权限、`131005` 资源不存在；token 级失效（`99991663/99991661`）直接作为整体错误抛到凭证卡下方。
+
+所有者过滤：云盘文件按 `owner_id` 与当前用户 `open_id`（`authen/v1/user_info`）比对，只保留“我是所有者”的文件，别人创建/共享给我的会被丢弃并在 `summary.filtered` 计数、页面标签显示「仅本人所有 · 过滤 N 条他人文件」。`owner_id` 依赖「获取用户 ID」字段权限，缺失时为空，这部分文件按保留处理并给出提示（避免把全部文件误杀）。知识库与「我的文档库」的节点同样解析 `owner`（open_id），与当前用户比对，非本人所有的节点丢弃并计入同一个 `summary.filtered`；`owner` 为空时回退 `creator`，两者都为空则保留并提示「未返回所有者信息」。
+
+限制：结果最多 3000 条、请求最多 400 次，超出会追加截断提示；云盘与知识库只读，不提供启停/移动操作。
+频控：`src/ratelimit.rs` 提供进程内唯一的全局发送槽 `GLOBAL_SLOT`（70ms 一个，约 14 次/秒，严格低于飞书 15 次/秒）：文件查看的云盘 / 知识库 / 空间列表 / 重试直接走它（知识库另叠加 100 次/分钟独立槽，取较晚时刻），通讯录、审计、授权、祝福等所有经 `api_log::send` 发出的请求，以及工具页「测试接口」调用、MCP 代理转发，都在入口处排队，因此任何模块的并发都不会把总速率顶过上限；命中 429 / 99991400 时回退全局槽并按 Retry-After 重试。
+超时：单次上游请求 25s 超时（连接 8s）；**整次查询不设时间上限**，靠条数上限（5000）与请求数上限（1000）兜底，递归与分页（`page_token`）正常跑完。前端不设整次请求超时（`timeout: 0`），查询期间按钮显示「查询中… Ns · 已检索到 N 个文件」。
+
+输出 `FileViewOutput { files, summary{total,drive,wiki,personal}, warnings, required_scopes, identity, elapsed_ms, queried_at }`，`FileItem` 含 `name / kind / source / source_name / path / modified_at / url`。
+
+权限补全：当上游返回 `99991679`（用户身份缺少 scope）时，其 `msg` 会形如
+`required one of these privileges under the user identity: [wiki:wiki, wiki:wiki.readonly, wiki:space:retrieve]`，
+后端用 `extract_scopes()` 汇总去重成 `required_scopes`，前端把缺失项渲染成标签，并提供「复制权限 JSON」按钮，生成开发者后台「权限管理 → 批量导入/导出权限」可直接粘贴的结构：
+
+```json
+{
+  "scopes": {
+    "user": ["wiki:wiki", "wiki:wiki.readonly", "wiki:space:retrieve"]
+  }
+}
+```
+
+凭证卡另提供「复制权限清单」，给的是文件查看模块的完整用户身份权限（`drive:drive` / `wiki:wiki` / `authen:user_info`，只读场景可换成 `drive:drive.readonly` / `wiki:wiki.readonly`）。
+
+## 8. 前端结构
+
+前端是独立的纯静态目录 `frontend/`（按「页面骨架 / 样式 / 脚本」分层，零构建工程），后端只提供 `/api/*` 并开启 CORS。前后端可分别部署：前端任意静态服务器 / 本机开发端口，后端 8899；本地运行时为了「双击即用」，后端顺带用 `ServeDir` 托管这份目录。
+
+```
+frontend/
+├── index.html                 页面骨架：标题栏 + 侧边栏 + 主区 + 全局挂载点
+├── css/
+│   ├── base.css               设计变量、重置、按钮、输入、弹窗、Toast
+│   ├── layout.css             标题栏、侧边栏、主区、面包屑
+│   ├── square.css             欢迎横幅、模块卡片、占位卡
+│   ├── module.css             通用工作台（work-panel / config-grid）
+│   ├── audit.css              应用审计：凭证卡、表格、Tab、分页、状态、操作
+│   └── files.css              文件查看：单行凭证卡、来源提示条、类型/来源标签
+└── js/
+    ├── config.js              视图状态 + 图标字典
+    ├── api.js                 apiGet/apiPost/loadModules/enableModule/runModuleApi/actModuleApi
+    ├── ui.js                  escapeHtml/toast/openModal/iconBox/iconGlyph
+    ├── nav.js                 侧边栏、顶栏、视图切换、进入模块
+    ├── square.js              模块广场（横幅 + 已开通 / 可开通卡片）
+    ├── workspace.js           通用模块工作台（按元数据渲染表单并执行）
+    ├── audit.js               应用审计视图（查询 / 筛选 / 分页 / 详情 / 导出）
+    ├── files.js               文件查看视图（token 查询 / 来源筛选 / 提示条 / 导出）
+    └── main.js                启动入口：心跳保活 + 首屏渲染（支持 ?module=key 深链）
+```
+
+前后端契约：
+
+- 后端 `src/http/static_files.rs` 只做文件系统托管（`GET /` → `index.html`，其余路径 → 目录内文件），不再 `include_str!` 内嵌；前端目录按 `PLATFORM_FRONTEND` → 可执行文件同级 → 源码根的顺序查找。
+- `src/http/mod.rs` 在外层加 CORS（`allow_origin(Any)`、GET/POST/OPTIONS、`content-type`），独立端口的页面可直接调用接口。
+- 前端 `js/config.js` 的 `API_BASE`：`?api=` 参数 > `window.__API_BASE__` > 自动推断（同源 8899 用同源，其他端口 / `file://` 指向 `http://127.0.0.1:8899`）。
+- 独立起前端：`python3 -m http.server 5173 --directory frontend`，打开 `http://127.0.0.1:5173/` 即可。
+
+视图分层：
+
+```
+工作台（默认）
+├── 顶栏：模块广场标题 + 全局搜索 + 通知
+├── 内容区：欢迎横幅（统计）→ 已开通模块卡 → 可开通模块卡 + 占位卡
+└── 进入模块后
+    ├── 顶栏：面包屑「工作台 › 模块名」+ 使用说明
+    └── audit_app：凭证卡 → 表格卡（Tab / 搜索 / 导出 → 分页）
+        其余模块：通用工作台（元数据驱动表单 + 结果 JSON）
+```
+
+要点：
+
+- 模块元数据以后端 `/api/modules` 为准，前端不硬编码模块清单；`frontend/js/nav.js` 的 `openModule()` 只做「专属视图 vs 通用工作台」的映射。
+- 通用表单渲染器：遍历 `inputs` 生成输入项，提交时按字段 key 组装 JSON。
+- 未开通模块只展示卡片和开通入口；开通后进入侧边栏导航。
+- 生命周期：前端每 2 秒 `GET /api/ping` 只用于标记存活。**刷新页面、关闭标签、点标题栏 ✕ 都不会让服务退出**；
+  只有两种方式真正退出：左下角「设置 → 退出程序」（设置菜单里仅这一项）调 `POST /api/shutdown`，或手动结束进程。
+  标题栏 ✕ 只 `window.close()` 关掉当前窗口并提示「程序继续运行」。
+  如需“空闲自动退出”，启动时设 `PLATFORM_IDLE_EXIT_SECS=15` 即可恢复。
+- 重复启动：端口 8899 已被占用且 `/api/ping` 可达时，新进程直接打开页面并退出（不会 panic，也不会起第二个实例）。
+- 前端改动无需重新编译后端（文件系统托管，刷新即生效）；仅改 Rust 侧才需 `cargo build`。
+
+## 9. 配置、开通状态与存储
+
+### 9.1 本地配置文件
+
+第一版存 JSON（如 `~/.config/platform/config.json` 或可执行文件同级目录）：
+
+```json
+{
+  "port": 8899,
+  "enabled_modules": ["audit_app"],
+  "ai": {
+    "provider": "openapi",
+    "base_url": "...",
+    "model": "...",
+    "api_key_ref": "..."
+  }
+}
+```
+
+### 9.2 凭证处理
+
+- `app_secret`、模型 `api_key` 属于敏感信息：默认仅本次请求使用，不写日志、不回显到前端；
+- 确需持久化时，第一版可本地加密文件，后续接入系统 keyring；
+- 上游 token 做短期内存缓存，过期自动刷新。
+
+## 10. 安全与健壮性
+
+- 服务只绑定 `127.0.0.1`，不开放局域网访问；
+- 上游请求设置超时与重试上限，避免页面长时间挂起；
+- 上游错误信息剥离内部堆栈/细节，前端只展示可读提示；
+- 所有模块入参做服务端校验，不信任前端传来的字段类型；
+- 日志中对 secret、token 做脱敏。
+
+## 11. 现有代码对照与重构动作
+
+| 现状 | 目标 |
+|---|---|
+| `api.rs` 集中放接口与飞书解析逻辑 | 拆到 `http/` 与 `modules/audit_app/`；通用响应进 `http/response.rs` |
+| `main.rs` 路由仅 do_action / ping | 按第 6 节路由表装配模块、AI、配置路由 |
+| 前端 `Modules` 硬编码模块 | 元数据由后端下发，前端保留渲染器映射 |
+| 无统一错误类型 | 引入 `ModuleError` / `AiError`，统一转 HTTP 响应 |
+
+### 需补充的 Cargo 依赖（按需）
+
+- `async-trait`：异步 trait 定义；
+- `uuid`：模块/请求标识；
+- `keyring`（可选）：系统钥匙串存凭证；
+- `sqlx`（可选，后期）：替换 JSON 文件存储。
+
+## 7.5 凭证管理（系统配置）
+
+- 左侧栏新增「系统配置」分组，下设「凭证管理」页（`js/credentials.js` + `css/credentials.css`），顶栏面包屑为「工作台 › 凭证管理」。
+- 落盘只存 `{ id, name, appId, createdAt }`（`localStorage` 键 `platform.credentials.v1`），`id` 由 `crypto.randomUUID` 生成，是内部唯一标识。
+- **真实 App Secret 永不落盘、永不显示**：只放在页面内存的 `credSecrets`（Map），刷新页面即清空。列表里密钥列固定显示 `********`，没有「显示明文」入口；内存里没有密钥时该行出现「填写密钥」，用 `prompt` 补填，同样只进内存。
+- 每行可复制、删除（删除走 `confirm`，同时清掉内存中的密钥与授权）。
+- 列表新增「用户身份」列：点 `👤 用户授权` 用这条凭证发起飞书 OAuth，授权完成后该行显示 `● 姓名` 和「退出」。uat 同样只存内存（`credAuth`，key 为凭证 id），刷新页面即失效。密钥不在内存时会先提示补填 App Secret。
+- 读到旧数据里残留的明文 `appSecret` 时，加载时搬进内存并立刻从 `localStorage` 重写剥离。
+- 复制写入剪贴板的是加密载荷：`{ "__platform_credential": 2, id, page, ts, alg, data }`。名称/AppID/AppSecret 用 Web Crypto 的 AES-GCM-256 加密后放在 `data`（`base64(iv).base64(密文)`），剪贴板里看不到任何凭证明文。
+- 加解密密钥是首次使用时随机生成的 32 字节，存在 `localStorage` 的 `platform.credentials.key`，同浏览器所有页面共用；换浏览器或把内容发到别的机器上则解不开（会提示无法解密）。`crypto.subtle` 不可用（非安全上下文）时降级为 XOR-B64 混淆，同样不落明文。
+- `id` 与 `page` 保持明文：前者用于「本机是否已有同一条凭证」，后者用于判断「是不是当前页面自己复制的」。
+- 识别规则：`page` 与当前页 id 相同 → 视为「当前页面自己复制的」，不提示也不允许添加；`page` 不同且本机没有同 `id` 的记录 → 顶部弹出「检测到您有凭证可以添加」+「一键添加」。
+- 触发时机：窗口 `focus`、`visibilitychange`、页面内 `paste`、以及停留在该页时每 3s 轮询；`navigator.clipboard.readText()` 无权限时静默失败，另提供「检测剪贴板」按钮供用户手动触发授权。
+- 一键添加沿用来源页的 `id`，便于追溯同一条凭证；若同 id 已存在则只提示「该凭证已存在」。
+
+## 7.6 身份选择（应用身份 / 用户身份）
+
+应用审计与文件查看共用一套身份条（`js/identity.js` + `css/identity.css`），位于两个页面的凭证卡片顶部。**密钥只在「凭证管理」录入一次**：其他页面只传 `app_id`（不传 `app_secret`），后端按 AppID 从本机加密存储解密取密钥；同一 appId 的 token 走 `token_cache` 共用，改名、多条同 appId 凭证都不会重复换 token。没选过凭证时自动落到第一条。两种身份的区别只在于用哪个 token 调上游：
+
+| 身份 | token 来源 | 适用 |
+| --- | --- | --- |
+| 应用身份 | `POST /open-apis/auth/v3/tenant_access_token/internal` 现场换取，仅内存 | 应用审计拉取企业应用列表；文件查看查应用被授权的资源 |
+| 用户身份 | 飞书 OAuth 授权后换 `user_access_token`，仅内存 | 以本人身份读云盘 / 知识库 / 我的文档库 |
+
+### 交互形态
+
+- 页面不再有 AppID / AppSecret 输入框，也不再接受手工粘贴 uat，**也不再就地填密钥或发起授权**：身份条只剩「应用身份 / 用户身份」两个切换按钮 + 一条凭证下拉（内容来自「系统配置 → 凭证管理」）+ 一个状态点（绿＝当前身份已就绪，灰＝未就绪，点一下跳凭证管理）+ 一句「密钥 / 授权在凭证管理里设置」。密钥补填与用户授权统一在凭证管理页完成。
+- 未选凭证或还没添加过凭证时，身份条改为提示「还没有凭证，先去凭证管理添加一条」+「＋ 新增凭证」，点按钮直接跳转凭证管理页。
+- 查询时若密钥不在内存或凭证未授权，直接提示并跳到凭证管理页，不在本地弹输入框。
+- 布局是「左切换、右内容」：左侧固定两个身份按钮，右侧放凭证下拉与就绪状态点，切身份即整块替换。
+- 右侧紧跟一枚 token 胶囊：**应用身份自动显示 TAT**（用凭证换 `tenant_access_token`，后端按 `app_id` 缓存），**用户身份自动显示 UAT**（取自分页已授权会话）。两者都脱敏展示（前 10 位 + … + 末 4 位）并带剩余有效期，点一下复制完整值；未就绪时胶囊变成灰色入口「密钥未载入 · 去凭证管理填写」/「未授权 · 去凭证管理发起」。
+- 查询 / 重置按钮单独一行右对齐（`.id-actions`），与身份区分离。
+- 取值来源：AppID 直接读所选凭证对象，AppSecret 读内存 `credSecrets`（由凭证管理页的「填写密钥」写入，`platform-credentials-changed` 事件会通知身份条刷新状态点）；uat 来自凭证管理页完成的授权，跨页面由后端会话回查同步。
+
+### 请求参数
+
+- 应用身份：`{ identity: "app", app_id, app_secret }`
+- 用户身份：`{ identity: "user", user_access_token }`
+- `audit_app` 与 `file_view` 的 `meta.inputs` 都改为非必填，改由 `run` 内部按身份校验，缺字段时返回可读提示。
+
+### 用户授权流程（`src/http/oauth.rs`）
+
+1. `POST /api/auth/oauth/start`：body `{ app_id, app_secret }`，后端生成一次性 `state`（时间纳秒 + 自增序号），把凭证挂在内存里 30 分钟，拼出授权页 URL 返回：
+   `{accounts_base}/open-apis/authen/v1/authorize?client_id=…&redirect_uri=…&state=…&scope=offline_access`
+2. 前端 `window.open` 打开该 URL，用户扫码/登录确认授权。
+3. 飞书跳回 **`http://127.0.0.1:8899/?code=&state=`**（默认 redirect_uri 就是平台根地址）。侧栏页面启动时 `main.js` 的 `handleOAuthCallback()` 识别 query 里的 code/state，带着它们 `POST /api/auth/oauth/exchange` 换 token；后端调 `authen/v2/oauth/token` 拿 `access_token` / `refresh_token`，再调 `authen/v1/user_info` 取姓名与 open_id，会话（含 refresh_token 与其过期时间）**加密落盘到 `.data/user_auth.json`**，页面显示「授权成功：某某」并在 1.6 秒后尝试关闭本窗口。
+5. 兼容保留 `GET /api/auth/oauth/callback`（旧地址，返回 HTML 结果页，不含任何 token）。
+6. 前端轮询 `GET /api/auth/oauth/result?state=`：`pending` / `ok`（带 uat、姓名、剩余有效期、`auto_refresh`）/ `none`。
+7. `POST /api/auth/oauth/revoke` 可清掉某个 state / app_id 的会话，并同步把 `.data/user_auth.json` 里的记录删除。
+
+可配置环境变量：`FEISHU_OPEN_BASE`（默认 `https://open.feishu.cn`）、`FEISHU_ACCOUNTS_BASE`（默认 `https://accounts.feishu.cn`）、`PLATFORM_REDIRECT_URI`（默认 `http://127.0.0.1:8899`）。**该回调地址必须登记在开放平台「安全设置 → 重定向 URL」白名单里，否则授权页会拒绝跳转。**
+
+### 授权状态的跨页面同步与自动续期
+
+授权会话（uat + refresh_token + 过期时间）AES-256-GCM 加密保存在 `.data/user_auth.json`，服务启动时 `restore_from_disk()` 装回内存，**重启服务、刷新页面都不需要重新授权**：
+
+- 后台任务每 5 分钟调一次 `auto_refresh()`：剩余有效期不足 15 分钟的会话用 refresh_token 换新 uat（`grant_type=refresh_token`），成功后覆盖内存与磁盘，失败只记日志、不影响已有 token（2 小时内仍可用）。
+- `GET /api/auth/oauth/session?app_id=…` 在返回前会检查剩余时间，不足 5 分钟就先续期再返回，所以任何页面取 uat 都是无感的。
+- 没拿到 refresh_token（应用没开通 `offline_access` 权限）时，会话仍会保存，但只能用到 uat 过期，凭证页会在「用户身份」列标出是否自动续期。
+- `POST /api/auth/oauth/persist` 把当前内存会话立即落盘（平滑升级用）。
+
+- `GET /api/auth/oauth/session?app_id=…`：按凭证 App ID 取回最近一条未过期会话（含 `state` / 姓名 / 剩余有效期），没有则 `status: "none"`。
+- `GET /api/auth/oauth/sessions`：当前进程内全部有效会话列表，凭证管理页用它恢复每行的「用户身份」列。
+- 前端 `js/identity.js` 的 `idHydrate(scope)` 在身份条每次渲染后按当前凭证回查，命中就直接渲染成「● 姓名（约 N 分钟）+ 退出」；窗口重新获得焦点（`focus`）、页面重新可见（`visibilitychange`）、以及 `localStorage` 凭证变化（`storage`）时都会重新对齐。
+- `js/credentials.js` 的 `credSyncSessions()` 在凭证页加载和重新聚焦时把后端会话回填到「用户身份」列；授权成功、退出授权时两个页面互相刷新。
+- `POST /api/auth/oauth/revoke` 支持 `{ state }` 或 `{ app_id }`（后者清掉该应用的全部会话），刷新后拿不到 `state` 时也能退出。
+
+### 凭证信息下方的高级筛选卡
+
+应用审计与文件查看在身份卡下面各放一张**独立卡片**（`.filter-card`，白底+边框+圆角+轻阴影，与身份卡分开），所有条件与按钮**同一行**：左侧是「高级筛选」标签加条件控件，右侧是「🔍 查询 / 重置」；`flex-wrap: nowrap` 保证不换行，窗口过窄时卡片内部横向滚动而不是折行。
+
+- 应用审计：状态（全部 / 已开启 / 已关闭）、关键词（应用名称或 AppID）、排序（默认 / 名称 A→Z / 已开启优先）。
+- 文件查看：来源（全部 / 云盘 / 知识库 / 我的文档库）、关键词（名称、路径或知识库名）、排序（默认 / 名称 A→Z / 按来源）。
+- 条件即时生效（`oninput` / `onchange` 直接重绘表格，只作用于已拉取的结果，不发新请求）；「查询」才向后端拉数据。
+- 表格卡头部的「全部 / 已开启 / 已关闭」等胶囊改为只读统计，不再承担切换职责；原来表格右上角的搜索框已并入筛选卡关键词，避免两处入口。
+- 名称排序用 `nameSortKey()`（`ui.js`）：英文/数字开头排在前面按字母序，中文排在后面按拼音，避免 ICU 把中文整体排在最前。
+
+### 断点指纹
+
+文件查看的断点按身份区分：应用身份用 `app:{app_id}:{TAT 哈希}`，用户身份用 `uat` 的哈希。指纹带上 token 哈希是有意为之——凭证换了应用或重新授权、TAT/UAT 更新后就是另一个身份，旧断点直接作废；同一 TAT（后端缓存到过期前 2 分钟）期间仍可续查。
+
+## 12. 分阶段落地路线
+
+**阶段一：MVP 骨架**
+1. 目录重构，落地 `AppState`、注册表、统一响应；
+2. 模块目录接口；
+3. 应用审计模块跑通（换 token → 查应用 → 状态表格）；
+4. AI 纯对话通道（OpenAI 兼容，SSE 流式）。
+
+**阶段二：产品化**
+1. 配置持久化、模块开通状态管理；
+2. 凭证安全存储与脱敏；
+3. 模块表单/结果通用渲染器完善；
+4. 错误处理、超时、日志规范。
+
+**阶段三：能力增强**
+1. AI 知识增强：接入检索（本地索引或 ByteRAG），回答带出处；
+2. 对话历史、反馈入口；
+3. 新模块按 trait 持续扩充；
+4. 打包发布为各平台单二进制，评估自动更新。
+
+### 7.4.1 我的文档库（my_library）拉取
+
+- 接口 `GET /open-apis/wiki/v2/spaces/my_library/nodes`，space_id 直接用 `my_library`（官方文档明确支持 My Document Library）。
+- 分页 `page_size=50`；因权限过滤可能返回空列表但 `has_more=true`，因此以 `has_more` 决定是否继续翻页，不以 items 为空判断结束。
+- `has_child=true` 的节点按 `parent_node_token` 继续下钻（个人库最多两层）；`obj_type` 为 `folder`/`catalog`（数字枚举 9/10）时只下钻不展示。
+- `obj_type` 实际返回字符串（`doc`/`docx`/`sheet`/`bitable`/`mindnote`/`file`/`slides`/`folder`/`catalog`），解析时同时兼容数字枚举，避免类型判断丢失导致误当作文件。
+- 该来源展示名统一为「我的文档库」，与飞书客户端一致；若拉取为空且无权限报错，提示卡会说明“个人库为空或 token 缺 wiki:wiki”。
+
+### 7.4.2 接口频控（限速与重试）
+
+- 云盘列表 `GET /open-apis/drive/v1/files` 官方限速 20 次/秒，代码按 10 次/秒（`DRIVE_INTERVAL_MS=100`）排队，留 50% 余量。
+- 知识库节点 `GET /open-apis/wiki/v2/spaces/:space_id/nodes` 官方限速 100 次/分钟，代码按 100 次/分钟（`WIKI_INTERVAL_MS=600`）排队。
+- 两个通道各自维护一个「下一个可用发送时刻」（`DRIVE_SLOT` / `WIKI_SLOT`），并发请求先预约时间槽再并行等待，不会互相阻塞。
+- 命中限流（HTTP 429 或业务码 `99991400`）时最多重试 3 次：优先按响应头 `Retry-After` 退避，无该头则 800ms 指数退避；同时把该通道的槽位整体后移，避免其余请求继续撞墙。
+- 触发次数通过原子计数 `THROTTLE_HITS` 汇总，写入提示卡（“本次查询触发飞书接口频控 N 次…”）。
+- 不再设置整次查询时间预算，也**不再设单轮请求次数上限**：飞书频控按时间窗口（每秒 / 每分钟）重置，本地 `ratelimit` 全局槽已把速率压在 15 次/秒以内，累计请求数再多也只是耗时更长。仅保留结果条数上限 `MAX_FILES=5000`；前端请求不设超时（`timeout: 0`，不挂 AbortController）。查询按钮在查询中变为「⏹ 中止查询」，不再只是禁用。历史断点里由旧版 1000 次预算产生的提示在输出时被过滤掉，不再展示。
+
+### 7.4.3 断点续查与中止
+
+- 断点落在可执行文件同级新建的 `.platform_data/file_view_checkpoint.json`（debug 版同样落盘，否则进程重启无法续查），不受启动目录影响；该目录不可写时回退 `~/.platform/`。文件经 `secure_store` 加密，只存 uat 的指纹（`DefaultHasher` 16 位十六进制），不落 token 明文。
+- 断点内容：`query_id`（查询 ID）、`created_at_ts` / `updated_at_ts`（unix 秒）、`stage`（drive / wiki / done）、`drive_queue`（每个待遍历目录的 `folder_token`、`page`、`page_token`）、`wiki_queue`（每个待遍历位置的 `space_id`、`parent_node_token`、`page`、`page_token`）、已收集的 `items`、`filtered` / `missing_owner` / `wiki_missing` / `requests` / `warnings` / `scopes`。
+- 查询 ID：每次新查询（或断点失效后重扫）生成 `q{月日时分秒}-{4 位随机}`，写入断点并保存在进程静态 `ACTIVE_QUERY_ID`；续查沿用原 ID，输出里回传 `query_id`，前端在来源标签行显示「查询 q… · 缓存至 HH:MM」。
+- 缓存期 2 小时（`CACHE_TTL_SECS=7200`）：每次保存刷新 `updated_at_ts`（滑动窗口）。`load_checkpoint` 读到超过 2 小时的断点会直接删除并按新查询处理；`progress` 与输出都返回 `cache_ttl_secs` / `cache_expires_at`，页面常驻一行提示「断点缓存 2 小时」，空态文案说明「期间关机或关闭页面，再次查询会接着剩余部分继续」。
+- 抓取改为「一次一页」的单步推进：`drive_page`、`wiki_page` 只请求一页并回传 `has_more` 与 `next_page_token`，由 `run` 的循环更新队列游标。每抓完一页就把断点落盘（先写 `.tmp` 再 `rename`，原子替换），因此中断点即当前目录/节点的第几页与下一页 `page_token`。
+- 恢复规则：指纹一致则读回断点继续（`resumed_files` 为开始时已有条数）；指纹不一致（换了 uat / TAT）、断点超出 2 小时缓存期或显式 `rescan=true` 就丢弃重来；`complete=true` 的结果直接复用，返回 `cached=true`，不再请求上游。
+- 中止：`POST /api/modules/file_view/abort` 置 `CANCEL`、删除断点并清零进度；`run` 循环每步检查 `CANCEL` 后退出，返回 `aborted=true` 与空结果。`save_checkpoint` 在 `CANCEL` 置位时直接返回，避免把已清空的记录又写回去。前端「重置」也会调用该接口清断点。
+
+- token 变更即失效：前端窗口聚焦 / 页面切换时强制回查一次身份（`idHydrate(scope, true)`、`idSyncToken(scope, true)`），一旦发现 uat 或 TAT 与上次不同，`idOnTokenChanged` 会先 `POST /api/modules/file_view/abort` 清掉后端断点，再由 `filesDropCache()` 清空界面上的旧结果并提示「查询身份已更新，已清空上次的缓存结果，请重新查询」。
+
+### 7.4.4 实时进度
+
+- `GET /api/modules/file_view/progress` 返回 `{ running, files, requests, query_id, cache_ttl_secs, cache_expires_at }`。
+- 后端用原子计数：`PROGRESS_RUNNING`（查询进行中）、`PROGRESS_FILES`（已解析到的文件条数，云盘逐页累加、知识库逐节点累加）、`PROGRESS_REQUESTS`（已发出的上游请求数）。
+- 前端查询期间每 800ms 轮询一次，按钮文字保持「查询」（仅禁用），列表空态与来源标签显示「已检索到 N 个文件（已请求 M 次）」；查询结束由 `finally` 重渲染，标签恢复为耗时与所有者信息。
+
+## 7.7 模块：祝福卡片（blessing）
+
+面向人文关怀场景，已纳入默认开通的模块（`enabled_modules` 含 `blessing`），在「模块广场 → 已开通模块」里以 🎁 卡片呈现。
+
+### 四类场景
+
+| 场景 | 触发时机与数据来源 | 收件人 |
+|---|---|---|
+| `onboard` 入职祝福 | 飞书「成员入职」事件（`contact.user.created_v3`）经长连接收到后，写入 `.platform_data/blessing_onboard_queue.json` 暂存，等人点「发送选中」 | 本人（按事件里的 open_id） |
+| `birthday` 生日祝福 | 通讯录「出生日期」自定义字段（TEXT）。成员名单不能只取根部门：`find_by_department` 只返回该部门**直属**成员，必须「根部门 + 全部子部门」逐个拉（`GET /contact/v3/departments?parent_department_id=0&fetch_child=true&page_size=50` 拿到 1007 个部门，跳掉 `member_count=0` 的，32 路并发拉成员，去重后 560 人，首次约 20s，之后长期命中缓存（见下「通讯录名单缓存（按凭证）」）；`page_size` ≤ 50），字段值用批量接口 `GET /contact/v3/users/batch?user_ids=a&user_ids=b&user_id_type=open_id&department_id_type=open_department_id`（`user_ids` 必须重复传，一次 50 人，237 人约 5s），从 `data.items[].custom_attrs` 里按 id 取值，`value` 是对象形如 `{ "text": "2026-12-06" }`；没返回 `custom_attrs` 说明该人没填，直接忽略。MM-DD 等于今天 | 本人 |
+| `festival` 节日祝福 | 无需「本人 / 上级」，发到选定的目标：人员、部门（展开为部门里每一个人）、机器人所在群组 | 人员按 `open_id`，群按 `chat_id` |
+
+目标选择器（弹窗）的三个页签都带头像：人员取 `GET .../org/users` 返回的 `avatar`，群组取 `GET .../chats` 返回的 `avatar`（后端从 `user.avatar.avatar_72` / 应用或群的 `avatar` 字段取，均走 `https://s1-imfile.feishucdn.com/...`，无值或加载失败时退回名字首字的文字头像）；部门无头像字段，固定用文字头像（名字首字）。
+| `anniversary` 入职周年 | 通讯录 `join_time` 同年同月同日、且工龄 ≥ `yearsMin` | 本人 |
+
+数据来源说明：入职来自长连接事件（需在飞书开发者后台订阅「成员入职」事件）；生日与周年来自通讯录接口（`/contact/v3/users/find_by_department` 与 `/contact/v3/users/:id`，生日字段取决于企业「人员档案」是否维护、以及应用是否被授予对应权限）；节日目标由页面上的选择器决定，人员/部门来自通讯录，群组来自机器人已加入的群。
+
+### 通讯录名单缓存（按凭证）
+
+- 位置 `.platform_data/blessing_org_members_{app_id}.json`（AES-256-GCM，0600），每个凭证各自一份，结构 `{ts, appId, items}`。旧版单文件 `blessing_org_members.json` 只在首次读取时按 `appId` 匹配搬到新路径，之后不再写入，切换凭证互不覆盖。
+- **不按时间过期**：只在收到「成员入职 `contact.user.created_v3` / 离职 `contact.user.deleted_v3`」事件时更新。`ws_relay` 带着事件所属的 `app_id` 调 `blessing::ingest_event(app_id, …)` → `request_refresh(app_id)` 记进待刷新集合，后台 `spawn_refresh_loop` 3 秒轮询、单次失败 60 秒退避，按凭证逐个重拉；重拉失败或拿到 0 人会还原旧缓存，页面不会突然变空。
+- **统一入口**：所有需要人员名单的地方（AI 用量查询的成员选择器、祝福目标选择器、节日目标）都走 `GET /api/modules/blessing/org/users?app_id=…`，命中缓存约 0.06s；只有该凭证第一次没有缓存时才走「根部门 + 全部子部门」全量扫（562 人约 13s，609 人约 13s）。
+- 状态查看：`GET /api/modules/blessing/org/meta?app_id=…` 返回该凭证缓存的更新时间与人数。
+
+「今日待发」不再使用配置里写死的名册：入职只列事件队列、生日/周年只列通讯录里命中的人、节日只列选中的目标；三类都为空时会在列表里说明各自缺什么。
+
+每类场景独立开关（`scenes[key].enabled`）、独立「同时通知直属上级」开关（`scenes[key].toLeader`）、入职场景另有 `scenes.onboard.overlay`（入职当天撞上生日/周年是否一起发，关掉就只发入职卡）、周年还有起始年数（`yearsMin`，默认 1；口径是「满 N 年及以上」，之后每年入职日都会发）。上级版本用单独模板，文案面向管理者。
+
+### 配置与存储
+
+- 位置：可执行文件同级 `.platform_data/blessing_config.json`（不可写回退 `~/.platform/`），debug 也落盘，因为这是用户配置而不是缓存；写入走 `.tmp` + `rename` 原子替换。
+- 结构：`{ version, auto:{enabled,time,lastRun}, identity:{mode,credId,appId}, scenes:{...}, festival:{name,chatId,chatName,members}, roster:[{id,name,empNo,openId,joinDate,birthday,leader,leaderOpenId,dept}], templates:{场景:{self,leader}} }`。
+- **配置里没有任何密钥**：`identity` 只记用哪条凭证，密钥仍只在凭证管理的加密存储里、内存中解密。
+- 迁移：`load_config` 里 `migrate()` 把 v1 配置升级到 v2（补节日场景、成员工号 `empNo`、节日群信息与新版模板），只覆盖 `templates/scenes/roster/festival`，身份与自动发送设置不动。
+- 首次使用（没有配置文件）时后端生成一份默认配置，成员的入职 / 生日 / 周年日期按「今天」生成，打开就有待发事件。页面不提供名册编辑界面，成员数据只存在配置里。
+
+### 卡片 JSON 与所见即所得
+
+- 单张卡片就是一个飞书消息卡片对象：`{ "config": {"wide_screen_mode": true}, "header": {"template": "blue", "title": {...}, "sub": {"tag":"plain_text","content":"DAY 1　{join_date} · {dept}"}}, "elements": [...] }`；`header.sub` 是标题下的副行。
+- 默认模板 8 份存 `src/modules/blessing_templates.json`（`include_str!` 编进二进制）：标题 → 正文 → 两块灰底信息块（`column_set` + `background_style:"grey"`）→ 寄语 → 双按钮 → 落款 `note`；配色生日 `orange` / 入职 `blue` / 节日 `orange` / 周年 `purple`，`header` 支持 `bg`、`color` 自定义浅底同色系标题。
+- 前端 `blessing.js` 自带渲染器 `blCardHtml`，把 JSON 直接画成卡片：`header`（含 `sub` 副行、8 种 template 配色）、`div`（lark_md）、`hr`、`note`、`action`、`image`、`fields`、`column_set`。
+- 编辑器是「textarea + 语法高亮镜像层」：textarea 文字透明、`pre` 层按 key / string / number 着色，两层同字号同 padding、滚动同步；输入 220ms 防抖解析，合法就写入 `cfg.templates[场景][版本]` 并立即重绘预览；非法只标红提示，保留上一次有效预览。
+- 变量：`{name}` `{leader}` `{join_date}` `{emp_no}` `{years}` `{date}` `{birthday}` `{company}` `{dept}` `{festival}` `{members}` `{chat_name}`；预览用「预览变量」网格（可直接编辑），发送时用该收件人真实数据替换——预览与实发同一套替换函数。
+
+### 发送与历史
+
+- 前端 `blToken()` 取发送凭证：应用身份用 `POST /api/auth/tenant_token`（密钥来自后端加密存储），用户身份用 `GET /api/auth/oauth/session?app_id=` 里已授权的 uat。
+- `POST /api/modules/blessing/run`，body `{ tenant_access_token | user_access_token, messages: [{open_id|chat_id, name, scene, to, title, identity, appId, card}], dry_run? }`；有 `chat_id` 走 `receive_id_type=chat_id`，否则走 `open_id`；`msg_type=interactive`。每条结果（成功 / 失败 / 网络错误）都写一条历史，返回 `{total, sent, failed, items}`。
+- 选群：`GET /api/modules/blessing/chats?app_id=` 用该凭证的密钥换 TAT 后调 `GET /open-apis/im/v1/chats?page_size=100`，只返回机器人已加入的群 `{chatId,name,members,description}`。
+- 历史存 `.platform_data/blessing_history.json`，最多 200 条，字段 `{t, time, message_id, receive_id, scene, to, name, title, identity, appId, status(sent|failed|recalled), message, card}`；`GET /api/modules/blessing/history?days=7&limit=120` 返回 `{items, counts, days, path}`。
+- 撤回：`POST /api/modules/blessing/recall` `{message_id, tenant_access_token|user_access_token}` → `DELETE {base}/open-apis/im/v1/messages/:message_id`，成功后把历史状态改成 `recalled`；页面**不做本地时限拦截**，按钮一直可点，能不能撤回以飞书接口返回为准。
+- 页面「今日待发」按成员、场景列出当天事件（勾选 / 类型徽章 / 副标题 / 本人·上级版·群聊标签 / 预览），「发送选中」批量发送；底部「历史发送记录」表格列 `msg_id / 类型 / 收件人 / 卡片标题 / 发送时间 / 状态 / 凭证 / 操作`，支持查看卡片、随时撤回、失败重发，表头显示「近 N 天 M 条 · 送达率」。
+- 自动发送：`auto.enabled=true` 且已到 `auto.time`、`auto.lastRun` 不是今天、且有待发事件时，页面打开 1.8s 后自动发送一次并写回 `lastRun`——限定「程序开着且页面在时」才发。
+
+## 飞书长连接（WebSocket）与事件日志
+
+### 后端直连（`src/ws_relay.rs`）
+
+- **由 Rust 后端自己建立并持有连接**，不依赖外部进程；页面关掉、浏览器退出都不影响连接，只有进程退出或点「断开」才会断。
+- 取地址：`POST {FEISHU_OPEN_BASE 或 https://open.feishu.cn}/callback/ws/endpoint`，header `locale: zh`，body `{"AppID":..,"AppSecret":..}`；成功返回 `data.URL`（wss，query 里带 `device_id`、`service_id`）与 `data.ClientConfig{PingInterval, ReconnectInterval, ...}`。
+- 协议帧自行编解码 `pbbp2.Frame`（手写 protobuf，不引第三方 crate）：`1 SeqID` `2 LogID` `3 service` `4 method` `5 headers(key,value)` `6 payloadEncoding` `7 payloadType` `8 payload` `9 LogIDNew`。
+  - `method=0` 控制帧（header `type=ping/pong`）：连上立即发一次 ping，之后每 `PingInterval` 秒一次；收到 pong 用其 `PingInterval` 覆盖心跳间隔。
+  - `method=1` 数据帧（header `type=event`）：payload 是事件 JSON；`sum>1` 时按 `seq` 分片缓存、按 `message_id` 合并（10 秒窗口）。
+  - 每个事件都**先回 ack 再落盘**：复制原帧的 seq/log/service/method/headers 并追加 `biz_rt`（实测收到的毫秒数），payload 为 `{"code":0}`。飞书要求 3 秒内回包，否则开放平台事件日志记「推送失败」并重推，所以 ack 走最短路径。
+  - ack 之后才做业务：解析 JSON、落盘、入职入队全部扔进 `tokio::task::spawn_blocking`，接收循环不写文件、不跑业务，避免写到磁盘慢时把后续事件的 ack 拖过 3 秒。
+  - 分片（`sum>1`）没凑齐时**先不 ack**（提前确认等于把事件丢了）；凑齐后合并、一次 ack。
+  - 重推去重：按 `header.event_id` 保留最近 2000 条，飞书因未收到 ack 而重推的同一事件只处理一次，日志与入职队列不会出现重复条目。
+- 断线按 `ReconnectInterval` 自动重连；取地址失败置 `failed` 并把错误信息带到前端。
+- **每个应用只允许一条长连接**：连接表以 `appId` 为键，新的连接注册时同 AppID 的旧连接被顶掉并 `abort`；已处于 `connected` 的应用再次调用 `connect` 直接返回现状，不会打断正在收事件的那条。
+- 前端 WebSocket 列只显示状态（`已连接 / 连接中 / 重连中 / 连接失败 / 未连接`），不再显示「已建立 N 条」——一个应用就只有一条。
+- **在线条数取飞书侧真值**：`GET /open-apis/event/v1/connection`（Bearer tenant_access_token）返回 `data.online_instance_cnt`，即该应用当前所有客户端连上的长连接总数（10 次/秒限流、无需权限）。后端 `/api/ws/status` 每项带 `online`，本地缓存 5 秒（前端 3 秒轮询）。列里显示成 `已连接 · 在线 1`；`online > 1` 时变红，说明除了平台这条还有别的客户端在连同一应用。未连接的凭证也在 `items` 里（`state=idle`），这样「平台没连但飞书侧有 1 条」也能看出来。
+- 接口：`POST /api/ws/connect`（`{appId, appSecret, name, credId}`，secret 只在内存传一次）、`POST /api/ws/disconnect`（`{appId}`）、`GET /api/ws/status`（`{total, items:[{appId,name,credId,state,count,attempt,message}]}`，`count` 恒为 0/1）。
+
+### 事件落盘与日志检索
+
+- 事件落到**程序同级 `.data/`**：`.data/ws-events-YYYY-MM-DD.jsonl`，一天一个文件，每行 `{t, time, appId, appName, credId, event, payload}`。
+- `GET /api/logs/ws?app_id=&event=&from=&to=&limit=&offset=`，倒序分页，返回 `{total, items, dir, files}`；`GET /api/logs/ws/meta` 返回 `{apps, events, dir}` 给筛选下拉用。
+- 前端 `frontend/js/logs.js`：单行筛选卡（应用 / 开始时间 / 结束时间 / event_key）+ 事件表（时间、应用、event_key、摘要），点行展开原始 JSON；模块广场里的「日志检索」（key `log`）默认开通。
+- 三个列表（事件 / 报错 / 推送）统一按可视高度分页：`logFitLimit()` 用「视口剩余高度 − 表头 − 分页器」算每页条数（最少 8 行、行高 40px），`logPagerHtml()` 输出与文件查看一致的页码式分页器（‹ 1 2 3 … n › + 「1–10 / 共 N 条 · 第 x / y 页」），先带 `limit` 再分页，页内不出现纵向滚动条。
+- 日志页整体布局：`.content.log-mode` 为 `display:flex` 纵向，`.log-page` / `.log-panel` 用 `flex:1 1 auto; min-height:0` 撑满内容区，只有列表区内部可滚。
+
+## 凭证存储（加密落盘）
+
+- 位置：程序同级 `.data/credentials.json`；加密密钥 `.data/.credkey`（32 字节随机，权限 0600）。两个文件权限都是 0600。
+- 算法：AES-256-GCM，每条凭证独立随机 nonce；文件里每项只有 `{id, createdAt, nonce, ct}`，名称 / AppID / AppSecret 全在密文里，没有明文。
+
+### tenant_access_token 缓存（`src/token_cache.rs`）
+
+- 三级来源：内存 HashMap → 本地 `.data/token_cache.json`（0600，重启后直接复用）→ 现换。
+- 刷新策略：离过期还剩 **不足 5 分钟**（或已过期）才换新的，换完同时写内存和本地；飞书 token 有效期 2 小时，正常一天只换几次。
+- 凭证侧联动：新建凭证、改密钥时先 `invalidate(app_id)` 清掉旧 token，新建时再异步预热一次，页面第一次用不用等换 token。
+- 所有取 token 的地方（祝福卡片、日志检索、`/api/auth/tenant_token`）都走这一个入口，不再各自现换。
+- 长连接联动：服务启动时对已保存凭证自动 `connect` 恢复 WebSocket；新建 / 覆盖凭证、改密钥时也会重建连接，页面不会停在「0 条未连接」。
+
+### 通讯录读取进度
+
+- 后端在 `org_users` 里维护全局进度（`PG_ACTIVE / PG_STAGE / PG_DONE / PG_TOTAL / PG_USERS`），分两个阶段：`members`（逐个部门拉，`done/total` = 部门数，`users` = 已去重人数）、`birthday`（每 50 人一批读自定义字段，`done/total` = 批数，`users` = 已解析出日期的人数）。
+- 页面轮询 `GET /api/modules/blessing/org/progress`（600ms），卡头「今日待发」后面的计数会变成 `97/304 · 251 人`，列表空态同时显示「正在读取通讯录：第 X/Y 个部门，已读到 N 人…」；读完自动停止轮询、恢复成「N 条」。
+- 并发保护：`org_users` 用一把 `tokio::sync::Mutex` 串行化，两个请求同时进来时第二个等第一个跑完直接吃缓存（不是各拉一遍 40s+）。
+- 后端启动后首次访问整表解密进内存；前端拿到的只有 `{id, name, appId, createdAt, hasSecret}`，**不再持有、也不再传明文密钥**。
+- 接口：`GET /api/credentials`、`POST /api/credentials`（同名 AppID 覆盖旧的，未带新密钥时保留原密钥）、`PUT /api/credentials/:id/secret`、`DELETE /api/credentials/:id`（该 AppID 下已无带密钥的凭证时才断开长连接）、`GET /api/credentials/:id/reveal`（仅本机前端复制用，返回密钥或 token）。
+- 密钥使用方：`/api/ws/connect`、`/api/auth/tenant_token`、`/api/auth/oauth/start` 在请求未带 `app_secret` 时，统一按 AppID 从内存表取。
+- 迁移：老版本存在 localStorage 的凭证，首次打开页面时自动 `POST` 到后端（不含密钥）并清掉 localStorage。
+
+### Token 类凭证（TAT / UAT）
+
+除了「AppID + AppSecret」的应用凭证，凭证页还能直接录 `tenant_access_token` / `user_access_token`：
+
+- 字段：凭证名称、App ID、类型（TAT / UAT）、Token、过期时间（可空）。不需要密钥；`kind` 取 `tat` / `uat`，与 `app` 区分。
+- 存储：和密钥一样整体加密进 `.data/credentials.json`（`{kind, token, expireAt}` 在密文体里），页面上 token 只显示 `********`。
+- 互不干扰：token 类凭证不覆盖同 AppID 的应用凭证，也不清 token 缓存；`secret_for` / `saved_brief` 只认带密钥的条目，所以不会被 `t-xxx` 挤掉。同一条 token 重复导入直接返回 `duplicate: true`，不再存第二份。
+- 过期：`expireAt` 存毫秒，列表按当前时间显示 `有效至 MM-DD HH:mm` / `已过期 · MM-DD HH:mm` / `未设置`。
+- 复制给别人：明文载荷 `{"__platform_token":1,"kind":"tat","name":"…","appId":"…","token":"…","expireAt":0}` 写进剪贴板，对方凭证页粘贴即可导入（token 本来就对外，没走加密）。
+- 剪贴板识别：`credParse` 认三种输入——上面这种载荷、裸 token（`^[tu]-[A-Za-z0-9_-]{20,}$`，首字母定 TAT/UAT）、以及原有的加密凭证 JSON。识别到后顶部提示条可「一键添加」；裸 token 缺 AppID，会先填进表单让人补齐。表单右上角「从剪贴板填充」也能直接把剪贴板内容填进各字段。
+
+### 授权管理（系统配置 · 内嵌飞书账号安全中心）
+
+- 侧栏「系统配置」下新增「授权管理」，`openAuthz()` 把内容区整块换成 iframe，直接加载 `https://accounts.feishu.cn/accounts/security/page/apply_authorization`，就是飞书客户端「账号安全中心 › 应用授权管理」的网页版：能看到自己授权过的应用、也能解除授权。
+- 地址栏 `?page=authz` 直达；`.content.authz-mode` 去掉内边距并锁滚动，iframe 撑满；其它页面入口（`switchSquare` / `openModule` / `openCredentials`）会移除该 class。
+- 该页依赖浏览器里的飞书登录态（第三方 cookie）。没登录或第三方 cookie 被拦时 iframe 里是空白，右上角「新窗口打开」可跳系统浏览器打开同一页面。
+- 飞书没有「查询用户已授权应用」「撤销应用授权」的开放 API，这个页只是官方页面内嵌，不是我们自己的实现。
+
+## 本地数据加密
+
+`src/secure_store.rs` 提供统一的本地存储加解密：AES-256-GCM，密文包格式 `{"v":"enc1","nonce":"…","ct":"…"}`，文件权限 0600，密钥复用 `.data/.credkey`（首次自动生成）。
+
+- 已加密：`blessing_config.json`、`blessing_templates.json`、`blessing_history.json`、`blessing_onboard_queue.json`、`blessing_birthdays.json`、`blessing_org_members.json`（均在 `.platform_data/`）、`token_cache.json`（在 `.data/`）。
+- 读兼容历史明文，写入一律加密；启动时对上述文件各做一次就地迁移（`migrate_file`），已加密的跳过。
+- `.data/ws-events-YYYY-MM-DD.jsonl` 事件日志按行加密（每行一个密文包，旧明文行仍可读）；`file_view_checkpoint.json` 断点同样走该层。
+- `credentials.json` 自带加密结构，不经过该层。
+- 密钥在 `.data/.credkey`，丢失后历史密文不可恢复，重装/迁移前建议先备份。
+
+## 刷新策略：人员增减事件驱动
+
+通讯录（成员名单 + 出生日期）不再按固定 TTL 定时全量重拉，改为**人员有增有减时才刷新**：
+
+- `ws_relay` 收到事件 → `blessing::ingest_event`：
+  - `contact.user.created_v3`（入职）：进待发队列 + 置位 `REQ_REFRESH`；
+  - `contact.user.deleted_v3` / `employee.resigned`（离职）：只置位 `REQ_REFRESH`，不进队列；
+  - 两份数据（生日名单、入职周年）共用同一份成员缓存，一次刷新同时生效；
+- 后台 `spawn_refresh_loop` 每 3 秒看一眼开关，置位就清掉成员缓存、全量重拉一次（含生日补齐），日志 `[refresh]`；失败 60 秒后重试；
+- **部门缓存单独驱动**：`contact.department.created_v3` / `deleted_v3` / `updated_v3` 只置位 `REQ_DEPT`，循环里单独调 `sync_departments` 重拉部门树（不碰成员名单）；部门批量调整时常连发多次事件，60 秒内合并成一次。人员入职 / 离职**不**刷新部门缓存；
+- WS 断线重连成功时补刷一次，避免断线期间漏掉的入职事件；首次连接不刷，直接读本地缓存；
+- 缓存只按 `appId` 校验，不再随时间失效，页面请求不会触发全量拉取（只有缓存为空时才会现场拉）；
+- 入职待发队列仍是实时事件写入，不经过刷新链路。
+
+## 节日祝福的目标选择
+
+目标选择器四个页签，全部支持多选（勾选式）：
+
+- **人员**：直接用成员名单缓存（与生日、入职周年同一份 `blessing_org_members.json`），不额外请求通讯录；
+- 节日祝福是群发口径，没有「本人 / 直属上级」之分，页面不显示该切换；
+- **部门**：来自 `contact/v3/departments`（`parent_department_id=0` + `fetch_child=true` 全量 1007 个，缓存到 `blessing_depts.json`，仅在部门新建 / 删除 / 信息变化时刷新），选择器里按 `parentId` 组装成**可逐级展开的树**（▸/▾ 三角点击展开，根节点「全公司」，自动隐藏人 0 且无下级的空部门）；选中某部门时，成员 = 该部门**及其所有下级部门**成员，从成员名单缓存按 `deptIds` 过滤（`GET /api/modules/blessing/org/dept/members`），不再走全公司列表。`deptIds` 由拉取成员时**所用的部门 id** 决定（飞书返回的 `department_ids` 对部分成员只给 `"0"`，不可靠），同一个人出现在多个部门时合并归属；
+- **群组**：机器人所在的群（`im/v1/chats`），按群发；
+- **用户组**：用户组列表缓存在 `blessing_user_groups.json`（加密），页面直接读缓存（首次约 1.2s 拉取并落盘，之后约 10ms）；只有入职 / 离职刷新通讯录时才重新拉取（`sync_user_groups`）。成员按需展开 `GET /api/modules/blessing/user_group/members`（`contact/v3/user_groups/:id/members`）。
+
+人员 / 部门两类会重叠，生成待发条目时按 `openId` 去重，同一个人只发一条；配置保存在 `festival.targets = { persons, depts, chats, groups }`。
+
+部门成员为空时仍保留一行并标注「部门 · 没有可见成员」，不会静默消失；发送前若全部目标都展开不出成员则直接拦下提示，不发空请求。
+
+**部门与用户组在「今日待发」里都是整组占一行**（选择器里也只列部门 / 用户组本身，不铺开成员）；点发送时才把 `memberList` 展开成每人一条卡片逐条发送，失败统计也按人粒度。
+
+## 开放平台报错日志（日志检索 · 报错日志）
+
+所有对 `open.feishu.cn` 的调用都经过 `api_log::send`（内部记录 method / url / 请求体 / 状态码 / 响应体），**只落盘 HTTP 非 200 或响应 `code` 非 0 的调用**，成功的一律不记。目前接入 11 处：通讯录（api_get / users·batch）、凭证换 token、群列表、发送消息、撤回、应用审计、文件预览、用户授权（换 uat / 读 user_info）。
+
+- 数据：`.data/api-errors.jsonl`，逐行 AES-GCM 加密，文件权限 0600，最多保留 1000 条；一行误写成整文件加密会套两层，写文件必须用 `fs::write` 而不是 `secure_store::write_text`。
+- 脱敏：URL 里 `tenant_access_token` / `user_access_token` / `access_token` / `app_secret` 打码；请求体里键名带 secret / token 的值打码。
+- 接口：`GET /api/logs/api_errors?q=&limit=&offset=`，返回 `items / total / dir`，`q` 在接口路径、错误信息、请求体、响应体里做不区分大小写的包含匹配。
+- 页面：日志检索顶部三个页签「事件日志 / 报错日志（数量标红）/ 推送日志」，报错行显示时间、来源模块、方法与接口、`状态 · code`、错误信息，点开可看请求 URL、请求体、响应体；`?page=logs&tab=err` 可直接打开。
+
+## 内容分发（事件 HTTP 推送）
+
+长连接收到的飞书事件，除了落事件日志、进祝福卡片队列，还可以按规则再 HTTP POST 一份到用户自己的地址（`src/push.rs`）。
+
+- 入口：凭证管理列表里每条应用凭证的「内容分发」按钮，弹层内选事件、填地址、点添加；规则可停用 / 删除。
+- 内置事件：`contact.user.created_v3`（新员工入职）、`contact.user.deleted_v3`、`contact.user.updated_v3`、`contact.department.created_v3`、`contact.department.deleted_v3`、`im.message.receive_v1`；接口也接受其它 event_key。
+- 触发：`ws_relay` 解析事件后调用 `push::dispatch(app_id, event_key, &event)`，命中启用规则时每规则起一个 `tokio::spawn`，8 秒超时，不阻塞接包线程（`spawn_blocking` 里不能用 await，所以必须再 spawn）。
+- 请求：`POST` 原始飞书事件体，Content-Type `application/json`，额外带 `X-Feishu-Event` / `X-Event-Id` / `X-App-Id` 三个头。
+- 数据：规则 `.data/ws_push.json`（加密，0600，内存一份）；日志 `.data/push-logs.jsonl`（逐行密文，0600，最多 1000 条，成功失败都记，含请求体与响应体，各截 4000 字）。
+- 接口：`GET /api/push/rules?appId=`（返回 items / events / dir）、`POST /api/push/rules`（`{appId,eventKey,url,enabled?,id?}`，id 空即新增）、`DELETE /api/push/rules/{id}`、`POST /api/push/rules/{id}/toggle`（`{enabled}`）、`GET /api/logs/push?q=&limit=&offset=`。
+- 页面：日志检索第三个页签「推送日志」，行显示时间、事件、推送地址、`HTTP 状态`、耗时，点开看失败原因、请求体、响应体；`?page=logs&tab=push` 直达。
+
+## 工具页（侧栏「工具」）
+
+`?page=tools`（子页 `&tab=mcp|miaoda|proxy`），`frontend/js/tools.js` + `src/tools.rs` + `src/mcp_proxy.rs`。侧栏放在工作台分组（模块广场、日志检索之后）。
+
+**MCP 连接测试**（`POST /api/tools/mcp/probe`，body `{url, headers}`）：向 streamable HTTP 端点发一次 JSON-RPC `initialize`（`protocolVersion=2025-06-18`，clientInfo `feiying-platform`），`Accept: application/json, text/event-stream`；响应为 SSE 时逐行取 `data:` 里的 JSON。成功后返回 `server.name/version`、`protocolVersion`、`mcp-session-id`、耗时与传输类型，页面显示「握手成功 + 服务/协议/耗时/传输/会话」；失败返回 `ok:false` 与原因（超时、HTTP 状态、非 JSON-RPC、JSON-RPC error），并附截断的原始响应。只验连通性，不做 `tools/list` 或调用。
+
+**妙搭数据库连接**（`GET/POST /api/tools/miaoda/conns`、`DELETE /api/tools/miaoda/conns/{id}`）：字段 `kind(mysql|postgres)/name/host/port/db/user/password/note`，整文件加密保存；表单可粘贴整串连接地址（`postgresql://user:pass@host:5432/db`、`mysql://...`、`jdbc:` 前缀或裸 `host:5432/db`）自动解析出各字段，切换类型时端口在 3306/5432 之间跟随。
+
+**测试连接**（`POST /api/tools/miaoda/test`，body `{id?, kind, host, port, db, user, password?}`）：真实握手 + 查版本。PostgreSQL 走 `tokio-postgres` + rustls TLS（`sslmode=require`，`select version()`），MySQL 走 `mysql_async`（`SELECT VERSION()`），整体 10 秒超时。表单上的「测试连接」用当前填写的值（不必先保存），列表行上的「测试」传 `id`，密码由后端从已存配置补齐。成功返回 `{ok, ms, version}`，失败 `{ok:false, ms, error}`（连接被拒/超时/认证失败/TLS 证书不受信都转成中文提示）。妙搭的 PG 网关强制 SSL，明文握手会被拒（`invalid value for parameter "ssl": "required"`），所以 PG 侧固定先发 SSLRequest 再走 TLS，根证书取自系统钥匙串。。整文件 `.data/miaoda_conns.json` 加密落盘（0600），列表只回 `hasPassword`，密码不出现在页面上；编辑时密码留空表示不改动。前端三列表单，列表行支持编辑 / 删除。
+
+**MCP 转发**（`src/mcp_proxy.rs`）：平台自己当一个 MCP 网关，对外暴露 `http://127.0.0.1:8899/api/mcp`，把客户端的 JSON-RPC 原样转发给一个上游 MCP 服务。
+
+- 配置 `GET/POST /api/tools/mcp/proxy`：`{enabled, upstream, headers}`，整文件 `.data/mcp_proxy.json` 加密落盘（0600）。`headers` 用来给上游带鉴权（如 `Authorization: Bearer xxx`、租户头），客户端不用各自保存凭据。
+- 转发端点 `POST/GET/DELETE /api/mcp`：POST 转发 JSON-RPC（initialize / tools/list / tools/call…），GET 转发 SSE 通道，DELETE 转发会话终止。透传 `Mcp-Session-Id`、`Mcp-Protocol-Version`、`Accept`、`Content-Type`，把上游的 `Mcp-Session-Id` 写回响应头，所以多轮会话在客户端侧照常工作。上游响应（含 SSE 的 `text/event-stream`）按原状态码、内容类型、字节流回传；超时 60 秒。
+- 失败语义：未启用 → 503 + JSON-RPC error `-32000`；上游连不上/超时 → 502 + `-32001`（带具体原因），客户端能直接看到，不是静默失败。
+- 转发日志 `GET /api/tools/mcp/proxy/logs`（`q/limit/offset`）：`.data/mcp_proxy_logs.jsonl` 逐行密文，最多 200 条，记录时间、method、HTTP 状态、耗时、上游、错误、请求/响应（各截 3000 字）。页面「最近转发」按时间倒序列出，点一行展开请求与响应原文。
+
+**测试 MCP**（`src/test_mcp.rs`）：给协作方临时造一个能直接调用的 MCP，验证客户端链路用。
+
+- 创建 `POST /api/tools/mcp/test`：`{name, tools[], hours}`，`tools` 从 echo（回显）/ add（两数相加）/ now（当前时间）里选，`hours` 0 表示永久，默认 24 小时。**创建响应直接带 `script`**：一段三段 curl（initialize / tools/list / tools/call）的 bash，粘到终端即可跑出结果，页面创建后立即展示并可一键复制。
+- 列表 `GET /api/tools/mcp/test`、删除 `DELETE /api/tools/mcp/test/{id}`、脚本 `GET /api/tools/mcp/test/{id}/script`（返回拼好的 bash）。
+- MCP 端点 `POST /api/mcp/test/{id}`：实现 `initialize` / `tools/list` / `tools/call` / `ping`，notification 返回 202。鉴权用 `Authorization: Bearer <token>` 或 `?token=`，token 为 32 位随机串；实例过期或删除后一律 401。
+- 总开关 `POST /api/tools/mcp/test/enable`：`{enabled}`。**默认关闭**，关闭状态下 `POST /api/mcp/test/{id}` 一律 403（`-32001`「测试 MCP 未开启」），实例、token、调用次数都保留，只是不对外服务；在工具页勾「开启测试 MCP」才放行，点「创建」也会自动置为开启。开关状态随 `.data/test_mcps.json` 的 `enabled` 字段持久化，重启保持。
+- 每个实例记调用次数与最后调用时间；列表页只保留名称、启用工具、剩余有效期和「复制脚本 / 删除」，地址与 token 不再铺在页面上（都收在脚本里）。配置存 `.data/test_mcps.json`（加密 0600）。
+- 对外访问：测试 MCP 与主服务**共用同一个端口**，默认监听 `0.0.0.0:8899`（`PLATFORM_HOST` / `PLATFORM_PORT` 可改，只想本机时设 `PLATFORM_HOST=127.0.0.1`），路由仍是 `/api/mcp/test/{id}`，不再单独监听 8900。由于默认就绑所有网卡，平台其余接口（含凭证页）对同网段可见，只在受控内网使用。地址里的 IP 取本机局域网地址（UDP connect 探测，失败回退 127.0.0.1）。
+
+## 发送 / 撤回的 token
+
+页面在前端留一份 token（`BL_TK`，按 `appId` 记，30 分钟内复用），发送和撤回都不再每次去换；换失败时区分两种情况——请求没回来提示「本地服务未响应」，业务失败直接显示后端原因（缺 secret、凭证失效等）。撤回走 `DELETE /open-apis/im/v1/messages/{msg_id}`，飞书只允许发消息的应用在 2 分钟内撤回，超时/非本应用发的会带具体原因返回（并进报错日志）。页面不再按 2 分钟倒计时或置灰，点撤回就直接请求，失败按后端原因提示。
+
+## 地址栏标识（祝福卡片）
+
+地址栏始终反映当前视图：`?page=blessing&scene=onboard|birthday|festival|anniversary`，上级视角追加 `&target=leader`。切换场景页签、切换本人 / 上级都即时改写（`history.replaceState`，不新增历史）；打开页面时读 `scene` / `target` 参数直接回到对应场景，渲染完成后统一规范一次地址。
+
+## 数据更新节律（页面展示）
+
+`GET /api/modules/blessing/org/meta` 返回各缓存最后一次写入的 `ts` 与 `nextAt`（`ts + TTL`），页面在「今日待发」卡片下方固定展示一行节律文案，每 20 秒按当前时间重算倒计时：
+
+- 生日 / 入职周年：`上次 16:05 更新 · 入职 / 离职时刷新`（刷新进行中会追加「正在刷新…」）
+- 入职：`实时 · 事件推送`
+- 节日 / 入职周年：`即时生效 · 按当天日期筛选`
+
+## AI 用量查询（模块 `ai_usage`）
+
+模块广场卡片「AI 用量查询 / AI Usage」（分类「数据分析」、icon `chart`、purple 底），默认已开通。页面 `?page=usage&tab=`（`usage` → `ai_usage`），前端 `frontend/js/ai-usage.js`，后端 `src/modules/ai_usage.rs`，一个模块承载两个模式：
+
+| 模式 | 上游 | 数据时效 |
+| --- | --- | --- |
+| 用量统计（tab=detail） | `POST https://open.feishu.cn/open-apis/admin/v1/ai_usage_detail/query` | T-1 |
+| 用量日志（tab=log） | `POST https://open.feishu.cn/open-apis/admin/v1/ai_usage_log/query` | 准实时 |
+
+`POST /api/modules/ai_usage/run`，输入：`app_id`（凭证，密钥由 `credentials::secret_for` 从凭证存储取）、`action`（detail|log）、`subject_type`（1 成员 / 2 部门 / 3 应用）、`entity_type`（成员 1 user_id / 2 open_id / 4 union_id；部门 1；应用 5 企业应用 / 6 aily 工作流 / 7 aPaaS / 8 aily 智能体 / 10 飞书项目 / 13 CodeM 沙箱）、`entity_ids`（数组或逗号分隔字符串，≤100 个，部门 ≤1）、`date_start` / `date_end`（`YYYY-MM-DD` 按本地时区取 00:00:00 / 23:59:59，也接受 Unix 秒）、`page_size`（≤100）、`page_token`、可选 `feature_key`（1~8 额度类型）、`usage_type`（1 企业付费 / 2 试用免费）。
+
+- 身份：只接受 tenant_access_token（`token_cache::tenant_token`），用户身份会被上游拒成 `user access token not support`。
+- 请求形态：`page_size` / `page_token` / `user_id_type`（跟随 entity_type）/ `department_id_type`（部门维度；`entity_ids=0` 自动切成 `department_id`）走 query string，其余走 JSON body；日志模式必带 `locale=zh-CN`。
+- 校验：`entity_type` 必须落在 `subject_type` 允许范围内；日志接口没有部门维度（`subject_type=2` 直接拦下）。
+- 返回：`{mode, data:{items, has_more, page_token}, elapsed_ms, request}`，前端按 `entity_type`（1 部门 / 2 成员 / 4 用户组 / 5~13 各类应用）与 `feature_key` 映射表转中文标签。
+- 错误提示收敛：上游 `99991672 / 99991679 / 99991664` 提炼成「应用缺少权限 admin:ai_usage_detail:read，请在开放平台给该应用申请后发布版本（code …）」，不再把整段带链接的 msg 甩到页面上；完整响应仍进 `api-errors.jsonl`。`99991663 / 99991668` 提示应用身份校验失败。
+- 页面：筛选卡一行（凭证 / 维度 / ID 类型 / 主体选择 + 查询 / 重置，字段间距 22px，不带左侧标签），日期范围与额度、用量类型三个下拉收在表格卡右上方；成员 + `open_id` 时主体是通讯录选择器（数据复用祝福模块 `/api/modules/blessing/org/users` 的成员缓存，可多选、搜索姓名 / open_id、选中显示姓名 chip），选不到人时可在面板里切「直接粘贴 open_id」；面板用 `position: fixed` 跟随选择框，因为筛选卡 `overflow-x: auto` 会裁剪绝对定位浮层；表格统计 7 列（主体 / AI 通用额度 / 智能纪要 / 飞书 aily / CodeM 专用 / 团队订阅席位 / 团队订阅共享），日志 6 列（时间 / 主体 / 额度类型 / 用量类型 / 消耗 / 备注）；页脚「第 N 页 · 本页 X 条 · 耗时」+ 上一页/下一页（`has_more` + `page_token` 栈，1 QPS 逐页翻）。切换模式时重置日期（统计默认昨天，日志默认今天）。
+- 单测：日期字符串按本地零点换算、Unix 秒透传、`entity_type`/`subject_type` 组合校验（含日志不支持部门）。
+
+## 模块：飞书灯控（模块 `light`）
+
+模块广场卡片「飞书灯控 / Feishu Light Control」（分类「运维告警」、icon `bolt`、orange 底），默认已开通。页面 `?page=light`，前端 `frontend/js/light.js` + `frontend/css/light.css`，后端 `src/modules/light.rs`。
+
+支持多台设备：一台设备 = 一套「名称 + 串口服务器地址 + 端口 + 超时 + 自动熄灭」，可随时增删改，指令与飞书触发都按设备下发。
+
+链路：页面按钮或飞书群关键词 → `light::send_action(device_id, action)` → 该设备的常连接（连接池）→ USR-K6（TCP Server）→ TTL↔RS485 转接板 → YX02S 声光报警器。程序只做 Client，设备侧不需要改参数；要搬到云端时把 K6 改成 TCP Client 主动出站即可，业务代码不动。
+
+**连接模型（v1.2 起）**：每台设备最多一条常连接，存在进程内连接池 `type SharedConn = Arc<Mutex<LiveConn>>`（`LiveConn{read,write,addr,since}`，`HashMap<device_id, SharedConn>`，`OnceLock` 初始化）。
+
+- 新建连接 `connect_device`：已连返回 `already:true`，不会重复建；上层页面按钮走 `POST /device/connect`。
+- 断开连接 `disconnect_device`：从池里摘掉后 `AsyncWriteExt::shutdown` 发 FIN；未连接返回「当前未连接」。
+- 删除设备：**必须先断开**。`light_device_delete` 先查 `is_connected`，还连着就直接拒绝，配置不动。
+- 单发 `send_action`：先 `ensure_connected`（没连自动建连并保持），再 `write_frame`。
+- 批量 `send_batch(device_ids, action)`：`device_ids` 为空即全部设备；`tokio::task::JoinSet` 并发下发，返回 `{ok,total,ok_count,fail_count,items[]}`，每项含 `device_id/device/ok/frame/ms/reply|error`。
+- 断链自愈：`write_frame` 写失败会摘掉连接、重连并重试一次；仍失败才记 `ok:false` 日志。
+
+帧格式：`7E FF LEN CMD [FB] 参数… CHK_H CHK_L EF`。`LEN` = 地址 + 长度字节 + 命令 + 反馈 + 参数 的字节数（不含 `7E`/`EF` 与校验）；`CHK = 0x10000 - 上述字节之和`，高字节在前；`FB`（反馈字节）= 0，即设备不回应答、播放完有上报；组合播放 `0x21/0x22` 没有反馈字节，`LEN` 随段数变化。
+
+**指令表（说明书 V1.3 全量，共 37 条）**，分五组渲染：
+
+| 组 | 指令（CMD / 参数） |
+| --- | --- |
+| 灯光 | 爆闪 `C2 03`、慢闪 `C2 04`、常亮 `C2 05`、熄灭 `C2 06` |
+| 播放 | 继续 `0D`、暂停 `0E`、停止 `16`、上一首 `02`、下一首 `01`、随机 `18`、全部循环开/关 `11 01/00`、单曲循环开/关 `19 00/01`、选中 FLASH `09 04`、复位 `0C` |
+| 指定内容 | 文件夹曲目 `0F 文件夹 曲目`、文件夹曲目循环 `10 …`、指定曲目 `03 DH DL`（1–3000）、指定曲目循环 `08 00 曲目`、指定文件夹循环 `17 00 文件夹`、插播 `25 ADVERT文件夹 曲目`（1–9）、组合播放 `21`/`22`（多段「文件夹 曲目」，最多 30 段） |
+| 设置 | 音量 + `04`、音量 − `05`、设定音量 `06 00 0-30`、设定波特率 `0B 00 代号`（1=9600 2=19200 3=38400 4=57600 5=115200 6=256000 7=35250 9=4800）、设定地址 `C0 00 1-247` |
+| 查询 | 声光状态 `70`、在线设备 `3F`、播放状态 `42`、当前音量 `43`、文件总数 `49`、当前曲目 `4D`、文件夹曲目数 `4E`、文件夹总数 `4F`、软件版本 `FE` |
+
+参数校验和组帧都在后端：`ActionSpec.shape`（`None`/`OneByte`/`Byte16`/`FolderTrack`/`Pairs`）决定参数怎么落进帧，`ParamSpec` 的 `min/max/default` 同时给前端渲染输入框、给后端做校验，越界直接返回「音量 要在 0-30 之间」这类提示。`/config` 的 `actions[]` 带 `key/name/group/desc/cmd/params`，前端按组合渲染，带参数的指令内联输入框，波特率用下拉。
+
+查询回包解析（`parse_reply`）：先看帧类型 —— `0x41` 应答、`0x40` 错误（忙/接收错误/校验错/超范围/未找到文件/规则不符）、`0x3E` 曲目播放结束；否则按命令解析：`42` 停止/播放/暂停、`43` 音量、`49` 文件数、`4D` 当前曲目、`4E/4F` 文件夹数、`70` 播报曲目 + 灯态（随播放/一直 × 爆闪/慢闪/常亮/关闭）、`FE` 原样回显。设备会主动上报 `0x3E`，所以读取时先收集若干帧、优先取命令字匹配的那一帧，避免把上一条的通知当成结果。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/modules/light/config` | 返回 `{config:{devices[], feishu_enabled, allow_chats}, connected, actions[]}`；每台设备带 `connected` 与建连时间 `since` |
+| `POST /api/modules/light/config` | 只改全局设置：`feishu_enabled`、`allow_chats` |
+| `POST /api/modules/light/device` | 新增或修改设备：带 `id` 是改，不带是新增；字段 `name`、`host`、`port`、`timeout_ms`、`auto_off_secs` |
+| `POST /api/modules/light/device/connect` | 新建连接：`{id}`；已连返回 `already:true` |
+| `POST /api/modules/light/device/disconnect` | 断开连接：`{id}`；未连接返回失败 |
+| `POST /api/modules/light/device/delete` | 删设备：`{id}`；**已连接时拒绝**，需先断开；指令记录保留 |
+| `POST /api/modules/light/cmd` | 单发：`{device_id, action, params?}`，`params` 是数组（按定义顺序）或对象（按 key）；组合播放传 `pairs: "01-02,02-03"` |
+| `POST /api/modules/light/batch` | 批量下发：`{action, device_ids[]}`，只允许无参数指令 |
+| `POST /api/modules/light/probe` | 一次性探测：`{id}` 测已存设备，或直接给 `host`/`port`/`timeout_ms` 测表单里未保存的地址（探完即断，不影响常连接） |
+| `POST /api/modules/light/scan` | 扫描局域网找设备：`{subnet?, port?, timeout_ms?}`，返回 `{subnet, port, scanned, ms, items:[{host,port,ms,mac,known_id}]}`；`mac` 取自系统 ARP 表（取不到是空串），`known_id` 非空表示该地址已在清单里 |
+| `GET /api/modules/light/logs?limit=&device_id=` | 下发记录，倒序，可按设备过滤 |
+| `POST /api/modules/light/enable` | 开通模块 |
+
+数据落在 `<exe 同级>/.platform_data/`：`light_config.json`（`devices` 数组 + 全局开关，每台设备字段 `id/name/host/port/timeout_ms/auto_off_secs/mac`，`mac` 可为空）、`light_log.jsonl`（每次下发一行，含 `device_id`、`device`、`addr`、`frame`、`ms`、`reply`，失败也记）。旧版单设备扁平配置（顶层 `host`/`port`）在读到时自动折成一条设备并立即回写，设备 id 保持稳定。连接池只在内存里，进程重启即全部断开。
+
+校验：名称非空且 ≤40 字；地址非空、不含空格；端口 1–65535；超时 200–15000ms；自动熄灭 ≤3600s（0 表示不自动）。删除只删设备，历史记录留着。
+
+飞书触发：`ws_relay::append_event` 在 `im.message.receive_v1` 事件里调 `light::on_message`。要求 `feishu_enabled=true` 且群 `chat_id` 在 `allow_chats` 白名单（留空表示不限群）。**界面上「群内触发」开关与白名单输入框已按需求移除**（v4.03），后端能力与配置字段保留不动，`feishu_enabled` 当前为 `false`，即实际不会触发；要启用只能直接改 `light_config.json` 或调 `POST /api/modules/light/config`。关键词映射：常亮/开灯/报警/亮灯 → on，爆闪/紧急 → flash，慢闪/提醒 → slow，熄灭/关灯/解除/取消报警 → off，停止播放/停播 → stop，暂停 → pause，继续播放/恢复播放 → play，下一首/下一个 → next，上一首/上一个 → prev。消息里带某台设备的名称就发给它，否则发给列表第一台。按 `message_id` 去重（容量 1000），避免长连接重推重复下发。设备自己的 `auto_off_secs > 0` 时下发后延时补一帧熄灭（同样复用常连接）。
+
+排障顺序：页面「测试」→ 看下发记录里的帧字节 → K6 串口参数是否为 `9600 / 8N1 / NO` → TTL↔485 转接板是否单独供电并共地 → YX02S 的 A/B 是否接反。设备侧如果持续吐 `00 00 00`，说明串口 RX 被拉低，按后三项查硬件。
+
+扫描发现设备（页面「设备列表 → 扫描设备」）：`scan_subnet` 对 `subnet.1` 到 `subnet.254` 并发 `TcpStream::connect`（`JoinSet`，`timeout_ms` 夹在 80–3000、默认 300），连上立刻 `drop`，不占用常连接名额，也不写日志；结果按 IP 升序返回。`subnet` 不给时 `default_subnet` 先取配置里第一台设备 IP 的前三段，取不到再用本机出口地址（UDP connect `8.8.8.8`，不发包）的前三段，兜底 `192.168.0`。发现不等于信任：只有 TCP 能连通就列出来，页面按 `known_id` 区分「已在清单」与「添加」，添加后再由用户手动点「连接」——不自动建连，避免把别的开 23 端口的设备误当报警灯。多网卡的机器请手动改网段再扫，一次只扫一个 /24。
+
+MAC 获取：扫到之后按 IP 读系统 ARP 表（macOS `arp -n <ip>`，Linux `ip neigh show <ip>`，两者输出都走 `pick_mac` 归一化成 `aa:bb:cc:dd:ee:ff` 并补前导零）。同网段的设备在建 TCP 连接时内核必然做过 ARP 解析，条目一般已在；偶尔没有就用 `wake_arp` 发一个 UDP 包逼一次 ARP 再等 180ms 复查。跨网段（经网关/三层）拿不到目标 MAC，返回空串，页面显示「MAC 未取到」。扫描结果里 MAC 点一下即复制，添加设备时会把这个 MAC 一起存进配置，清单里地址下方的小字 MAC 同样点击可复制。
+
+已验证（本机 `127.0.0.1:18899` / `18900` 两个假设备）：37 条指令逐条下发全部成功，收到的帧与说明书 3.2 指令表逐条一致（含变长的组合播放 `7E FF 09 21 0102 0203 0104 FECA EF`）；参数越界（音量 99、地址 300、曲目 3001、文件夹 0）与组合播放格式错误都被拦下并给出中文提示；8 条查询的回包分别解析为「FLASH 在线 / 正在播放 / 音量 30 / FLASH 共 7 个文件 / 当前第 2 曲 / 文件夹 3 个 / 播报第 1 曲 · 警灯随播放常亮」；连接、断开、批量、断开后删除、断链自动重连均已验证。扫描：扫 `127.0.0` 网段（254 个地址）约 210ms 返回 `127.0.0.1:18899`，已在清单时标 `known_id`，未在清单时页面「添加」后进清单、再点「连接」成功并可下发爆闪与声光状态查询。
+
+## 按功能模块裁剪打包
+
+每个功能模块对应一个 cargo feature（名字 = 模块 key），默认 `default = ["all-modules"]` 全量。
+
+| feature | 模块 | 说明 |
+| --- | --- | --- |
+| `light` | 飞书灯控 | 设备常连接、37 条指令、扫描发现 |
+| `blessing` | 祝福卡片 | 节日/生日卡片、模板、目标选择 |
+| `audit_app` | 应用审计 | 应用清单与启停 |
+| `file_view` | 文件查看 | |
+| `ai_usage` | AI 用量 | |
+| `logs` | 日志检索 | 长连接事件留痕 |
+| `stubs` | 占位卡片 | 数据报表 / 权限管理 / 消息通知 / 接口调试 |
+
+裁剪点只有两处，都在 Rust 侧：
+- `src/modules/registry.rs`：`#[cfg(feature = "...")]` 决定模块是否进入 `Registry`；没进注册表的模块，`/api/modules` 不返回、前端广场不显示、`/api/modules/:key/*` 直接落到静态兜底。
+- `src/http/mod.rs`：每个模块的专属路由收进 `light_routes` / `blessing_routes` / `audit_app_routes` / `file_view_routes` 四个函数，各带一个 `#[cfg(not(feature))]` 的空实现，`with_state` 之前串起来。
+
+打包命令（`scripts/pack.sh`）：
+
+```bash
+bash scripts/pack.sh                    # 全量
+bash scripts/pack.sh light              # 只打灯控
+bash scripts/pack.sh light,blessing     # 多个模块
+bash scripts/pack.sh light --debug      # debug 构建，不打 tar（自测用）
+bash scripts/pack.sh light --app        # 额外产出 macOS .app
+```
+
+产物：`dist/platform-<模块串>/`（二进制 + `frontend/` + `README.txt`）和 `dist/platform-<模块串>-<平台>.tar.gz`。`full` 表示全量。前端目录是整份带的——js 之间互相 `typeof` 引用，缺文件会 404，而「哪个模块可见」由后端 `/api/modules` 决定，所以前端无需裁剪。
+
+已验证：`--features light` 编出的二进制启动后 `/api/modules` 只返回 `["light"]`，`/api/modules/light/config` 200，`/api/modules/blessing/config` 落到静态兜底（404/405）；打包产物 `dist/platform-light/` 单独启动同样只有灯控；不带参数的全量构建不受影响。
+
+## 在 Windows 上打包成 exe
+
+Rust 侧跨平台，Windows 上装好 Rust（MSVC 工具链）后直接 `cargo build --release` 就能出 `platform.exe`，但要配好脚本才顺手。
+
+**1. 打包脚本** `scripts/pack.ps1`（PowerShell，用法与 `pack.sh` 对齐）：
+
+```powershell
+.\scripts\pack.ps1                    # 全量，dist\platform-full\ + zip
+.\scripts\pack.ps1 light              # 只打飞书灯控
+.\scripts\pack.ps1 light,blessing     # 多个模块
+.\scripts\pack.ps1 light -Single      # 单个 exe（前端编进二进制）
+.\scripts\pack.ps1 light -Debug       # debug 构建，不打 zip
+```
+
+产物：`dist\platform-<模块串>\platform.exe`（非单文件模式还带 `frontend\`）和 `dist\platform-<模块串>-windows-x64.zip`。
+
+**2. 单文件模式（`-Single` / `pack.sh --single`）**
+
+启用 `embed-frontend` feature，用 `rust-embed` 把 `frontend/` 编进二进制，产物只有一个可执行文件，拷走就能跑。查找顺序不变：磁盘上有 `frontend/`（或设了 `PLATFORM_FRONTEND`）就用磁盘的，改完刷新即生效；没有才用内嵌副本。实现见 `src/http/static_files.rs` 的 `mount()` 与 `embedded` 模块。
+
+**Windows 平台差异**（`src/modules/light.rs`）：
+
+- 取 MAC：Windows 走 `arp -a <ip>`，输出里的 `aa-bb-cc-dd-ee-ff` 由 `pick_mac` 统一成冒号形式；macOS 仍用 `/usr/sbin/arp -n`，Linux 用 `ip neigh show`。
+- 数据目录：`current_exe()` 同级的 `.platform_data\`，所以 exe 不要放 `C:\Program Files`（无写权限），放用户目录或桌面。
+- 首次启动 Windows 防火墙会弹「允许访问」，选允许（同网段设备才能访问管理端）。
+- `credentials.rs` 的 `0o600` 权限设置只作用于 unix，Windows 上跳过。
+
+已验证（macOS 上等价验证单文件逻辑）：`--features light,embed-frontend` 的二进制单独放进空目录运行，首页 200，首页引用的 33 个 css/js 全部 200，`/api/modules` 只返回 `["light"]`；不带 `embed-frontend` 的全量构建行为不变。
+
+## 灯控的消息触发（绑定凭证）
+
+场景：值班群里有人 @机器人 发「爆闪」，灯就爆闪。实现不依赖公网回调，走飞书**长连接**：
+
+`ws_relay` 收到事件 → `light::on_message(app_id, payload)` → 判定（开关 / 凭证绑定 / 关键词）→ 异步下发一帧。
+
+配置项（`light_config.json`）：
+
+| 字段 | 含义 |
+|---|---|
+| `feishu_enabled` | 消息触发总开关，对应界面上「启用 / 停用」 |
+| `trigger_app_id` | 绑定的应用 AppID，只有这个应用的长连接收到消息才生效 |
+| `allow_chats` | 旧版群白名单，界面已不维护，留空=不限群 |
+
+判定逻辑在 `resolve_trigger(enabled, bound_apps: &[String], app_id, text)`，纯函数、有单测覆盖（7 个）：
+开关关闭 / 一个凭证都没勾 / 事件来自没勾选的应用 → 一律不触发。可以同时勾多个凭证，任意一个机器人发来的消息都算。
+
+配置字段是 `trigger_app_ids: Vec<String>`；旧配置里的单值 `trigger_app_id` 在读取时自动折成一条，不用手工迁移。
+没勾选的应用连记录都不写（`on_message` 先按 app_id 过滤），避免别的机器人的聊天刷进下发记录。
+
+关键词（`match_action`，`contains` 匹配，带 @前缀也能命中）：
+
+| 文本包含 | 动作 |
+|---|---|
+| 爆闪 / 紧急 | flash（0xC2 参数 00 03） |
+| 慢闪 / 提醒 | slow（0xC2 参数 00 04） |
+| 常亮 / 开灯 / 报警 / 亮灯 | on（0xC2 参数 00 05） |
+| 熄灭 / 关灯 / 解除 / 取消报警 | off（0xC2 参数 00 06） |
+| 暂停 / 继续播放 / 上一首 / 下一首 / 停止播报 | 对应播放指令 |
+
+目标设备：消息里包含设备名（如「报警灯 爆闪」）就发给那台，否则发第一台。同一条 `message_id` 只处理一次（防飞书重推）。
+
+飞书后台需要配三样，否则长连接收不到消息：
+
+1. 事件订阅方式选「长连接」（不是 Webhook）
+2. 订阅事件 `im.message.receive_v1`
+3. 权限：群内 @机器人 需要 `im:message.group_at_msg:readonly`，私聊需要 `im:message.p2p_msg:readonly`
+
+界面上「消息触发」卡片：选凭证（只列带密钥的应用凭证）→ 点启用 → 状态变绿。换凭证或清空会自动停用，避免误触发。凭证本身要先在「凭证管理」点「连接」，否则消息进不来。
+
+凭证改成**多选**：点按钮弹出勾选面板（`ltCredOpen` → `ltRefreshCredList`），每次打开都重新拉凭证列表，刚在「凭证管理」里加完的立刻能勾；勾几个就是几个机器人一起监听。没有 App Secret 的 TAT / UAT 凭证也能勾，但会标「缺 App Secret」，提示里也会说明这些不会触发。
+
+
+### 消息原文进下发记录
+
+收到消息先记账、再判定执行，顺序在 `on_message` 里固定：
+
+1. 提取 `content.text`（含 `@_user_1` 前缀）→ `mark_seen(message_id)` 去重
+2. `resolve_trigger` 没命中 → `log_recv(text, "", "未匹配", "消息里没有指令词，未下发")` 后返回
+3. 没设备可下发 → `log_recv(text, action, "无设备", "灯控里没有可下发的设备，先添加报警灯")` 后返回
+4. 命中且有设备 → 组 `TriggerCtx { text, hit }`，随 `send_action(..., Some(ctx))` 透传到 `send_dev` → `write_frame`，把 `source="message"`、`text`、`hit` 写进同一条下发记录
+
+参数链：`send_action(device_id, action, values, pairs, ctx: Option<TriggerCtx>)` → `send_dev(dev, spec, params, ctx)` → `write_frame(dev, spec, params, ctx)`。非消息触发的调用（HTTP 单发/批量、模块 run、自动熄灭）统一传 `None`。
+
+记录字段：成功行有 `text` / `hit` / `source`；未执行行 `device_id`、`frame` 为空，`name="收到消息"`，`note` 是短标签（未匹配 / 无设备），`error` 是完整原因，`text` 保留原文。
+
+前端「下发记录」8 列：时间、消息、设备、指令、帧、耗时、回包、结果。结果列优先显示 `note`（灰色），`ok=false` 才显示「失败」（红色），鼠标悬停看 `error` 全文。
+
+记录区自动刷新：进页面起每 2 秒拉一次 `/logs?limit=20`，把时间+消息+结果拼成签名比对，**内容没变不重绘**（避免打断悬停）；页面切到别的模块或标签页隐藏时自动停/跳过。「刷新」按钮保留，用于手动强制重绘。
+
+
+### 长连接一律手动建立
+
+凭证的飞书长连接不再自动拉起，只有用户在「凭证管理」里点「连接」才建连：
+
+- `credentials::create` 保存后只做 token 预热，不再调 `ws_relay::connect`
+- `main.rs` 启动时也不再遍历凭证恢复连接，进程起来所有凭证都是 `idle`
+- 前端新增凭证、保存密钥、启用消息触发都不自动连，toast 提示「点「连接」建立长连接」
+- 断线重连（`ReconnectInterval`）保留，那属于已连接状态的维持；点「断开」会置 `stop` 彻底停掉
+
+凭证列表状态：灰点「未连接 · 在线 0」配蓝字「连接」；连上后绿点「已连接 · 在线 N」配红字「断开」。
+
+### 设备 id 必须稳定（否则删不掉）
+
+`load_config()` 读不到 `light_config.json` 时，以前只返回内存里的默认灯（`LightDevice::default()` 里 `id: new_id()`）。结果每读一次配置就换一次设备 id：列表看着有一台灯，点「删除」带过去的却是上一秒的 id，后端 `retain(|d| d.id != id)` 命中不了 → 提示「设备不存在，可能已被删除」，刷新后又是新 id 的同一台，永远删不掉。
+
+现在走 `first_run_config()`：首次生成默认灯后**立刻落盘**，把 id 固定下来；落盘失败（目录只读等）就返回空列表 —— 宁可没有设备，也不给一台删不掉的幽灵灯。实测：连续两次 GET 同一 id → 删除成功 → 列表为空 → 重启仍为空。
+
+### 指令下发的前置校验
+
+设备没连上时点指令不再干等 3 秒超时：`ltCmd` 先看 `d.connected`，没连就立刻提示「xxx 还没连接，先在设备列表点「连接」」（3.5 秒时长）。`LT.busy` 加了 `LT.busyAt`，超过 6 秒自动放行，连点时给「上一条指令还在下发，稍等」而不是静默丢弃；失败提示统一延长到 4 秒。音量 +/− 下发成功后把「设定音量」输入框的数字跟着 ±1（0–30 夹紧），失败不动，toast 里带上新值。
+
+消息触发卡片带出所选凭证的连接状态：勾了但一个都没连上时提示「这些凭证还没连接，去「凭证管理」点「连接」，消息才会进来」；多选面板每行右侧标「已连接 / 未连接」。
+
+

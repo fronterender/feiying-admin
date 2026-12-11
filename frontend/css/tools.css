@@ -1,0 +1,128 @@
+/* ---------- 工具页（MCP 连接测试 / 妙搭数据库） ---------- */
+.tools-page { display: flex; flex-direction: column; gap: 12px; }
+.tools-tabs { display: flex; gap: 8px; }
+.tools-card { padding: 18px 20px; }
+
+/* 测试 MCP 总开关 */
+.tm-switch-row { display: flex; align-items: center; gap: 12px; padding-bottom: 14px; }
+.tm-switch { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #1f2329; cursor: pointer; }
+.tm-switch input { width: 16px; height: 16px; margin: 0; accent-color: #2f6bff; cursor: pointer; }
+.tm-switch-tip { font-size: 12.5px; color: var(--sub); }
+
+.tools-form { display: flex; flex-direction: column; gap: 12px; }
+.tools-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px 14px; }
+.tool-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.tool-field span { font-size: 12.5px; color: var(--sub); }
+.tool-field input, .tool-field textarea {
+  border: 1px solid var(--line); border-radius: 8px; padding: 0 10px; font-size: 13px;
+  color: #1d2129; background: #fff; outline: none; font-family: inherit;
+}
+.tool-field input { height: 36px; }
+.tool-field textarea { padding: 8px 10px; line-height: 1.5; resize: vertical; }
+.tool-field input:focus, .tool-field textarea:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+.tool-field-wide { grid-column: 1 / -1; }
+.tools-acts { display: flex; gap: 8px; grid-column: 1 / -1; }
+
+.mcp-hint { margin-top: 14px; font-size: 13px; color: var(--muted); }
+.mcp-result { margin-top: 16px; border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+.mcp-result.ok { border-color: #c8e6cd; background: #f6fcf7; }
+.mcp-result.bad { border-color: #ffd8d0; background: #fff7f5; }
+.mcp-verdict { font-size: 14px; font-weight: 700; margin-bottom: 10px; }
+.mcp-result.ok .mcp-verdict { color: #1a7f37; }
+.mcp-result.bad .mcp-verdict { color: #d4380d; }
+.mcp-kv { display: flex; flex-wrap: wrap; gap: 10px 28px; }
+.mcp-kv > div { display: flex; gap: 8px; font-size: 13px; }
+.mcp-kv span { color: var(--muted); }
+.mcp-kv b { font-weight: 600; color: #1d2129; }
+.mcp-line { margin-top: 8px; font-size: 12.5px; color: #4e5969; word-break: break-all; }
+.mcp-line.muted { color: var(--muted); }
+.mcp-raw {
+  margin: 10px 0 0; padding: 10px; background: #fff; border: 1px solid var(--line);
+  border-radius: 8px; font-size: 11.5px; line-height: 1.6; max-height: 220px; overflow: auto;
+}
+
+.miao-row {
+  display: grid; grid-template-columns: 1.1fr 1.6fr 0.9fr 76px 1fr 108px;
+  gap: 12px; align-items: center; padding: 10px 0; border-bottom: 1px dashed var(--line);
+  font-size: 13px;
+}
+.miao-row:last-child { border-bottom: none; }
+.miao-name { font-weight: 600; color: #1d2129; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.miao-addr, .miao-user, .miao-note { color: #4e5969; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.miao-pwd { font-size: 12px; color: var(--muted); }
+.miao-acts { display: flex; gap: 6px; justify-content: flex-end; }
+
+.hdr-list { display: flex; flex-direction: column; gap: 8px; }
+.hdr-row { display: grid; grid-template-columns: 1fr 1.4fr 28px; gap: 8px; align-items: center; }
+.hdr-row input {
+  height: 34px; border: 1px solid var(--line); border-radius: 8px; padding: 0 10px;
+  font-size: 12.5px; color: #1d2129; background: #fff; outline: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.hdr-row input:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+.hdr-del {
+  height: 28px; border: none; background: transparent; color: var(--muted);
+  font-size: 13px; cursor: pointer; border-radius: 6px;
+}
+.hdr-del:hover { color: #d4380d; background: #fff1ee; }
+.hdr-add {
+  align-self: flex-start; margin-top: 8px; border: 1px dashed #c9d6ff; background: #f7faff;
+  color: #2f6bff; font-size: 12.5px; padding: 6px 12px; border-radius: 8px; cursor: pointer;
+}
+.hdr-add:hover { background: #eef4ff; }
+
+.tool-field select {
+  height: 36px; border: 1px solid var(--line); border-radius: 8px; padding: 0 8px;
+  font-size: 13px; color: #1d2129; background: #fff; outline: none; font-family: inherit;
+}
+.tool-field select:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+.span2 { grid-column: span 2; }
+.miao-kind { margin-left: 8px; font-size: 11px; color: var(--muted); font-weight: 400; }
+
+.miao-test { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; margin-top: 2px; min-height: 18px; font-size: 12.5px; }
+.miao-test-ok { color: #1a7f37; font-weight: 600; }
+.miao-test-bad { color: #d4380d; word-break: break-all; }
+.miao-test-run { color: var(--muted); }
+.miao-test-ver { color: #4e5969; }
+.miao-test-ms { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* MCP 转发 */
+.proxy-url-row { display: flex; gap: 10px; align-items: center; padding: 4px 2px 2px; }
+.proxy-url { flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #1f2329; background: #f7f8fa; border: 1px solid #e5e6eb; border-radius: 8px; height: 34px; padding: 0 12px; }
+.proxy-row { border-top: 1px solid #f2f3f5; }
+.proxy-line { display: flex; align-items: center; gap: 14px; padding: 9px 4px; cursor: pointer; font-size: 13px; }
+.proxy-line:hover { background: #fafbfc; }
+.proxy-t { color: #646a73; font-variant-numeric: tabular-nums; }
+.proxy-m { color: #1f2329; font-weight: 500; min-width: 180px; }
+.proxy-s { font-variant-numeric: tabular-nums; }
+.proxy-s.ok { color: #2ea121; }
+.proxy-s.bad { color: #d83931; }
+.proxy-ms { color: #8f959e; margin-left: auto; font-variant-numeric: tabular-nums; }
+.proxy-detail { padding: 2px 4px 12px; }
+.proxy-k { font-size: 12px; color: #8f959e; margin: 6px 0 4px; }
+.proxy-detail pre { margin: 0; padding: 10px 12px; background: #f7f8fa; border-radius: 8px; font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; color: #1f2329; max-height: 220px; overflow: auto; }
+.span3 { grid-column: span 3; }
+.tool-field-wide { grid-column: 1 / -1; }
+
+/* 连接测试后列出的表 */
+.miao-tables { display: block; margin-top: 7px; padding-top: 7px; border-top: 1px solid #eef0f3; }
+.miao-tables-h { display: inline-block; font-size: 12px; color: #8f959e; margin-right: 8px; vertical-align: top; }
+.miao-tables-l { display: inline; font-size: 12px; color: #1f2329; line-height: 1.8; word-break: break-word; }
+
+/* 测试 MCP */
+.tm-tools { display: flex; gap: 22px; align-items: center; padding-top: 4px; }
+.tm-tools label { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: #1f2329; cursor: pointer; }
+.tm-item { border-top: 1px solid #f2f3f5; padding: 10px 4px 12px; }
+.tm-line { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.tm-name { font-weight: 600; color: #1f2329; }
+.tm-tag { font-size: 12px; color: #4e5969; background: #f2f3f5; border-radius: 4px; padding: 1px 6px; }
+.tm-state { font-size: 12px; }
+.tm-state.ok { color: #8f959e; }
+.tm-state.bad { color: #d83931; }
+.tm-calls { font-size: 12px; color: #8f959e; margin-left: auto; font-variant-numeric: tabular-nums; }
+.tm-acts { display: flex; gap: 8px; }
+.tm-url { margin-top: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #4e5969; word-break: break-all; }
+.tm-script-head { display: flex; align-items: center; gap: 10px; padding: 8px 0 6px; font-size: 12px; color: #8f959e; }
+.tm-script-body { margin: 0; padding: 10px 12px; background: #f7f8fa; border-radius: 8px; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; max-height: 320px; overflow: auto; color: #1f2329; }
+
+.tool-btn.danger { color: #d83931; border-color: #ffd8d4; }
+.tool-btn.danger:hover { background: #fff1ee; }

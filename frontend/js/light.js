@@ -1,0 +1,1218 @@
+/* =========================================================
+   飞书灯控：多台设备常连接管理 + 单发 / 批量下发
+   ========================================================= */
+
+const LT = { devices: [], actions: [], sel: "", busy: false, batchSel: new Set(), stat: {}, trigger: { ids: [], draft: new Set(), enabled: false, items: [] }, logTimer: null, logSig: "" };
+
+/** 进入模块时渲染整页。 */
+function renderLight(m) {
+  const area = document.getElementById("content");
+  area.classList.remove("audit-mode");
+  area.classList.remove("log-mode");
+  area.innerHTML = `
+    <div class="lt-wrap">
+      <div class="lt-card">
+        <div class="lt-head">
+          <div class="lt-title">设备列表<span class="lt-count" id="lt-count"></span></div>
+          <div class="lt-head-ops">
+            <button class="lt-add ghost" onclick="ltOpenScan()">扫描设备</button>
+            <button class="lt-add" onclick="ltOpenDevice('')">添加设备</button>
+          </div>
+        </div>
+        <div class="lt-dev-head">
+          <span></span><span>名称</span><span>地址</span><span>自动熄灭</span><span>操作</span>
+        </div>
+        <div class="lt-devs" id="lt-devs"></div>
+      </div>
+
+      <div class="lt-card">
+        <div class="lt-head">
+          <div class="lt-title">指令下发</div>
+          <div class="lt-target">
+            <span class="lt-label">目标设备</span>
+            <select class="lt-select" id="lt-target" onchange="ltSelect(this.value)"></select>
+            <span class="lt-conn" id="lt-conn"><span class="lt-dot"></span><span id="lt-conn-text">未连接</span></span>
+          </div>
+        </div>
+        <div class="lt-groups" id="lt-groups"></div>
+      </div>
+
+      <div class="lt-card">
+        <div class="lt-head">
+          <div class="lt-title">批量下发</div>
+          <div class="lt-target">
+            <span class="lt-label">指令</span>
+            <select class="lt-select" id="lt-batch-act"></select>
+            <span class="lt-link" onclick="ltBatchAll()">全选</span>
+            <span class="lt-link" onclick="ltBatchNone()">清空</span>
+            <button class="btn btn-primary" onclick="ltBatch()">批量下发</button>
+          </div>
+        </div>
+        <div class="lt-chips" id="lt-chips"></div>
+        <div class="lt-batch-res" id="lt-batch-res"></div>
+      </div>
+
+      <div class="lt-card">
+        <div class="lt-head">
+          <div class="lt-title">消息触发</div>
+          <div class="lt-target">
+            <span class="lt-label">凭证</span>
+            <div class="lt-pick" id="lt-pick">
+              <button class="lt-pick-btn" id="lt-cred-btn" onclick="ltCredOpen(event)">
+                <span id="lt-cred-label">选择凭证</span>
+              </button>
+              <div class="lt-pick-pop" id="lt-cred-pop" onclick="event.stopPropagation()">
+                <div class="lt-pick-list" id="lt-cred-list"></div>
+                <div class="lt-pick-foot">
+                  <span class="lt-pick-hint" id="lt-cred-hint"></span>
+                  <button class="btn btn-primary" onclick="ltCredDone()">确定</button>
+                </div>
+              </div>
+            </div>
+            <span class="lt-conn" id="lt-trigger-stat"><span class="lt-dot"></span><span id="lt-trigger-text">未启用</span></span>
+            <button class="btn btn-primary" id="lt-trigger-btn" onclick="ltToggleTrigger()">启用</button>
+          </div>
+        </div>
+        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，机器人自动下发到设备。</div>
+      </div>
+
+      <div class="lt-card">
+        <div class="lt-head">
+          <div class="lt-title">下发记录</div>
+          <div class="lt-sub"><span class="lt-link" onclick="ltRefreshLogs()">刷新</span></div>
+        </div>
+        <div class="lt-logs" id="lt-logs"><div class="lt-empty">暂无记录</div></div>
+      </div>
+    </div>`;
+
+  ltStartLogPoll();
+  ltLoad();
+}
+
+/** 下发记录自动刷新：2 秒一轮，内容没变就不重绘，免得悬停时闪。 */
+function ltStartLogPoll() {
+  ltStopLogPoll();
+  LT.logTimer = setInterval(() => {
+    if (!document.getElementById("lt-logs")) { ltStopLogPoll(); return; } // 已切到别的模块
+    if (document.hidden) return;
+    ltRefreshLogs(true);
+  }, 2000);
+}
+
+function ltStopLogPoll() {
+  if (LT.logTimer) {
+    clearInterval(LT.logTimer);
+    LT.logTimer = null;
+  }
+}
+
+async function ltLoad() {
+  let res;
+  try {
+    res = await apiGet("/api/modules/light/config");
+  } catch (e) {
+    toast("读取配置失败，本地服务未响应");
+    return;
+  }
+  if (!res || !res.success) {
+    toast((res && res.message) || "读取配置失败");
+    return;
+  }
+  const cfg = (res.data && res.data.config) || {};
+  LT.devices = cfg.devices || [];
+  LT.actions = (res.data && res.data.actions) || [];
+  if (!LT.devices.some((d) => d.id === LT.sel)) LT.sel = LT.devices[0] ? LT.devices[0].id : "";
+  LT.batchSel.forEach((id) => {
+    if (!LT.devices.some((d) => d.id === id)) LT.batchSel.delete(id);
+  });
+
+  ltRenderDevices();
+  ltRenderTargets();
+  ltRenderCmds();
+  ltRenderBatch();
+  ltRenderConn();
+  await ltLoadTrigger(cfg);
+  ltRefreshLogs();
+}
+
+/* ---------------- 消息触发（绑定一个凭证，收消息即下发） ---------------- */
+
+async function ltLoadTrigger(cfg) {
+  LT.trigger.ids = Array.isArray(cfg && cfg.trigger_app_ids) ? cfg.trigger_app_ids.slice() : [];
+  LT.trigger.enabled = !!(cfg && cfg.feishu_enabled);
+  LT.trigger.hasDevice = !!(LT.devices && LT.devices.length);
+  await ltRefreshCredList();
+  // 绑定的凭证被删了就别留在配置里：界面上不该出现「xxx（已删除）」
+  const alive = (LT.trigger.items || []).map((x) => x.appId);
+  const kept = LT.trigger.ids.filter((id) => alive.includes(id));
+  if (kept.length !== LT.trigger.ids.length) {
+    LT.trigger.ids = kept;
+    if (!kept.length) LT.trigger.enabled = false;
+    await ltSaveTrigger(true);
+    ltRenderCredLabel();
+  }
+  ltRenderTrigger();
+}
+
+/** 重新拉凭证列表：刷新按钮文案和面板里的勾选项。点开面板时也会调，刚加的凭证立刻能选。 */
+async function ltRefreshCredList() {
+  let items = [];
+  try {
+    const r = await apiGet("/api/credentials");
+    items = (r && r.data && r.data.items) || [];
+  } catch (e) {
+    items = [];
+  }
+  LT.trigger.items = items.filter((x) => x.appId);
+  // 长连接要手动点「连接」，这里把状态带上，界面才能提示“还没连”
+  let ws = {};
+  try {
+    const s = await apiGet("/api/ws/status");
+    (s && s.data && s.data.items ? s.data.items : []).forEach((x) => {
+      if (x.appId) ws[x.appId] = x.state || "";
+    });
+  } catch (e) {
+    ws = {};
+  }
+  LT.trigger.ws = ws;
+  ltRenderCredLabel();
+  ltRenderCredList();
+}
+
+/** 勾选的凭证里至少有一条带 App Secret 才算能用。 */
+function ltTriggerUsable() {
+  const items = LT.trigger.items || [];
+  return (LT.trigger.ids || []).some((id) => {
+    const it = items.find((x) => x.appId === id);
+    return it && it.hasSecret;
+  });
+}
+
+function ltRenderCredLabel() {
+  const el = document.getElementById("lt-cred-label");
+  if (!el) return;
+  const ids = LT.trigger.ids || [];
+  if (!ids.length) {
+    el.textContent = "选择凭证";
+    return;
+  }
+  const items = LT.trigger.items || [];
+  const live = ids.filter((id) => items.some((x) => x.appId === id));
+  if (!live.length) {
+    el.textContent = "选择凭证";
+    return;
+  }
+  if (live.length === 1) {
+    const one = items.find((x) => x.appId === live[0]);
+    el.textContent = one ? one.name || one.appId : "选择凭证";
+    return;
+  }
+  el.textContent = `已选 ${live.length} 个凭证`;
+}
+
+function ltRenderCredList() {
+  const box = document.getElementById("lt-cred-list");
+  if (!box) return;
+  const items = LT.trigger.items || [];
+  const draft = LT.trigger.draft || new Set();
+  if (!items.length) {
+    box.innerHTML = `<div class="lt-pick-empty">还没有凭证，先去「凭证管理」添加</div>`;
+    return;
+  }
+  box.innerHTML = items
+    .map((it) => {
+      const on = draft.has(it.appId);
+      const miss = it.hasSecret ? "" : `<span class="lt-pick-miss">缺 App Secret</span>`;
+      const st = (LT.trigger.ws || {})[it.appId];
+      const wsTip = it.hasSecret
+        ? `<span class="lt-pick-ws${st === "connected" ? " ok" : ""}">${st === "connected" ? "已连接" : "未连接"}</span>`
+        : "";
+      return `<label class="lt-pick-item">
+        <input type="checkbox"${on ? " checked" : ""} onchange="ltCredToggle('${escapeHtml(it.appId)}', this.checked)" />
+        <span class="lt-pick-name" title="${escapeHtml(it.appId)}">${escapeHtml(it.name || it.appId)}</span>
+        ${miss}${wsTip}
+      </label>`;
+    })
+    .join("");
+}
+
+function ltCredToggle(appId, on) {
+  if (!LT.trigger.draft) LT.trigger.draft = new Set();
+  if (on) LT.trigger.draft.add(appId);
+  else LT.trigger.draft.delete(appId);
+  ltRenderCredHint();
+}
+
+function ltRenderCredHint() {
+  const el = document.getElementById("lt-cred-hint");
+  if (!el) return;
+  const n = (LT.trigger.draft || new Set()).size;
+  el.textContent = n ? `已勾选 ${n} 个，消息来了都会触发` : "勾选后点确定";
+}
+
+/** 点开凭证面板：每次打开都重新拉一次列表，刚在「凭证管理」加完的立刻能勾。 */
+async function ltCredOpen(e) {
+  if (e) e.stopPropagation();
+  const pop = document.getElementById("lt-cred-pop");
+  if (!pop) return;
+  if (pop.style.display === "block") {
+    pop.style.display = "none";
+    return;
+  }
+  LT.trigger.draft = new Set(LT.trigger.ids || []);
+  await ltRefreshCredList();
+  ltRenderCredHint();
+  pop.style.display = "block";
+  // 点面板外面收起
+  document.removeEventListener("click", ltCredOutside);
+  setTimeout(() => document.addEventListener("click", ltCredOutside, { once: true }), 0);
+}
+
+function ltCredOutside() {
+  const pop = document.getElementById("lt-cred-pop");
+  if (pop) pop.style.display = "none";
+}
+
+async function ltCredDone() {
+  const pop = document.getElementById("lt-cred-pop");
+  if (pop) pop.style.display = "none";
+  LT.trigger.ids = Array.from(LT.trigger.draft || []);
+  if (!LT.trigger.ids.length) LT.trigger.enabled = false;
+  ltRenderCredLabel();
+  ltRenderTrigger();
+  if (await ltSaveTrigger()) {
+    toast(LT.trigger.ids.length ? `已绑定 ${LT.trigger.ids.length} 个凭证` : "已清空凭证");
+  }
+}
+
+function ltRenderTrigger() {
+  const btn = document.getElementById("lt-trigger-btn");
+  const stat = document.getElementById("lt-trigger-stat");
+  const text = document.getElementById("lt-trigger-text");
+  const tip = document.getElementById("lt-trigger-tip");
+  if (!btn) return;
+  const ids = LT.trigger.ids || [];
+  const items = LT.trigger.items || [];
+  const picked = ids.length > 0;
+  const ok = picked && ltTriggerUsable();
+  const gone = ids.filter((id) => !items.some((x) => x.appId === id)).length; // 已被删除的
+  const noSecret = ids.filter((id) => {
+    const it = items.find((x) => x.appId === id);
+    return it && !it.hasSecret;
+  }).length;
+  btn.disabled = !ok;
+  btn.textContent = LT.trigger.enabled ? "停用" : "启用";
+  if (stat) stat.className = "lt-conn" + (ok && LT.trigger.enabled ? " ok" : "");
+  if (text) {
+    text.textContent = !picked
+      ? "未选择凭证"
+      : !ok
+        ? "凭证不可用"
+        : LT.trigger.enabled
+          ? `已启用 · ${ids.length} 个`
+          : "未启用";
+  }
+
+  let msg;
+  if (noSecret && ok) {
+    msg = `其中 ${noSecret} 个没有 App Secret（TAT / UAT 收不到消息），这些不会触发`;
+  } else if (gone) {
+    msg = `${gone} 个凭证已被删除，重新勾选`;
+  } else if (!picked) {
+    msg = "勾选凭证后点启用，这些机器人收到消息都会下发指令";
+  } else if (!ok) {
+    msg = "勾的凭证都没有 App Secret（TAT / UAT 收不到消息），去「凭证管理」加应用凭证";
+  } else if (!ids.some((id) => (LT.trigger.ws || {})[id] === "connected")) {
+    msg = "这些凭证还没连接，去「凭证管理」点「连接」，消息才会进来";
+  } else if (!LT.trigger.hasDevice) {
+    msg = "还没有设备，先在上面添加报警灯，否则消息来了无处下发";
+  } else if (LT.trigger.enabled) {
+    msg = "群里发「爆闪」「慢闪」「常亮」「熄灭」，机器人自动下发到设备";
+  } else {
+    msg = "点「启用」后开始监听这些机器人的消息";
+  }
+  if (tip) {
+    tip.style.display = "";
+    tip.textContent = msg;
+  }
+}
+
+async function ltSaveTrigger(quiet) {
+  const res = await apiPost("/api/modules/light/config", {
+    trigger_app_ids: LT.trigger.ids || [],
+    feishu_enabled: LT.trigger.enabled,
+  });
+  if (!res || !res.success) {
+    if (!quiet) toast((res && res.message) || "保存失败");
+    return false;
+  }
+  return true;
+}
+
+async function ltToggleTrigger() {
+  if (!(LT.trigger.ids || []).length) return;
+  const want = !LT.trigger.enabled;
+  LT.trigger.enabled = want;
+  ltRenderTrigger();
+  if (!(await ltSaveTrigger())) {
+    LT.trigger.enabled = !want;
+    ltRenderTrigger();
+    return;
+  }
+  toast(want ? "消息触发已启用" : "消息触发已停用");
+}
+
+function ltCur() {
+  return LT.devices.find((d) => d.id === LT.sel) || null;
+}
+
+/** ms 时长 → 「刚刚 / 12 分钟」。 */
+function ltSince(since) {
+  if (!since) return "";
+  const secs = Math.max(0, Math.round((Date.now() - since) / 1000));
+  if (secs < 60) return `${Math.max(1, secs)} 秒`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins} 分钟`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} 小时`;
+  return `${Math.round(hours / 24)} 天`;
+}
+
+// ---------------- 设备列表 ----------------
+
+function ltRenderDevices() {
+  const box = document.getElementById("lt-devs");
+  const cnt = document.getElementById("lt-count");
+  if (cnt) cnt.innerText = LT.devices.length ? ` · ${LT.devices.length} 台` : "";
+  if (!box) return;
+  if (!LT.devices.length) {
+    box.innerHTML = `<div class="lt-empty">还没有设备，点右上角「扫描设备」或「添加设备」</div>`;
+    return;
+  }
+  box.innerHTML = LT.devices
+    .map((d) => {
+      const st = LT.stat[d.id] || {};
+      const linked = !!d.connected;
+      const dot = st.s === "wait" ? "wait" : st.s === "bad" ? "bad" : linked ? "ok" : "";
+      const connText = linked ? "断开" : "连接";
+      return `
+    <div class="lt-dev-row ${d.id === LT.sel ? "sel" : ""}" data-id="${escapeHtml(d.id)}" onclick="ltSelect('${escapeHtml(d.id)}')">
+      <span class="lt-dev-dot ${dot}"></span>
+      <span class="lt-dev-name">${escapeHtml(d.name || "未命名设备")}</span>
+      <span class="lt-dev-addr">
+        <span class="lt-mono">${escapeHtml(d.host + ":" + d.port)}</span>
+        ${d.mac ? `<span class="lt-dev-mac lt-mono" title="点击复制 MAC" onclick="event.stopPropagation();ltCopyText('${escapeHtml(d.mac)}','MAC')">${escapeHtml(d.mac)}</span>` : ""}
+      </span>
+      <span class="lt-dev-auto">${d.auto_off_secs ? d.auto_off_secs + "s" : "—"}</span>
+      <span class="lt-dev-ops" onclick="event.stopPropagation()">
+        <span class="lt-op ${linked ? "danger" : "primary"}" onclick="ltToggleConn('${escapeHtml(d.id)}')">${connText}</span>
+        <span class="lt-op" onclick="ltProbe('${escapeHtml(d.id)}')">测试</span>
+        <span class="lt-op" onclick="ltOpenDevice('${escapeHtml(d.id)}')">编辑</span>
+        <span class="lt-op danger ${linked ? "off" : ""}" onclick="ltDeleteDevice('${escapeHtml(d.id)}')">删除</span>
+      </span>
+    </div>`;
+    })
+    .join("");
+}
+
+function ltRenderTargets() {
+  const sel = document.getElementById("lt-target");
+  if (!sel) return;
+  if (!LT.devices.length) {
+    sel.innerHTML = `<option value="">未添加设备</option>`;
+    sel.disabled = true;
+    return;
+  }
+  sel.disabled = false;
+  sel.innerHTML = LT.devices
+    .map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name || d.host)}</option>`)
+    .join("");
+  sel.value = LT.sel;
+}
+
+function ltSelect(id) {
+  LT.sel = id || "";
+  ltRenderDevices();
+  const sel = document.getElementById("lt-target");
+  if (sel && LT.sel) sel.value = LT.sel;
+  ltRenderConn();
+}
+
+function ltRenderConn() {
+  const box = document.getElementById("lt-conn");
+  const txt = document.getElementById("lt-conn-text");
+  if (!box || !txt) return;
+  const d = ltCur();
+  box.className = "lt-conn";
+  if (!d) {
+    txt.innerText = "未添加设备";
+    return;
+  }
+  const st = LT.stat[d.id] || {};
+  if (st.s === "wait") {
+    box.classList.add("wait");
+    txt.innerText = st.text || "连接中…";
+    return;
+  }
+  if (d.connected) {
+    box.classList.add("ok");
+    const held = ltSince(d.since);
+    txt.innerText = held ? `已连接 · ${held}` : "已连接";
+    return;
+  }
+  if (st.s === "bad") {
+    box.classList.add("bad");
+    txt.innerText = st.text || "连接失败";
+    return;
+  }
+  if (st.s === "ok") {
+    box.classList.add("ok");
+    txt.innerText = st.text || "已连接";
+    return;
+  }
+  txt.innerText = "未连接";
+}
+
+/** 临时状态：不会覆盖真实连接态，几秒后自动清掉。 */
+function ltSetStat(id, s, text) {
+  LT.stat[id] = { s, text };
+  ltRenderDevices();
+  if (id === LT.sel) ltRenderConn();
+  if (s === "wait") return;
+  setTimeout(() => {
+    if (LT.stat[id] && LT.stat[id].s === s) {
+      delete LT.stat[id];
+      ltRenderDevices();
+      if (id === LT.sel) ltRenderConn();
+    }
+  }, 4000);
+}
+
+// ---------------- 连接管理 ----------------
+
+async function ltToggleConn(id) {
+  const d = LT.devices.find((x) => x.id === id);
+  if (!d || LT.busy) return;
+  LT.busy = true;
+  ltSetStat(id, "wait", d.connected ? "断开中…" : "连接中…");
+  const url = d.connected ? "/api/modules/light/device/disconnect" : "/api/modules/light/device/connect";
+  let res;
+  try {
+    res = await apiPost(url, { id });
+  } catch (e) {
+    LT.busy = false;
+    ltSetStat(id, "bad", "未响应");
+    toast("操作失败：本地服务未响应");
+    return;
+  }
+  LT.busy = false;
+  if (!res || !res.success) {
+    ltSetStat(id, "bad", d.connected ? "断开失败" : "连接失败");
+    toast((res && res.message) || "操作失败");
+    return;
+  }
+  delete LT.stat[id];
+  toast(d.connected ? "已断开" : `已连接 ${d.host}:${d.port}`);
+  await ltLoad();
+}
+
+// ---------------- 指令下发 ----------------
+
+const LT_GROUPS = [
+  ["light", "灯光"],
+  ["play", "播放"],
+  ["media", "指定内容"],
+  ["setting", "设置"],
+  ["query", "查询"],
+];
+
+function ltRenderCmds() {
+  const box = document.getElementById("lt-groups");
+  if (!box) return;
+  if (!LT.actions.length) {
+    box.innerHTML = `<div class="lt-empty">没有读到指令表</div>`;
+    return;
+  }
+  box.innerHTML = LT_GROUPS.map(([group, title]) => {
+    const list = LT.actions.filter((a) => a.group === group);
+    if (!list.length) return "";
+    return `<div class="lt-sec">
+      <div class="lt-sec-title">${title}</div>
+      <div class="lt-grid">${list.map(ltCmdNode).join("")}</div>
+    </div>`;
+  }).join("");
+}
+
+function ltCmdNode(a) {
+  const key = escapeHtml(a.key);
+  const name = escapeHtml(a.name);
+  const go = `<button class="lt-pgo" onclick="ltCmd('${key}', this)">下发</button>`;
+
+  if (a.key === "combo_play") {
+    return `<div class="lt-pitem" title="${escapeHtml(a.desc)}">
+      <span class="lt-pname">${name}</span>
+      <input class="lt-pin lt-pin-wide" id="ltp-pairs" placeholder="01-02,02-03" />
+      ${go}
+    </div>`;
+  }
+
+  if (a.params && a.params.length) {
+    const pins = a.params
+      .map((p) => {
+        const id = `ltp-${escapeHtml(a.key)}-${escapeHtml(p.key)}`;
+        const label = `<span class="lt-plabel">${escapeHtml(p.key === "code" ? "波特率" : p.label)}</span>`;
+        if (p.key === "code") {
+          return `${label}<select class="lt-pin lt-pin-sel lt-pin-baud" id="${id}">
+            <option value="1">9600</option>
+            <option value="2">19200</option>
+            <option value="3">38400</option>
+            <option value="4">57600</option>
+            <option value="5">115200</option>
+            <option value="6">256000</option>
+            <option value="7">35250</option>
+            <option value="9">4800</option>
+          </select>`;
+        }
+        return `${label}<input class="lt-pin" id="${id}" value="${p.default}" title="${p.min}-${p.max}" />`;
+      })
+      .join("");
+    return `<div class="lt-pitem" title="${escapeHtml(a.desc)}">
+      <span class="lt-pname">${name}</span>${pins}${go}
+    </div>`;
+  }
+
+  return `<button class="lt-btn" title="${escapeHtml(a.desc)}" onclick="ltCmd('${key}', this)">${name}</button>`;
+}
+
+async function ltCmd(key, btn) {
+  const d = ltCur();
+  if (!d) {
+    toast("先添加一台设备");
+    return;
+  }
+  // 设备没连上就别干等 3 秒超时了，直接说清楚
+  if (!d.connected) {
+    toast(`${d.name} 还没连接，先在设备列表点「连接」`, 3500);
+    return;
+  }
+  // 上一次请求卡住时自动放行，避免按钮永久失灵
+  if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
+  if (LT.busy) {
+    toast("上一条指令还在下发，稍等", 1500);
+    return;
+  }
+  const a = LT.actions.find((x) => x.key === key);
+  if (!a) return;
+
+  const body = { device_id: d.id, action: key };
+  if (key === "combo_play") {
+    const el = document.getElementById("ltp-pairs");
+    const text = el ? String(el.value || "").trim() : "";
+    if (!text) {
+      toast("先填组合，例如 01-02,02-03");
+      return;
+    }
+    body.pairs = text;
+  } else if (a.params && a.params.length) {
+    const vals = [];
+    for (const p of a.params) {
+      const el = document.getElementById(`ltp-${a.key}-${p.key}`);
+      const raw = el ? String(el.value || "").trim() : "";
+      const n = Number(raw);
+      if (!raw || !Number.isFinite(n)) {
+        toast(`${p.label} 要填数字`);
+        return;
+      }
+      if (n < p.min || n > p.max) {
+        toast(`${p.label} 要在 ${p.min}-${p.max} 之间`);
+        return;
+      }
+      vals.push(n);
+    }
+    body.params = vals;
+  }
+
+  LT.busy = true;
+  LT.busyAt = Date.now();
+  if (btn) btn.classList.add("disabled");
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/cmd", body);
+  } catch (e) {
+    LT.busy = false;
+    if (btn) btn.classList.remove("disabled");
+    toast("下发失败：本地服务未响应");
+    return;
+  }
+  LT.busy = false;
+  if (btn) btn.classList.remove("disabled");
+
+  if (!res || !res.success) {
+    toast((res && res.message) || "下发失败", 4000);
+    ltRefreshLogs();
+    return;
+  }
+  const r = res.data || {};
+  if (r.ok === false) {
+    toast(r.error || "下发失败", 4000);
+    ltRefreshLogs();
+    return;
+  }
+  // 音量加减：失败不动，成功才把「设定音量」的数字跟着 ±1，点了有可见反馈
+  let volTip = "";
+  if (key === "vol_up" || key === "vol_down") {
+    const el = document.getElementById("ltp-set_vol-vol");
+    const cur = el ? Number(String(el.value || "").trim()) : NaN;
+    if (Number.isFinite(cur)) {
+      const next = Math.min(30, Math.max(0, cur + (key === "vol_up" ? 1 : -1)));
+      el.value = String(next);
+      volTip = `音量 ${next}`;
+    }
+  }
+  const bits = [`${r.name || a.name} → ${d.name}`];
+  if (r.ms !== null && r.ms !== undefined) bits.push(`${r.ms}ms`);
+  if (r.reply) bits.push(r.reply);
+  if (volTip) bits.push(volTip);
+  toast(bits.join(" · "));
+  ltRefreshLogs();
+  ltSyncDevices();
+}
+
+/** 只刷新设备连接态，不重渲染指令区（避免清掉用户填的参数）。 */
+async function ltSyncDevices() {
+  let res;
+  try {
+    res = await apiGet("/api/modules/light/config");
+  } catch (e) {
+    return;
+  }
+  if (!res || !res.success) return;
+  const cfg = (res.data && res.data.config) || {};
+  LT.devices = cfg.devices || [];
+  ltRenderDevices();
+  ltRenderTargets();
+  ltRenderConn();
+  ltRenderBatch();
+}
+
+// ---------------- 批量下发 ----------------
+
+function ltRenderBatch() {
+  const sel = document.getElementById("lt-batch-act");
+  if (sel) {
+    const keep = sel.value;
+    const list = LT.actions.filter((a) => (!a.params || !a.params.length) && a.key !== "combo_play");
+    sel.innerHTML = list.map((a) => `<option value="${escapeHtml(a.key)}">${escapeHtml(a.name)}</option>`).join("");
+    if (keep && list.some((a) => a.key === keep)) sel.value = keep;
+  }
+  const chips = document.getElementById("lt-chips");
+  if (!chips) return;
+  if (!LT.devices.length) {
+    chips.innerHTML = `<div class="lt-empty">还没有设备</div>`;
+    return;
+  }
+  chips.innerHTML = LT.devices
+    .map((d) => {
+      const on = LT.batchSel.has(d.id);
+      return `<span class="lt-chip ${on ? "on" : ""}" onclick="ltBatchPick('${escapeHtml(d.id)}')">
+        <span class="lt-chip-dot ${d.connected ? "ok" : ""}"></span>${escapeHtml(d.name)}
+      </span>`;
+    })
+    .join("");
+}
+
+function ltBatchPick(id) {
+  if (LT.batchSel.has(id)) LT.batchSel.delete(id);
+  else LT.batchSel.add(id);
+  ltRenderBatch();
+}
+
+function ltBatchAll() {
+  LT.devices.forEach((d) => LT.batchSel.add(d.id));
+  ltRenderBatch();
+}
+
+function ltBatchNone() {
+  LT.batchSel.clear();
+  ltRenderBatch();
+}
+
+async function ltBatch() {
+  const sel = document.getElementById("lt-batch-act");
+  const out = document.getElementById("lt-batch-res");
+  if (!LT.devices.length) {
+    toast("还没有设备");
+    return;
+  }
+  const action = sel ? sel.value : "";
+  if (!action) {
+    toast("先选一条指令");
+    return;
+  }
+  const ids = [...LT.batchSel];
+  if (!ids.length) {
+    toast("先勾选设备");
+    return;
+  }
+  if (LT.busy) return;
+  LT.busy = true;
+  if (out) {
+    out.className = "lt-batch-res";
+    out.innerText = "下发中…";
+  }
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/batch", { action, device_ids: ids });
+  } catch (e) {
+    LT.busy = false;
+    if (out) {
+      out.className = "lt-batch-res bad";
+      out.innerText = "批量下发失败：本地服务未响应";
+    }
+    return;
+  }
+  LT.busy = false;
+  if (!res || !res.success) {
+    if (out) {
+      out.className = "lt-batch-res bad";
+      out.innerText = (res && res.message) || "批量下发失败";
+    }
+    return;
+  }
+  const r = res.data || {};
+  const fails = (r.items || []).filter((x) => !x.ok);
+  if (out) {
+    out.className = "lt-batch-res " + (fails.length ? "warn" : "ok");
+    const head = `成功 ${r.ok_count || 0} / ${r.total || 0}`;
+    out.innerHTML = fails.length
+      ? `${head}<span class="lt-batch-fails">${fails
+          .map((x) => escapeHtml(`${x.device || x.device_id || "设备"}：${x.error || "失败"}`))
+          .join("<br>")}</span>`
+      : head;
+  }
+  ltRefreshLogs();
+  ltSyncDevices();
+}
+
+// ---------------- 设备增删改 ----------------
+
+function ltOpenDevice(id) {
+  const d = id ? LT.devices.find((x) => x.id === id) : null;
+  const v = d || {
+    id: "",
+    name: LT.devices.length ? `报警灯 ${LT.devices.length + 1}` : "报警灯",
+    host: "192.168.0.7",
+    port: 23,
+    timeout_ms: 3000,
+    auto_off_secs: 0,
+    mac: "",
+  };
+  openModal(d ? "编辑设备" : "添加设备", `
+    <div class="lt-form">
+      <div class="lt-f"><span class="lt-f-label">名称</span><input class="lt-in lt-in-full" id="ltf-name" value="${escapeHtml(v.name || "")}" placeholder="机房 A 报警灯" /></div>
+      <div class="lt-f">
+        <span class="lt-f-label">地址</span>
+        <input class="lt-in" id="ltf-host" value="${escapeHtml(v.host || "")}" placeholder="192.168.0.7" />
+        <span class="lt-colon">:</span>
+        <input class="lt-in lt-in-sm" id="ltf-port" value="${escapeHtml(String(v.port || 23))}" />
+      </div>
+      <div class="lt-f">
+        <span class="lt-f-label">超时</span>
+        <input class="lt-in lt-in-sm" id="ltf-timeout" value="${escapeHtml(String(v.timeout_ms || 3000))}" />
+        <span class="lt-unit">ms</span>
+        <span class="lt-f-label">自动熄灭</span>
+        <input class="lt-in lt-in-sm" id="ltf-autooff" value="${escapeHtml(String(v.auto_off_secs || 0))}" />
+        <span class="lt-unit">秒（0 不自动）</span>
+      </div>
+      <div class="lt-f">
+        <span class="lt-f-label">MAC</span>
+        <input class="lt-in lt-in-full lt-mono" id="ltf-mac" value="${escapeHtml(v.mac || "")}" placeholder="扫描时自动获取，可留空" />
+      </div>
+      <div class="lt-form-foot">
+        <span class="lt-form-msg" id="ltf-msg"></span>
+        <button class="btn" onclick="ltProbeForm()">测试连通</button>
+        <button class="btn btn-primary" onclick="ltSaveDevice('${escapeHtml(v.id || "")}')">保存</button>
+      </div>
+    </div>`);
+}
+
+function ltFormValues() {
+  const get = (id) => {
+    const el = document.getElementById(id);
+    return el ? String(el.value || "").trim() : "";
+  };
+  return {
+    name: get("ltf-name"),
+    host: get("ltf-host"),
+    port: Number(get("ltf-port")),
+    timeout_ms: Number(get("ltf-timeout")),
+    auto_off_secs: Number(get("ltf-autooff")),
+    mac: get("ltf-mac"),
+  };
+}
+
+function ltFormMsg(text, kind) {
+  const el = document.getElementById("ltf-msg");
+  if (!el) return;
+  el.className = "lt-form-msg" + (kind ? " " + kind : "");
+  el.innerText = text;
+}
+
+async function ltProbeForm() {
+  const v = ltFormValues();
+  if (!v.host) {
+    ltFormMsg("先填地址", "bad");
+    return;
+  }
+  ltFormMsg("测试中…");
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/probe", {
+      host: v.host,
+      port: v.port || 23,
+      timeout_ms: v.timeout_ms || 3000,
+    });
+  } catch (e) {
+    ltFormMsg("本地服务未响应", "bad");
+    return;
+  }
+  if (!res || !res.success) {
+    ltFormMsg((res && res.message) || "测试失败", "bad");
+    return;
+  }
+  const r = res.data || {};
+  if (r.ok) ltFormMsg(`可连通 · ${r.ms}ms`, "ok");
+  else ltFormMsg(r.error || "连不通", "bad");
+}
+
+async function ltSaveDevice(id) {
+  const v = ltFormValues();
+  if (!v.name) {
+    ltFormMsg("名称不能为空", "bad");
+    return;
+  }
+  if (!v.host) {
+    ltFormMsg("地址不能为空", "bad");
+    return;
+  }
+  const body = { ...v };
+  if (id) body.id = id;
+  else delete body.id;
+  ltFormMsg("保存中…");
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/device", body);
+  } catch (e) {
+    ltFormMsg("保存失败：本地服务未响应", "bad");
+    return;
+  }
+  if (!res || !res.success) {
+    ltFormMsg((res && res.message) || "保存失败", "bad");
+    return;
+  }
+  const cfg = res.data || {};
+  const list = cfg.devices || [];
+  const saved = id ? list.find((x) => x.id === id) : list[list.length - 1];
+  if (saved) LT.sel = saved.id;
+  closeModal();
+  toast(id ? "已保存" : "已添加，点「连接」上线");
+  ltLoad();
+}
+
+function ltDeleteDevice(id) {
+  const d = LT.devices.find((x) => x.id === id);
+  if (!d) return;
+  if (d.connected) {
+    toast("该设备还在连接中，请先断开连接再删除");
+    return;
+  }
+  openModal("删除设备", `
+    <div class="lt-form">
+      <div class="lt-form-msg">确定删除「${escapeHtml(d.name)}」？下发记录会保留。</div>
+      <div class="lt-form-foot">
+        <span class="lt-form-msg"></span>
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn btn-primary" onclick="ltDoDelete('${escapeHtml(d.id)}')">删除</button>
+      </div>
+    </div>`);
+}
+
+async function ltDoDelete(id) {
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/device/delete", { id });
+  } catch (e) {
+    toast("删除失败：本地服务未响应");
+    return;
+  }
+  if (!res || !res.success) {
+    closeModal();
+    toast((res && res.message) || "删除失败");
+    return;
+  }
+  const cfg = res.data || {};
+  LT.devices = cfg.devices || [];
+  if (LT.sel === id) LT.sel = LT.devices[0] ? LT.devices[0].id : "";
+  closeModal();
+  toast("已删除");
+  ltLoad();
+}
+
+// ---------------- 扫描设备 ----------------
+
+function ltOpenScan() {
+  const d = LT.devices[0] || {};
+  const guess = String(d.host || "").match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/);
+  const subnet = guess ? guess[1] : "192.168.0";
+  const port = d.port || 23;
+  openModal("扫描设备", `
+    <div class="lt-scan">
+      <div class="lt-scan-bar">
+        <span class="lt-f-label">网段</span>
+        <input class="lt-in lt-in-net" id="lts-subnet" value="${escapeHtml(subnet)}" placeholder="192.168.0" />
+        <span class="lt-f-label">端口</span>
+        <input class="lt-in lt-in-sm" id="lts-port" value="${escapeHtml(String(port))}" />
+        <button class="btn btn-primary" id="lts-go" onclick="ltScan()">开始扫描</button>
+      </div>
+      <div class="lt-scan-hint" id="lts-hint">扫描整个 /24 网段，能建立 TCP 连接的设备会列出来</div>
+      <div class="lt-scan-list" id="lts-list"></div>
+    </div>`);
+  const box = document.querySelector("#modal-root .modal");
+  if (box) box.classList.add("lt-modal-scan");
+}
+
+async function ltScan() {
+  const subEl = document.getElementById("lts-subnet");
+  const portEl = document.getElementById("lts-port");
+  const hint = document.getElementById("lts-hint");
+  const list = document.getElementById("lts-list");
+  const go = document.getElementById("lts-go");
+  const subnet = subEl ? String(subEl.value || "").trim() : "";
+  const port = portEl ? String(portEl.value || "").trim() : "23";
+  if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(subnet)) {
+    if (hint) {
+      hint.className = "lt-scan-hint bad";
+      hint.innerText = "网段格式应为 192.168.0";
+    }
+    return;
+  }
+  if (hint) {
+    hint.className = "lt-scan-hint";
+    hint.innerText = "扫描中…";
+  }
+  if (list) list.innerHTML = "";
+  if (go) {
+    go.disabled = true;
+    go.classList.add("disabled");
+  }
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/scan", { subnet, port });
+  } catch (e) {
+    if (hint) {
+      hint.className = "lt-scan-hint bad";
+      hint.innerText = "本地服务未响应";
+    }
+    if (go) {
+      go.disabled = false;
+      go.classList.remove("disabled");
+    }
+    return;
+  }
+  if (go) {
+    go.disabled = false;
+    go.classList.remove("disabled");
+  }
+  if (!res || !res.success) {
+    if (hint) {
+      hint.className = "lt-scan-hint bad";
+      hint.innerText = (res && res.message) || "扫描失败";
+    }
+    return;
+  }
+  const data = res.data || {};
+  const items = data.items || [];
+  if (hint) hint.className = "lt-scan-hint";
+  if (!items.length) {
+    if (hint) hint.innerText = `${data.subnet || subnet}.1-254 没有发现可连设备（${data.ms || 0}ms）`;
+    return;
+  }
+  if (hint) hint.innerText = `发现 ${items.length} 台 · 用时 ${data.ms || 0}ms`;
+  if (list) {
+    list.innerHTML = items
+      .map((it) => {
+        const addr = `${it.host}:${it.port}`;
+        const op = it.known_id
+          ? `<span class="lt-scan-known">已在清单</span>`
+          : `<button class="lt-pgo" onclick="ltScanAdd('${escapeHtml(it.host)}', ${it.port}, '${escapeHtml(it.mac || "")}', this)">添加</button>`;
+        const mac = it.mac
+          ? `<span class="lt-scan-mac lt-mono" title="点击复制 MAC" onclick="ltCopyText('${escapeHtml(it.mac)}','MAC')">${escapeHtml(it.mac)}</span>
+             <span class="lt-scan-copy" onclick="ltCopyText('${escapeHtml(it.mac)}','MAC')">复制</span>`
+          : `<span class="lt-scan-mac-none">MAC 未取到</span>`;
+        return `<div class="lt-scan-row">
+          <span class="lt-scan-dot"></span>
+          <div class="lt-scan-body">
+            <div class="lt-scan-line">
+              <span class="lt-scan-addr lt-mono">${escapeHtml(addr)}</span>
+              <span class="lt-scan-ms">${it.ms}ms</span>
+              <span class="lt-scan-op">${op}</span>
+            </div>
+            <div class="lt-scan-sub">${mac}</div>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+}
+
+async function ltScanAdd(host, port, mac, btn) {
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = "添加中…";
+  }
+  const name = `报警灯 ${LT.devices.length + 1}`;
+  const body = { name, host, port };
+  if (mac) body.mac = mac;
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/device", body);
+  } catch (e) {
+    toast("添加失败：本地服务未响应");
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = "添加";
+    }
+    return;
+  }
+  if (!res || !res.success) {
+    toast((res && res.message) || "添加失败");
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = "添加";
+    }
+    return;
+  }
+  const cfg = res.data || {};
+  const list = cfg.devices || [];
+  const added = list[list.length - 1];
+  if (added) LT.sel = added.id;
+  closeModal();
+  toast(`已添加 ${host}:${port}，点「连接」上线`);
+  ltLoad();
+}
+
+/// 复制文本到剪贴板（localhost 下 clipboard API 可用，否则退回 execCommand）。
+async function ltCopyText(text, label) {
+  const val = String(text || "").trim();
+  if (!val) {
+    toast("没有可复制的内容");
+    return;
+  }
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+      ok = true;
+    }
+  } catch (e) {
+    ok = false;
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, val.length);
+      ok = document.execCommand("copy");
+      ta.remove();
+    } catch (e) {
+      ok = false;
+    }
+  }
+  toast(ok ? `已复制${label ? " " + label : ""}：${val}` : "复制失败，请手动选中复制");
+}
+
+// ---------------- 全局开关 / 探测 / 记录 ----------------
+
+async function ltProbe(id) {
+  const d = LT.devices.find((x) => x.id === id);
+  if (!d) return;
+  ltSetStat(id, "wait", "测试中…");
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/probe", { id });
+  } catch (e) {
+    ltSetStat(id, "bad", "未响应");
+    toast("测试失败：本地服务未响应");
+    return;
+  }
+  if (!res || !res.success) {
+    ltSetStat(id, "bad", "测试失败");
+    toast((res && res.message) || "测试失败");
+    return;
+  }
+  const r = res.data || {};
+  if (r.ok) {
+    ltSetStat(id, "ok", "可连通");
+    toast(`${d.host}:${d.port} 可连通 · ${r.ms}ms`);
+  } else {
+    ltSetStat(id, "bad", "连不通");
+    toast(r.error || "连不通");
+  }
+}
+
+async function ltRefreshLogs(quiet) {
+  const box = document.getElementById("lt-logs");
+  if (!box) return;
+  let res;
+  try {
+    res = await apiGet("/api/modules/light/logs?limit=20");
+  } catch (e) {
+    return;
+  }
+  if (!res || !res.success) return;
+  const items = (res.data && res.data.items) || [];
+  // 内容没变就不重绘：轮询每 2 秒一次，重绘会打断悬停和选中
+  const sig = items
+    .map((it) => `${it.t}|${it.time}|${it.name}|${it.ok}|${it.note || ""}|${it.text || ""}|${it.ms}`)
+    .join(";");
+  if (quiet && sig === LT.logSig) return;
+  LT.logSig = sig;
+  if (!items.length) {
+    box.innerHTML = `<div class="lt-empty">暂无记录</div>`;
+    return;
+  }
+  const head = `<div class="lt-log-row head">
+    <span>时间</span><span>消息</span><span>设备</span><span>指令</span><span>帧</span><span>耗时</span><span>回包</span><span>结果</span>
+  </div>`;
+  const rows = items
+    .map((it) => {
+      const full = String(it.time || "");
+      const when = full.length >= 19 ? full.slice(11, 19) : full;
+      const ok = it.ok !== false;
+      const note = it.note ? String(it.note) : "";
+      const text = it.text ? String(it.text) : "";
+      const resText = !ok ? "失败" : note || "成功";
+      const resTitle = !ok ? String(it.error || "失败") : note ? `${note}：${it.error || ""}` : "成功";
+      const reply = it.reply ? String(it.reply) : "";
+      const replyRaw = it.reply_raw ? String(it.reply_raw) : "";
+      const ms = it.ms === null || it.ms === undefined ? "—" : `${it.ms}ms`;
+      return `<div class="lt-log-row">
+        <span class="lt-mono" title="${escapeHtml(full)}">${escapeHtml(when)}</span>
+        <span class="lt-log-text" title="${escapeHtml(text || "没有消息内容")}">${escapeHtml(text || "—")}</span>
+        <span class="lt-log-dev" title="${escapeHtml(it.addr || "")}">${escapeHtml(it.device || "")}</span>
+        <span class="lt-res">${escapeHtml(it.name || it.action || "")}</span>
+        <span class="lt-frame lt-mono" title="${escapeHtml(it.frame || "")}">${escapeHtml(it.frame || "—")}</span>
+        <span class="lt-res">${escapeHtml(ms)}</span>
+        <span class="lt-log-reply" title="${escapeHtml(replyRaw || reply)}">${escapeHtml(reply || "—")}</span>
+        <span class="${!ok ? "lt-bad" : note ? "lt-note" : "lt-ok"}" title="${escapeHtml(resTitle)}">${escapeHtml(resText)}</span>
+      </div>`;
+    })
+    .join("");
+  box.innerHTML = head + rows;
+}

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>飞鹰服务管理端</title>
+  <link rel="stylesheet" href="css/base.css?v=4.12" />
+  <link rel="stylesheet" href="css/layout.css?v=4.12" />
+  <link rel="stylesheet" href="css/square.css?v=4.12" />
+  <link rel="stylesheet" href="css/module.css?v=4.12" />
+  <link rel="stylesheet" href="css/audit.css?v=4.12" />
+  <link rel="stylesheet" href="css/ai-usage.css?v=4.12" />
+  <link rel="stylesheet" href="css/files.css?v=4.12" />
+  <link rel="stylesheet" href="css/credentials.css?v=4.12" />
+  <link rel="stylesheet" href="css/identity.css?v=4.12" />
+  <link rel="stylesheet" href="css/blessing.css?v=4.12" />
+  <link rel="stylesheet" href="css/logs.css?v=4.12" />
+  <link rel="stylesheet" href="css/authz.css?v=4.12" />
+  <link rel="stylesheet" href="css/tools.css?v=4.12" />
+  <link rel="stylesheet" href="css/light.css?v=4.12" />
+</head>
+<body>
+  <div class="app">
+    <!-- 顶部窗口标题栏 -->
+    <div class="titlebar">
+      <div class="brand">
+        <div class="logo">⚡</div>
+        <span>飞鹰服务管理端</span>
+        <span class="ver">v4.12</span>
+        <span class="divider"></span>
+        <span class="page"><span id="title-page">工作台</span></span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn" id="win-max" type="button" title="最大化" aria-label="最大化" aria-pressed="false">
+          <svg viewBox="0 0 16 16"><rect x="3.7" y="3.7" width="8.6" height="8.6" rx="0.6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
+        </button>
+        <button class="win-btn close" id="win-close" type="button" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 16 16"><path d="M4.3 4.3l7.4 7.4M11.7 4.3l-7.4 7.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="body">
+      <!-- 左侧栏 -->
+      <aside class="sidebar">
+        <div class="mode-tabs">
+          <div class="mode-tab" onclick="tryOpenAi()"><span class="si-icon mode-icon" id="mt-ai"></span> AI 助手</div>
+          <div class="mode-tab active"><span class="si-icon mode-icon" id="mt-work"></span> 工作台</div>
+        </div>
+
+        <div class="side-section">工作台</div>
+        <div class="side-nav" id="side-nav-work"></div>
+
+        <div class="side-section">系统配置</div>
+        <div class="side-nav" id="side-nav-sys"></div>
+
+        <div class="side-section">账户</div>
+        <div class="side-nav">
+          <div class="side-item" onclick="toast('账户设置暂未开放')"><span id="si-gear"></span> 账户设置</div>
+          <div class="side-item" onclick="toast('使用文档暂未开放')"><span id="si-book"></span> 使用文档</div>
+        </div>
+
+        <div class="side-footer">
+          <div class="settings-menu" id="settings-menu">
+            <div class="settings-item danger" onclick="quitApp()"><span id="si-power"></span> 关闭程序</div>
+          </div>
+          <div class="side-item settings-entry" id="settings-entry" onclick="toggleSettingsMenu(event)">
+            <span id="si-gear2"></span> 设置
+            <span class="settings-caret">‹</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- 主区域 -->
+      <main class="main">
+        <div class="main-top" id="main-top"></div>
+        <div class="content" id="content"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 全局挂载点 -->
+  <div id="modal-root"></div>
+  <div class="toast" id="toast"></div>
+
+  <script src="js/config.js?v=4.12"></script>
+  <script src="js/api.js?v=4.12"></script>
+  <script src="js/ui.js?v=4.12"></script>
+  <script src="js/nav.js?v=4.12"></script>
+  <script src="js/square.js?v=4.12"></script>
+  <script src="js/workspace.js?v=4.12"></script>
+  <script src="js/audit.js?v=4.12"></script>
+  <script src="js/ai-usage.js?v=4.12"></script>
+  <script src="js/files.js?v=4.12"></script>
+  <script src="js/blessing.js?v=4.12"></script>
+  <script src="js/logs.js?v=4.12"></script>
+  <script src="js/light.js?v=4.12"></script>
+  <script src="js/credentials.js?v=4.12"></script>
+  <script src="js/authz.js?v=4.12"></script>
+  <script src="js/tools.js?v=4.12"></script>
+  <script src="js/identity.js?v=4.12"></script>
+  <script src="js/settings.js?v=4.12"></script>
+  <script src="js/winbar.js?v=4.12"></script>
+  <script src="js/main.js?v=4.12"></script>
+</body>
+</html>

@@ -1,0 +1,49 @@
+[package]
+name = "platform"
+version = "0.1.0"
+edition = "2021"
+
+# 按功能模块打包：每个模块一个 feature，打包时用 --no-default-features 精确挑选。
+#   cargo build --release --no-default-features --features light
+#   cargo build --release --no-default-features --features light,blessing
+# 不给参数（或用 scripts/pack.sh）默认全量。
+[features]
+default = ["all-modules"]
+all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs"]
+light = []
+blessing = []
+audit_app = []
+file_view = []
+ai_usage = []
+logs = []
+# 占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
+stubs = []
+# 把 frontend/ 编进二进制：产出单个可执行文件，Windows 上就是单个 exe。
+# 未启用时仍从磁盘读 frontend/（改完刷新即生效）。
+embed-frontend = ["dep:rust-embed"]
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+webbrowser = "1.0"
+chrono = "0.4"
+reqwest = { version = "0.12", features = ["json"] }
+async-trait = "0.1"
+futures-util = "0.3"
+tower-http = { version = "0.5", features = ["fs", "cors"] }
+tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
+aes-gcm = "0.10"
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-native-certs = "0.8"
+mysql_async = "0.37.1"
+rust-embed = { version = "8", optional = true }
+
+# 发布版本优化
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"

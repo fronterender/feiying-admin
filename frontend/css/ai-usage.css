@@ -1,0 +1,79 @@
+/* =========================================================
+   AI 用量查询：通讯录人员选择器
+   ========================================================= */
+
+.aiu-picker { position: relative; width: 100%; }
+
+.aiu-picker-box {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  min-height: 32px; padding: 3px 8px;
+  border: 1px solid #dee0e3; border-radius: 6px; background: #fff;
+  cursor: text; transition: border-color .15s;
+}
+.aiu-picker-box:hover { border-color: #c9cdd4; }
+.aiu-picker-box:focus-within { border-color: #3370ff; }
+
+.aiu-ph { color: #8f959e; font-size: 13px; }
+
+.aiu-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: #f2f4f7; border-radius: 6px; padding: 3px 7px;
+  font-size: 12.5px; color: #1f2329; max-width: 220px;
+}
+.aiu-chip > span:first-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.aiu-chip .x { color: #8f959e; font-size: 11px; cursor: pointer; flex: none; }
+.aiu-chip .x:hover { color: #d93025; }
+
+.aiu-link { margin-left: 8px; font-size: 12px; color: #3370ff; cursor: pointer; flex: none; }
+.aiu-link:hover { text-decoration: underline; }
+
+.aiu-panel {
+  position: fixed; z-index: 900;
+  width: 420px; max-width: 92vw; background: #fff;
+  border: 1px solid #e6e8eb; border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(16, 24, 40, .12);
+  padding: 8px;
+}
+.aiu-panel[hidden] { display: none; }
+
+.aiu-search {
+  width: 100%; height: 32px; box-sizing: border-box;
+  border: 1px solid #dee0e3; border-radius: 6px; background: #fff;
+  color: #1f2329; font-size: 13px; padding: 0 8px; outline: none;
+}
+.aiu-search:focus { border-color: #3370ff; }
+
+.aiu-opt-list { max-height: 300px; overflow: auto; margin-top: 6px; }
+
+.aiu-opt {
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 8px; border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.aiu-ava {
+  position: relative; flex: none;
+  width: 24px; height: 24px; border-radius: 50%;
+  background: #eef1f6; color: #6b7480;
+  font-size: 11.5px; display: flex; align-items: center; justify-content: center;
+  overflow: hidden;
+}
+.aiu-ava img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+}
+.aiu-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.aiu-opt:hover { background: #f5f7fa; }
+.aiu-opt .oid {
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  font-size: 11.5px; color: #8f959e;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 190px;
+}
+.aiu-opt.sel { background: #f7f8fa; color: #8f959e; cursor: default; }
+.aiu-opt.sel .oid { color: #b7bcc4; }
+
+.aiu-tip { padding: 12px 8px; font-size: 12.5px; color: #8f959e; }
+
+.aiu-panel-foot {
+  border-top: 1px solid #eef0f3; margin-top: 6px; padding-top: 7px;
+  font-size: 12px; color: #646a73;
+}
+.aiu-panel-foot a { color: #3370ff; cursor: pointer; }
+.aiu-panel-foot a:hover { text-decoration: underline; }

@@ -1,0 +1,5 @@
+# 忽略 Rust 编译生成的 target 目录
+/target
+
+# 忽略截图/图片目录
+/shots

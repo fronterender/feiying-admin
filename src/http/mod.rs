@@ -1,0 +1,201 @@
+//! HTTP 路由装配。
+pub mod ai;
+pub mod health;
+pub mod logs;
+pub mod module;
+pub mod oauth;
+pub mod static_files;
+
+use axum::{
+    http::{header, Method},
+    routing::{delete, get, post, put},
+    Router,
+};
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::state::AppState;
+
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/api/ping", get(health::ping))
+        .route("/api/modules", get(module::list))
+        .route("/api/modules/:key/enable", post(module::enable))
+        .route("/api/modules/:key/run", post(module::run))
+        .route("/api/modules/:key/act", post(module::act))
+        .route(
+            "/api/credentials",
+            get(crate::credentials::list).post(crate::credentials::create),
+        )
+        .route("/api/credentials/:id", delete(crate::credentials::remove))
+        .route("/api/credentials/:id/secret", put(crate::credentials::set_secret))
+        .route("/api/credentials/:id/reveal", get(crate::credentials::reveal))
+        .route("/api/auth/tenant_token", post(oauth::tenant_token))
+        .route("/api/auth/oauth/start", post(oauth::start))
+        .route("/api/auth/oauth/callback", get(oauth::callback))
+        .route("/api/auth/oauth/exchange", post(oauth::exchange))
+        .route("/api/auth/oauth/result", get(oauth::result))
+        .route("/api/auth/oauth/session", get(oauth::session))
+        .route("/api/auth/oauth/sessions", get(oauth::sessions_list))
+        .route("/api/auth/oauth/revoke", post(oauth::revoke))
+        .route("/api/auth/oauth/persist", post(oauth::persist))
+        .route("/api/ws/status", get(crate::ws_relay::status))
+        .route("/api/ws/connect", post(crate::ws_relay::connect))
+        .route("/api/ws/disconnect", post(crate::ws_relay::disconnect))
+        .route("/api/logs/ws", get(logs::query))
+        .route("/api/logs/ws/meta", get(logs::meta))
+        .route("/api/logs/api_errors", get(logs::api_errors))
+        .route("/api/logs/push", get(crate::push::logs))
+        .route("/api/tools/mcp/probe", post(crate::tools::mcp_probe))
+        .route(
+            "/api/tools/miaoda/conns",
+            get(crate::tools::list_conns).post(crate::tools::save_conn),
+        )
+        .route("/api/tools/miaoda/conns/:id", delete(crate::tools::remove_conn))
+        .route("/api/tools/miaoda/test", post(crate::tools::test_conn))
+        .route(
+            "/api/tools/mcp/proxy",
+            get(crate::mcp_proxy::get_cfg).post(crate::mcp_proxy::save_cfg),
+        )
+        .route("/api/tools/mcp/proxy/logs", get(crate::mcp_proxy::logs))
+        .route(
+            "/api/tools/mcp/test",
+            get(crate::test_mcp::list).post(crate::test_mcp::create),
+        )
+        .route("/api/tools/mcp/test/:id", delete(crate::test_mcp::remove))
+        .route("/api/tools/mcp/test/enable", axum::routing::post(crate::test_mcp::enable))
+        .route("/api/tools/mcp/test/:id/script", get(crate::test_mcp::script))
+        .route("/api/mcp/test/:id", post(crate::test_mcp::rpc))
+        .route(
+            "/api/mcp",
+            get(crate::mcp_proxy::relay_get)
+                .post(crate::mcp_proxy::relay)
+                .delete(crate::mcp_proxy::relay_delete),
+        )
+        .route(
+            "/api/push/rules",
+            get(crate::push::list_rules).post(crate::push::save_rule),
+        )
+        .route("/api/push/rules/:id", delete(crate::push::remove_rule))
+        .route("/api/push/rules/:id/toggle", post(crate::push::toggle_rule))
+        .route("/api/shutdown", post(health::shutdown))
+        .route("/api/ai/chat", post(ai::chat));
+
+    // 各功能模块的专属路由：按 cargo feature 裁剪，模块不参与打包时这些地址直接 404。
+    let api = file_view_routes(api);
+    let api = audit_app_routes(api);
+    let api = blessing_routes(api);
+    let api = light_routes(api);
+    let api = api.with_state(state);
+
+    // 前后端分离：允许本机任意来源（独立端口 / file://）直接调用接口。
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE]);
+
+    static_files::mount(api).layer(cors)
+}
+
+// ---------------- 模块路由（feature = 模块名） ----------------
+
+#[cfg(feature = "file_view")]
+fn file_view_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route("/api/modules/file_view/progress", get(module::file_view_progress))
+        .route("/api/modules/file_view/abort", post(module::file_view_abort))
+}
+
+#[cfg(not(feature = "file_view"))]
+fn file_view_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+
+#[cfg(feature = "audit_app")]
+fn audit_app_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route("/api/modules/audit_app/start", post(module::audit_start))
+        .route("/api/modules/audit_app/progress", get(module::audit_progress))
+        .route("/api/modules/audit_app/cache", get(module::audit_cache))
+}
+
+#[cfg(not(feature = "audit_app"))]
+fn audit_app_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+
+#[cfg(feature = "blessing")]
+fn blessing_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route(
+        "/api/modules/blessing/config",
+        get(module::blessing_config)
+            .put(module::blessing_config_save)
+            .post(module::blessing_config_save),
+    )
+    .route("/api/modules/blessing/template", post(module::blessing_template_save))
+    .route(
+        "/api/modules/blessing/template_defaults",
+        get(module::blessing_template_defaults),
+    )
+    .route("/api/modules/blessing/chats", get(module::blessing_chats))
+    .route(
+        "/api/modules/blessing/org/departments",
+        get(module::blessing_org_departments),
+    )
+    .route("/api/modules/blessing/org/users", get(module::blessing_org_users))
+    .route("/api/modules/blessing/org/meta", get(module::blessing_org_meta))
+    .route(
+        "/api/modules/blessing/org/progress",
+        get(module::blessing_org_progress),
+    )
+    .route(
+        "/api/modules/blessing/org/dept/members",
+        get(module::blessing_dept_members),
+    )
+    .route("/api/modules/blessing/user_groups", get(module::blessing_user_groups))
+    .route(
+        "/api/modules/blessing/user_group/members",
+        get(module::blessing_user_group_members),
+    )
+    .route("/api/modules/blessing/onboard", get(module::blessing_onboard))
+    .route(
+        "/api/modules/blessing/onboard/clear",
+        post(module::blessing_onboard_clear),
+    )
+    .route("/api/modules/blessing/history", get(module::blessing_history))
+    .route("/api/modules/blessing/recall", post(module::blessing_recall))
+}
+
+#[cfg(not(feature = "blessing"))]
+fn blessing_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+
+#[cfg(feature = "light")]
+fn light_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route(
+        "/api/modules/light/config",
+        get(module::light_config).post(module::light_config_save),
+    )
+    .route("/api/modules/light/cmd", post(module::light_cmd))
+    .route("/api/modules/light/logs", get(module::light_logs))
+    .route("/api/modules/light/probe", post(module::light_device_probe))
+    .route("/api/modules/light/device", post(module::light_device_save))
+    .route(
+        "/api/modules/light/device/delete",
+        post(module::light_device_delete),
+    )
+    .route(
+        "/api/modules/light/device/connect",
+        post(module::light_device_connect),
+    )
+    .route(
+        "/api/modules/light/device/disconnect",
+        post(module::light_device_disconnect),
+    )
+    .route("/api/modules/light/batch", post(module::light_batch))
+    .route("/api/modules/light/scan", post(module::light_scan))
+}
+
+#[cfg(not(feature = "light"))]
+fn light_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+

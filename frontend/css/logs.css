@@ -1,0 +1,84 @@
+/* 日志检索页 */
+
+/* 固定高度：整页不跟着内容滚动，只有事件列表区内部滚动 */
+.content.log-mode { overflow: hidden; display: flex; flex-direction: column; }
+.log-page { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 14px; padding: 2px 0 0; }
+.log-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 14px; }
+.log-hero, .log-filter-card { flex: none; }
+.log-list-card { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; padding-bottom: 10px; }
+.log-table { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.log-pager { flex: none; }
+
+.log-hero-title { font-size: 18px; font-weight: 700; color: #1d2129; }
+.log-hero-sub { font-size: 12.5px; color: var(--muted); margin-top: 6px; line-height: 1.65; }
+.log-hero-sub code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #f2f4f8; border-radius: 4px; padding: 1px 5px; }
+
+.log-card { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; }
+
+.log-filter { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
+.log-field { display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--muted); }
+.log-field select,
+.log-field input {
+  height: 32px; border: 1px solid var(--line); border-radius: 8px; padding: 0 10px;
+  font-size: 12.5px; background: #fff; color: var(--text); min-width: 156px;
+}
+.log-field select:focus, .log-field input:focus { outline: none; border-color: #bcd0ff; }
+.log-field-wide input { min-width: 268px; }
+.log-filter-acts { display: flex; gap: 8px; margin-left: auto; }
+
+.log-list-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.log-list-title { font-weight: 600; font-size: 13.5px; color: #1d2129; }
+.log-count { color: var(--muted); font-size: 12px; font-weight: 400; }
+.log-dir { font-size: 11.5px; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.log-row {
+  display: grid; grid-template-columns: 146px 1.05fr 1.5fr 2fr 56px;
+  gap: 12px; align-items: center; padding: 10px 8px;
+  border-bottom: 1px solid var(--line); font-size: 12.5px; cursor: pointer;
+}
+.log-row:hover { background: #f7f9ff; }
+.log-row-head { color: var(--muted); font-size: 11.5px; cursor: default; padding-bottom: 8px; }
+.log-row-head:hover { background: transparent; }
+.log-time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #4e5969; }
+.log-app { color: #1d2129; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-event { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #2f6bff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-sum { color: #4e5969; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-more { color: var(--muted); text-align: right; font-size: 12px; }
+
+.log-detail { background: #f7f9fc; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin: 0 0 10px; }
+.log-detail pre { margin: 0; font-size: 11.5px; line-height: 1.65; max-height: 360px; overflow: auto; color: #1f2937; }
+
+.log-empty { padding: 28px 6px; color: var(--muted); font-size: 13px; }
+
+.log-pager { display: flex; align-items: center; gap: 8px; justify-content: flex-end; padding-top: 12px; }
+.log-page-info { font-size: 12px; color: var(--muted); margin-right: auto; }
+
+/* ---------- 日志页签 ---------- */
+.log-tabs { display: flex; gap: 8px; margin: 0 0 12px; }
+.log-tab {
+  border: 1px solid var(--line); background: #fff; border-radius: 10px;
+  padding: 7px 14px; font-size: 13px; color: #4e5969; cursor: pointer;
+}
+.log-tab:hover { border-color: #c9d6ff; color: #2f6bff; }
+.log-tab.active { border-color: #2f6bff; color: #2f6bff; background: #f4f8ff; font-weight: 600; }
+.log-tab-num { color: #d4380d; font-variant-numeric: tabular-nums; font-weight: 600; }
+
+/* ---------- 报错日志 ---------- */
+.log-row.err { grid-template-columns: 146px 78px 1.5fr 150px 1.5fr 56px; }
+.err-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: nowrap; }
+.err-code.bad { color: #d4380d; font-weight: 600; }
+.err-code.warn { color: #ad6800; }
+
+.err-block { margin-bottom: 10px; }
+.err-block:last-child { margin-bottom: 0; }
+.err-block-title { font-size: 11.5px; color: var(--muted); margin-bottom: 4px; }
+.err-block pre {
+  margin: 0; background: #fff; border: 1px solid var(--line); border-radius: 8px;
+  padding: 8px 10px; font-size: 11.5px; line-height: 1.6; color: #1f2937;
+  max-height: 220px; overflow: auto;
+}
+
+/* ---------- 推送日志 ---------- */
+.log-row.push, .log-row-head.push { grid-template-columns: 146px 1.4fr 2fr 92px 70px 56px; }
+.err-code.ok { color: #1a7f37; font-weight: 600; }
+.log-muted { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 12px; }

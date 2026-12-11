@@ -1,0 +1,491 @@
+//! 凭证安全存储：AppID / AppSecret 加密后落在程序同级 `data/` 目录，运行时只在内存里解密使用。
+//!
+//! - 加密：AES-256-GCM，每条凭证独立随机 nonce；
+//! - 密钥：`data/.credkey`（32 字节随机，权限 0600），首次启动自动生成；
+//! - 落盘：`data/credentials.json`，里面只有 id / createdAt / nonce / 密文，**没有任何明文**；
+//! - 内存：启动后首次访问时整表解密进内存，`secret_for(app_id)` 给长连接、换 token 等场景直接用。
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use axum::{
+    extract::Path as AxumPath,
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::error::ApiResponse;
+
+#[derive(Clone, Default)]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    pub app_id: String,
+    pub secret: String,
+    pub created_at: i64,
+    /// "app"（默认，用 App Secret 换 token）| "tat" | "uat"（直接录 token）
+    pub kind: String,
+    pub token: String,
+    /// token 凭证的过期时间（毫秒时间戳，0 = 未设置）
+    pub expire_at: i64,
+}
+
+// ---------------- 加解密底座 ----------------
+
+fn data_dir() -> PathBuf {
+    crate::ws_relay::event_dir()
+}
+
+fn key_path() -> PathBuf {
+    data_dir().join(".credkey")
+}
+
+fn store_path() -> PathBuf {
+    data_dir().join("credentials.json")
+}
+
+pub(crate) fn random_bytes(n: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = vec![0u8; n];
+    let mut f = std::fs::File::open("/dev/urandom").ok()?;
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn hex_enc(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+fn hex_dec(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    for i in (0..s.len()).step_by(2) {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+pub(crate) fn restrict(path: &PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// 取（首次则生成）本机加密密钥。
+pub(crate) fn key() -> Option<[u8; 32]> {
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    if let Some(k) = KEY.get() {
+        return Some(*k);
+    }
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = key_path();
+
+    let k: [u8; 32] = if let Ok(text) = std::fs::read_to_string(&path) {
+        let bytes = hex_dec(&text)?;
+        if bytes.len() != 32 {
+            return None;
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        arr
+    } else {
+        let bytes = random_bytes(32)?;
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        if std::fs::write(&path, hex_enc(&arr)).is_err() {
+            return None;
+        }
+        restrict(&path);
+        arr
+    };
+    let _ = KEY.set(k);
+    Some(k)
+}
+
+pub(crate) fn encrypt(k: &[u8; 32], plain: &str) -> Option<(String, String)> {
+    let cipher = Aes256Gcm::new_from_slice(k).ok()?;
+    let nonce_bytes = random_bytes(12)?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ct = cipher.encrypt(nonce, plain.as_bytes()).ok()?;
+    Some((hex_enc(&nonce_bytes), hex_enc(&ct)))
+}
+
+pub(crate) fn decrypt(k: &[u8; 32], nonce_hex: &str, ct_hex: &str) -> Option<String> {
+    let cipher = Aes256Gcm::new_from_slice(k).ok()?;
+    let nb = hex_dec(nonce_hex)?;
+    let ct = hex_dec(ct_hex)?;
+    let pt = cipher.decrypt(Nonce::from_slice(&nb), ct.as_ref()).ok()?;
+    String::from_utf8(pt).ok()
+}
+
+// ---------------- 内存表 + 落盘 ----------------
+
+fn load_from_disk() -> Vec<Item> {
+    let k = match key() {
+        Some(k) => k,
+        None => return Vec::new(),
+    };
+    let text = match std::fs::read_to_string(store_path()) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let v: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v["items"].as_array() {
+        for it in arr {
+            let id = it["id"].as_str().unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let created_at = it["createdAt"].as_i64().unwrap_or(0);
+            let (nonce, ct) = (it["nonce"].as_str().unwrap_or(""), it["ct"].as_str().unwrap_or(""));
+            let plain = match decrypt(&k, nonce, ct) {
+                Some(p) => p,
+                None => continue,
+            };
+            let body: Value = match serde_json::from_str(&plain) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            out.push(Item {
+                id,
+                name: body["name"].as_str().unwrap_or("").to_string(),
+                app_id: body["appId"].as_str().unwrap_or("").to_string(),
+                secret: body["appSecret"].as_str().unwrap_or("").to_string(),
+                created_at,
+                kind: body["kind"].as_str().unwrap_or("app").to_string(),
+                token: body["token"].as_str().unwrap_or("").to_string(),
+                expire_at: body["expireAt"].as_i64().unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+fn save_to_disk(items: &[Item]) {
+    let k = match key() {
+        Some(k) => k,
+        None => return,
+    };
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let mut arr = Vec::new();
+    for it in items {
+        let plain = json!({
+            "name": it.name,
+            "appId": it.app_id,
+            "appSecret": it.secret,
+            "kind": it.kind,
+            "token": it.token,
+            "expireAt": it.expire_at,
+        })
+        .to_string();
+        if let Some((nonce, ct)) = encrypt(&k, &plain) {
+            arr.push(json!({
+                "id": it.id,
+                "createdAt": it.created_at,
+                "nonce": nonce,
+                "ct": ct,
+            }));
+        }
+    }
+    let doc = json!({ "version": 1, "items": arr });
+    let path = store_path();
+    if std::fs::write(&path, doc.to_string()).is_ok() {
+        restrict(&path);
+    }
+}
+
+fn table() -> &'static Mutex<Vec<Item>> {
+    static TABLE: OnceLock<Mutex<Vec<Item>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(load_from_disk()))
+}
+
+/// 按 AppID 取密钥（明文只在内存里流转）。多个同名 AppID 时取第一条。
+pub fn secret_for(app_id: &str) -> Option<String> {
+    let app_id = app_id.trim();
+    if app_id.is_empty() {
+        return None;
+    }
+    let t = table().lock().ok()?;
+    t.iter()
+        .find(|it| it.app_id == app_id && !it.secret.is_empty())
+        .map(|it| it.secret.clone())
+}
+
+/// 启动时用：已保存凭证的 (id, 名称, AppID)，配合 secret_for 恢复长连接。
+pub fn saved_brief() -> Vec<(String, String, String)> {
+    table()
+        .lock()
+        .map(|t| {
+            t.iter()
+                .filter(|x| !x.app_id.is_empty() && !x.secret.is_empty())
+                .map(|x| (x.id.clone(), x.name.clone(), x.app_id.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 当前还存在的所有凭证 AppID（含 TAT / UAT），用来判断配置里绑定的凭证有没有被删。
+pub fn all_app_ids() -> Vec<String> {
+    table()
+        .lock()
+        .map(|t| {
+            let mut seen = std::collections::HashSet::new();
+            t.iter()
+                .map(|x| x.app_id.trim().to_string())
+                .filter(|a| !a.is_empty() && seen.insert(a.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 直接录 token 的凭证（TAT / UAT）：这类凭证不刷新，到期只能由人手动更新。
+/// `cred_id` 为空时按 AppID 兜底找第一条。命中返回 (token, expire_at)；过期直接给可读错误。
+pub fn direct_token(cred_id: &str, app_id: &str) -> Result<Option<(String, i64)>, String> {
+    let t = match table().lock() {
+        Ok(x) => x,
+        Err(_) => return Err("内部状态异常".to_string()),
+    };
+    let cid = cred_id.trim();
+    let aid = app_id.trim();
+    let pick = |x: &Item| (x.kind == "tat" || x.kind == "uat") && !x.token.is_empty();
+    let found = if !cid.is_empty() {
+        t.iter().find(|x| x.id == cid && pick(x))
+    } else if !aid.is_empty() {
+        t.iter().find(|x| x.app_id == aid && pick(x))
+    } else {
+        None
+    };
+    let Some(it) = found else {
+        return Ok(None);
+    };
+    if it.expire_at > 0 && chrono::Utc::now().timestamp_millis() > it.expire_at {
+        return Err(format!(
+            "「{}」这条 {} 凭证已过期：它不是自动刷新的，请到凭证管理更新 token",
+            it.name,
+            if it.kind == "uat" { "UAT" } else { "TAT" }
+        ));
+    }
+    Ok(Some((it.token.clone(), it.expire_at)))
+}
+
+fn item_json(it: &Item) -> Value {
+    json!({
+        "id": it.id,
+        "name": it.name,
+        "appId": it.app_id,
+        "createdAt": it.created_at,
+        "hasSecret": !it.secret.is_empty(),
+        "kind": if it.kind.is_empty() { "app" } else { it.kind.as_str() },
+        "tokenType": if it.kind == "tat" || it.kind == "uat" { it.kind.as_str() } else { "" },
+        "hasToken": !it.token.is_empty(),
+        "expireAt": it.expire_at,
+        "expired": it.expire_at > 0 && chrono::Utc::now().timestamp_millis() > it.expire_at,
+    })
+}
+
+// ---------------- 接口 ----------------
+
+pub async fn list() -> Json<ApiResponse<Value>> {
+    let t = table().lock().map(|x| x.clone()).unwrap_or_default();
+    ApiResponse::ok(json!({
+        "items": t.iter().map(item_json).collect::<Vec<_>>(),
+        "dir": data_dir().display().to_string(),
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct CreateReq {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "appId")]
+    pub app_id: String,
+    #[serde(default, rename = "appSecret")]
+    pub app_secret: String,
+    /// "tat" / "uat" 表示直接录 token，不填则是应用凭证
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default, rename = "expireAt")]
+    pub expire_at: i64,
+}
+
+pub async fn create(Json(req): Json<CreateReq>) -> Json<ApiResponse<Value>> {
+    let app_id = req.app_id.trim().to_string();
+    if app_id.is_empty() {
+        return ApiResponse::fail("缺少 App ID");
+    }
+    let kind = req.kind.trim().to_lowercase();
+    // 直接录 token 的凭证：不碰密钥、不覆盖同 AppID 的应用凭证，也不影响 token 缓存
+    if kind == "tat" || kind == "uat" {
+        let token = req.token.trim().to_string();
+        if token.is_empty() {
+            return ApiResponse::fail("缺少 Access Token");
+        }
+        let item = Item {
+            id: format!("cred-{}", hex_enc(&random_bytes(6).unwrap_or_default())),
+            name: if req.name.trim().is_empty() {
+                format!("{} · {}", kind.to_uppercase(), app_id)
+            } else {
+                req.name.trim().to_string()
+            },
+            app_id,
+            secret: String::new(),
+            created_at: chrono::Utc::now().timestamp_millis(),
+            kind,
+            token,
+            expire_at: req.expire_at,
+        };
+        if let Ok(mut t) = table().lock() {
+            // 同一条 token 重复导入就不再存一份
+            if let Some(old) = t
+                .iter()
+                .find(|x| x.kind == item.kind && x.app_id == item.app_id && x.token == item.token)
+                .cloned()
+            {
+                let mut v = item_json(&old);
+                v["duplicate"] = json!(true);
+                return ApiResponse::ok(v);
+            }
+            t.insert(0, item.clone());
+            save_to_disk(&t);
+        }
+        return ApiResponse::ok(item_json(&item));
+    }
+    let mut item = Item {
+        id: format!("cred-{}", hex_enc(&random_bytes(6).unwrap_or_default())),
+        name: req.name.trim().to_string(),
+        app_id,
+        secret: req.app_secret.trim().to_string(),
+        created_at: chrono::Utc::now().timestamp_millis(),
+        kind: "app".to_string(),
+        token: String::new(),
+        expire_at: 0,
+    };
+    if let Ok(mut t) = table().lock() {
+        // 同 AppID 且同名的条目算「改这条」：保留原 id 和创建时间，其它凭证一条都不动。
+        // 以前这里是「同 AppID 一律顶掉」，用户新建一条同名应用的凭证时，原来那条就被删了。
+        if let Some(idx) = t
+            .iter()
+            .position(|x| x.app_id == item.app_id && x.name == item.name)
+        {
+            if item.secret.is_empty() {
+                item.secret = t[idx].secret.clone();
+            }
+            item.id = t[idx].id.clone();
+            item.created_at = t[idx].created_at;
+            t[idx] = item.clone();
+        } else {
+            // 这次没给新密钥时，沿用同 AppID 已保存的那份，别把密钥冲掉
+            if item.secret.is_empty() {
+                if let Some(old) = t.iter().find(|x| x.app_id == item.app_id && !x.secret.is_empty()) {
+                    item.secret = old.secret.clone();
+                }
+            }
+            t.insert(0, item.clone());
+        }
+        save_to_disk(&t);
+    }
+    // 存了密钥就顺手换一次 token 缓存起来，省得第一次用的时候再等
+    crate::token_cache::invalidate(&item.app_id);
+    if !item.secret.is_empty() {
+        let (app_id, secret) = (item.app_id.clone(), item.secret.clone());
+        tokio::spawn(async move {
+            let base = std::env::var("FEISHU_OPEN_BASE")
+                .unwrap_or_else(|_| "https://open.feishu.cn".to_string());
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+            {
+                let _ = crate::token_cache::tenant_token(&client, &app_id, &secret, &base).await;
+            }
+            // 长连接一律手动点「连接」才建，保存凭证不自动连
+        });
+    }
+    ApiResponse::ok(item_json(&item))
+}
+
+#[derive(Deserialize)]
+pub struct SecretReq {
+    #[serde(default, rename = "appSecret")]
+    pub app_secret: String,
+}
+
+pub async fn set_secret(
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SecretReq>,
+) -> Json<ApiResponse<Value>> {
+    let secret = req.app_secret.trim().to_string();
+    if secret.is_empty() {
+        return ApiResponse::fail("缺少 App Secret");
+    }
+    let mut found = None;
+    if let Ok(mut t) = table().lock() {
+        if let Some(it) = t.iter_mut().find(|x| x.id == id) {
+            it.secret = secret;
+            found = Some(it.clone());
+            save_to_disk(&t);
+        }
+    }
+    match found {
+        Some(it) => {
+            // 密钥变了，旧 token 不再可信
+            crate::token_cache::invalidate(&it.app_id);
+            ApiResponse::ok(item_json(&it))
+        }
+        None => ApiResponse::fail("没有这条凭证"),
+    }
+}
+
+pub async fn remove(AxumPath(id): AxumPath<String>) -> Json<ApiResponse<Value>> {
+    let mut app_id = String::new();
+    let mut disconnect = false;
+    if let Ok(mut t) = table().lock() {
+        if let Some(pos) = t.iter().position(|x| x.id == id) {
+            app_id = t.remove(pos).app_id;
+            save_to_disk(&t);
+            // 同一 AppID 下还有带密钥的凭证时，长连接继续用，别因为删了条 token 凭证就断掉
+            disconnect = !t.iter().any(|x| x.app_id == app_id && !x.secret.is_empty());
+        }
+    }
+    if !app_id.is_empty() && disconnect {
+        crate::ws_relay::disconnect_app(&app_id);
+    }
+    ApiResponse::ok(json!({ "id": id }))
+}
+
+/// 取单条明文密钥（仅本机前端用，比如加密复制到剪贴板；不写日志、不落盘）。
+pub async fn reveal(AxumPath(id): AxumPath<String>) -> Json<ApiResponse<Value>> {
+    let t = table().lock().map(|x| x.clone()).unwrap_or_default();
+    match t.iter().find(|x| x.id == id) {
+        Some(it) => ApiResponse::ok(json!({
+            "id": it.id,
+            "kind": if it.kind.is_empty() { "app" } else { it.kind.as_str() },
+            "appSecret": it.secret,
+            "token": it.token,
+            "expireAt": it.expire_at,
+        })),
+        None => ApiResponse::fail("没有这条凭证"),
+    }
+}

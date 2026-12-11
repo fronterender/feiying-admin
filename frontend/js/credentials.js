@@ -1,0 +1,1005 @@
+/* =========================================================
+   凭证管理：本地保存 名称 / App ID / App Secret
+   - 每条凭证有内部 id，复制到剪贴板时带上 id 与「来源页 id」
+   - 只有「别的页面」复制的凭证，才会提示一键添加；
+     当前页面自己复制的（来源页 id 相同）不会提示
+   ========================================================= */
+
+const CRED_STORE_KEY = "platform.credentials.v1";
+const CRED_PAGE_KEY = "platform.credentials.page";
+const CRED_KEY_STORE = "platform.credentials.key";
+const CRED_MARK = "__platform_credential";
+
+// ----- 剪贴板加密（AES-GCM，密钥只在本机浏览器里） -----
+// 复制出去的 payload 只有密文，名称/AppID/AppSecret 都不以明文出现；
+// 对方页面用同一把本机密钥解密，离开本机浏览器则解不开。
+
+function credB64(buf) {
+  const arr = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let s = "";
+  for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+  return btoa(s);
+}
+
+function credUnb64(str) {
+  const s = atob(str);
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
+}
+
+/** 本机密钥：首用生成 32 字节随机密钥并存在 localStorage，同浏览器所有页面共享。 */
+function credRawKey() {
+  let k = localStorage.getItem(CRED_KEY_STORE);
+  if (!k) {
+    const bytes = new Uint8Array(32);
+    (window.crypto || {}).getRandomValues
+      ? window.crypto.getRandomValues(bytes)
+      : bytes.set(Array.from({ length: 32 }, () => Math.floor(Math.random() * 256)));
+    k = credB64(bytes);
+    localStorage.setItem(CRED_KEY_STORE, k);
+  }
+  return k;
+}
+
+async function credAesKey() {
+  return window.crypto.subtle.importKey(
+    "raw", credUnb64(credRawKey()), { name: "AES-GCM" }, false, ["encrypt", "decrypt"]
+  );
+}
+
+/** 非安全上下文（crypto.subtle 不可用）时的降级混淆，避免明文落到剪贴板。 */
+function credXor(text, decoding) {
+  const kb = credUnb64(credRawKey());
+  const bytes = decoding ? credUnb64(text) : new TextEncoder().encode(text);
+  const out = new Uint8Array(bytes.length);
+  for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] ^ kb[i % kb.length];
+  return decoding ? new TextDecoder().decode(out) : credB64(out);
+}
+
+/** 加密一个对象 → { alg, data }，data 形如 "base64(iv).base64(密文)"。 */
+async function credEncrypt(obj) {
+  const json = JSON.stringify(obj);
+  if (!window.crypto || !window.crypto.subtle) {
+    return { alg: "XOR-B64", data: credXor(json) };
+  }
+  const iv = window.crypto.getRandomValues(new Uint8Array(12));
+  const ct = await window.crypto.subtle.encrypt(
+    { name: "AES-GCM", iv }, await credAesKey(), new TextEncoder().encode(json)
+  );
+  return { alg: "AES-GCM-256", data: credB64(iv) + "." + credB64(ct) };
+}
+
+/** 解密 payload → { name, appId, appSecret }；密钥不匹配会抛错。 */
+async function credDecrypt(p) {
+  if (p.alg === "XOR-B64") {
+    return JSON.parse(credXor(p.data, true));
+  }
+  const [ivB64, ctB64] = String(p.data).split(".");
+  if (!ivB64 || !ctB64) throw new Error("bad payload");
+  const plain = await window.crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: credUnb64(ivB64) }, await credAesKey(), credUnb64(ctB64)
+  );
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+/** 当前页面（标签页）的实例 id：sessionStorage 级，刷新保留、换标签页变化。 */
+function credPageId() {
+  let id = sessionStorage.getItem(CRED_PAGE_KEY);
+  if (!id) {
+    id = "page-" + (crypto && crypto.randomUUID
+      ? crypto.randomUUID().replace(/-/g, "").slice(0, 10)
+      : Math.random().toString(16).slice(2, 12));
+    sessionStorage.setItem(CRED_PAGE_KEY, id);
+  }
+  return id;
+}
+
+
+/** 用户身份授权结果（uat）也只放内存，key 为凭证 id。 */
+const credAuth = new Map();
+const credAuthPending = new Map();
+
+/** 后端同步过来的凭证列表：只有名称/AppID/时间与「是否已存密钥」，没有明文。 */
+let CRED_ITEMS = [];
+let CRED_DIR = "";
+
+function credAll() {
+  return CRED_ITEMS.map((x) => ({
+    id: x.id, name: x.name, appId: x.appId, createdAt: x.createdAt, hasSecret: !!x.hasSecret,
+    kind: x.kind || "app", tokenType: x.tokenType || "", hasToken: !!x.hasToken,
+    expireAt: x.expireAt || 0, expired: !!x.expired,
+  }));
+}
+
+/** 从后端拉凭证（后端读 data/ 下的加密文件并解密到内存）。 */
+async function credSync() {
+  let r = null;
+  try { r = await apiGet("/api/credentials"); } catch (e) { r = null; }
+  if (!r || !r.success) return false;
+  const d = r.data || {};
+  CRED_ITEMS = (d.items || []).slice();
+  CRED_DIR = d.dir || "";
+  return true;
+}
+
+/** 老版本把凭证存在 localStorage：首次启动迁到后端（不含密钥），并清掉本地副本。 */
+async function credMigrateLocal() {
+  let legacy = [];
+  try {
+    const v = JSON.parse(localStorage.getItem(CRED_STORE_KEY) || "[]");
+    legacy = Array.isArray(v) ? v : [];
+  } catch (e) { legacy = []; }
+  if (!legacy.length) return;
+  if (!CRED_ITEMS.length) {
+    for (const x of legacy) {
+      if (!x || !x.appId) continue;
+      try {
+        await apiPost("/api/credentials", {
+          name: x.name || "", appId: x.appId, appSecret: x.appSecret || "",
+        });
+      } catch (e) { /* 单条失败不影响其他 */ }
+    }
+    await credSync();
+  }
+  localStorage.removeItem(CRED_STORE_KEY);
+}
+
+/** 兼容旧调用：凭证改由后端加密落盘，前端不再写 localStorage。 */
+function credSave() { /* no-op */ }
+
+/** 密钥是否已在本页内存里（刷新后为 false）。 */
+/** 通知其他视图（应用审计、文件查看的身份条）同步当前凭证状态。 */
+function credNotifyChanged() {
+  try { window.dispatchEvent(new CustomEvent("platform-credentials-changed")); } catch (e) { /* 忽略 */ }
+}
+
+function credHasSecret(id) {
+  const c = CRED_ITEMS.find((x) => x.id === id);
+  return !!(c && c.hasSecret);
+}
+
+/** 补填/更新密钥：加密保存在本机 data 目录，后端内存里解密使用。 */
+async function credFillSecret(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  const v = prompt(`请输入「${c.name || c.appId}」的 App Secret\n（加密保存在本机 data 目录，只由后端在内存里解密使用）`);
+  if (v == null) return;
+  const secret = String(v).trim();
+  if (!secret) return;
+  let r = null;
+  try { r = await apiSend("PUT", `/api/credentials/${encodeURIComponent(id)}/secret`, { appSecret: secret }); } catch (e) { r = null; }
+  if (!r || !r.success) { toast((r && r.message) || "保存密钥失败"); return; }
+  await credSync();
+  credRenderList();
+  credNotifyChanged();
+  toast("密钥已加密保存，点「连接」建立长连接");
+}
+
+function credNewId() {
+  return "cred-" + (crypto && crypto.randomUUID
+    ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
+    : Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+}
+
+function credFmt(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+// ----- 视图 -----
+
+async function openCredentials() {
+  view = "credentials";
+  currentModule = null;
+  document.getElementById("content").classList.remove("audit-mode");
+  document.getElementById("content").classList.remove("log-mode");
+  document.getElementById("content").classList.remove("authz-mode");
+  if (typeof navSetPath === "function") navSetPath("credentials");
+  renderSideNav();
+  renderTopCredentials();
+  if (!CRED_ITEMS.length) {
+    const ok = await credSync();
+    if (ok) await credMigrateLocal();
+  }
+  document.getElementById("content").innerHTML = `
+    <div class="cred-page">
+      <div class="cred-detect" id="cred-detect" style="display:none">
+        <span class="cd-icon">🔔</span>
+        <span class="cd-text">
+          检测到您有凭证可以添加：<b id="cred-detect-name"></b>
+          <span class="cd-id" id="cred-detect-id"></span>
+        </span>
+        <button class="btn btn-primary cd-add" onclick="credApplyDetected()">一键添加</button>
+        <button class="tool-btn" onclick="credHideDetect()">忽略</button>
+      </div>
+
+      <div class="cred-card">
+        <div class="cred-card-head">
+          <span class="cc-title">＋ 新增凭证</span>
+          <span class="cc-sub">凭证加密保存在本机 data 目录，密钥只在后端内存里解密使用</span>
+        </div>
+        <div class="cred-form">
+          <div class="cred-field">
+            <label>凭证名称</label>
+            <input id="cred-name" placeholder="例如：飞鹰服务应用" maxlength="40" />
+          </div>
+          <div class="cred-field">
+            <label>App ID</label>
+            <input id="cred-appid" placeholder="cli_xxx" />
+          </div>
+          <div class="cred-field">
+            <label>App Secret</label>
+            <input id="cred-secret" type="password" placeholder="应用密钥" />
+          </div>
+          <button class="btn btn-primary cred-add-btn" onclick="credAdd()">添加</button>
+        </div>
+      </div>
+
+      <div class="cred-card">
+        <div class="cred-card-head">
+          <span class="cc-title">＋ Token 凭证</span>
+        </div>
+        <div class="cred-form">
+          <div class="cred-field">
+            <label>凭证名称</label>
+            <input id="ctk-name" placeholder="例如：测试应用 TAT" maxlength="40" />
+          </div>
+          <div class="cred-field">
+            <label>App ID</label>
+            <input id="ctk-appid" placeholder="cli_xxx" />
+          </div>
+          <div class="cred-field cred-field-sm">
+            <label>类型</label>
+            <select id="ctk-kind">
+              <option value="tat">TAT · tenant_access_token</option>
+              <option value="uat">UAT · user_access_token</option>
+            </select>
+          </div>
+          <div class="cred-field cred-field-lg">
+            <label>Token</label>
+            <input id="ctk-token" placeholder="t-xxx / u-xxx" />
+          </div>
+          <div class="cred-field cred-field-sm">
+            <label>过期时间</label>
+            <input id="ctk-expire" type="datetime-local" />
+          </div>
+          <button class="tool-btn cred-clip-btn" onclick="credFillTokenForm()">从剪贴板填充</button>
+          <button class="btn btn-primary cred-add-btn" onclick="credAddToken()">添加</button>
+        </div>
+      </div>
+
+      <div class="cred-card">
+        <div class="cred-card-head">
+          <span class="cc-title">已保存凭证 <span class="cc-count" id="cred-count"></span>
+            <span class="cc-ws-total" id="cred-ws-total"></span></span>
+          <button class="tool-btn" onclick="credCheckClipboard()">检测剪贴板</button>
+        </div>
+        <div id="cred-list"></div>
+      </div>
+    </div>`;
+  credRenderList();
+  credSyncSessions();
+  credCheckClipboard();
+  credWsStartPoll();
+}
+
+function renderTopCredentials() {
+  document.getElementById("main-top").innerHTML = `
+    <div class="crumb">
+      <span class="link" onclick="switchSquare()">工作台</span>
+      <span class="sep">›</span>
+      <span class="current">🔑 凭证管理</span>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" title="通知" onclick="toast('暂无新通知')">🔔</button>
+    </div>`;
+  document.getElementById("title-page").innerText = "凭证管理";
+}
+
+function credRenderList() {
+  const box = document.getElementById("cred-list");
+  if (!box) return;
+  const list = credAll();
+  const cnt = document.getElementById("cred-count");
+  if (cnt) cnt.innerText = list.length ? `（${list.length}）` : "";
+  if (!list.length) {
+    box.innerHTML = `<div class="cred-empty">还没有凭证，先在上方添加一条</div>`;
+    return;
+  }
+  let html = `<div class="cred-table">
+    <div class="cred-row cred-head">
+      <span>名称</span><span>App ID</span><span>App Secret</span><span>创建时间</span><span>用户身份</span><span>WebSocket</span><span>操作</span>
+    </div>`;
+  for (const c of list) {
+    if (c.tokenType) {
+      html += `<div class="cred-row" data-cred-id="${c.id}">
+        <span class="cred-name">${escapeHtml(c.name || "未命名凭证")}
+          <span class="cred-tag ${c.tokenType}">${c.tokenType.toUpperCase()}</span></span>
+        <span class="cred-mono">${escapeHtml(c.appId)}</span>
+        <span class="cred-mono cred-secret-cell">********
+          <span class="cred-secret-ok">已加密保存</span>
+        </span>
+        <span class="cred-muted">${credFmt(c.createdAt)}</span>
+        <span class="cred-muted">${credExpireHtml(c)}</span>
+        <span class="cred-muted">—</span>
+        <span class="cred-acts">
+          <button class="tool-btn" onclick="credCopy('${c.id}')">复制</button>
+          <button class="tool-btn cred-del" onclick="credDelete('${c.id}')">删除</button>
+        </span>
+      </div>`;
+      continue;
+    }
+    const secret = "********";
+    html += `<div class="cred-row" data-cred-id="${c.id}">
+      <span class="cred-name">${escapeHtml(c.name || "未命名凭证")}</span>
+      <span class="cred-mono">${escapeHtml(c.appId)}</span>
+      <span class="cred-mono cred-secret-cell">${secret}
+        ${credHasSecret(c.id)
+          ? `<span class="cred-secret-ok">已加密保存</span>`
+          : `<button class="cred-fill" onclick="credFillSecret('${c.id}')">填写密钥</button>`}
+      </span>
+      <span class="cred-muted">${credFmt(c.createdAt)}</span>
+      <span class="cred-auth-cell">${credAuthCell(c.id)}</span>
+      <span class="cred-ws-cell">${credWsCellHtml(c)}</span>
+      <span class="cred-acts">
+        ${credWsBtnHtml(c)}
+        ${credPushBtnHtml(c)}
+        <button class="tool-btn" onclick="credCopy('${c.id}')">复制</button>
+        <button class="tool-btn cred-del" onclick="credDelete('${c.id}')">删除</button>
+      </span>
+    </div>`;
+  }
+  box.innerHTML = html + `</div>`;
+}
+
+// ----- 飞书长连接（WebSocket） -----
+// 长连接由 Rust 后端持有（关掉页面也不断），这里只负责展示连接数与断开。
+
+const credWs = new Map(); // appId -> { state, count, message, ... }
+let credWsPollTimer = null;
+let credWsSig = "";
+
+function credWsFor(c) {
+  return credWs.get(c.appId) || null;
+}
+
+/** WebSocket 列：一个应用只有一条连接，直接显示当前状态。 */
+function credWsCellHtml(c) {
+  const s = credWsFor(c);
+  const st = s ? s.state : "";
+  const count = s ? s.count || 0 : 0;
+  const online = s && typeof s.online === "number" ? s.online : null;
+  const dup = online !== null && online > 1;
+  const ok = st === "connected";
+  const busy = st === "connecting" || st === "reconnecting";
+  const failed = st === "failed";
+  const cls = dup ? "err" : ok ? "on" : busy ? "warn" : failed ? "err" : "off";
+  const stateText = ok
+    ? "已连接"
+    : busy
+      ? (st === "reconnecting" ? "重连中" : "连接中")
+      : failed
+        ? "连接失败"
+        : "未连接";
+  // 状态 + 飞书侧在线条数（每个应用最多一条，多于一条就是有别的客户端也在连）
+  const label = online === null ? stateText : `${stateText} · 在线 ${online}`;
+  const tip = dup
+    ? `飞书侧共 ${online} 条长连接，平台只持有其中 1 条`
+    : s && s.message
+      ? `${stateText}：${s.message}`
+      : "";
+  return `<span class="cred-ws ${cls}"${tip ? ` title="${escapeHtml(tip)}"` : ""}><i></i>${label}</span>`;
+}
+
+function credWsBtnHtml(c) {
+  const s = credWsFor(c);
+  const active = s && (s.state === "connected" || s.state === "connecting" || s.state === "reconnecting");
+  return active
+    ? `<button class="tool-btn cred-ws-off" onclick="credWsDisconnect('${c.id}')">断开</button>`
+    : `<button class="tool-btn" onclick="credWsConnect('${c.id}')">连接</button>`;
+}
+
+// ----- 内容分发（事件 HTTP 推送） -----
+// 长连接收到的事件，按「事件类型 + 自定义地址」的规则再 POST 一份出去。
+
+let credPushApp = "";
+
+function credPushBtnHtml(c) {
+  return `<button class="tool-btn" onclick="credPushOpen('${c.id}')">内容分发</button>`;
+}
+
+async function credPushOpen(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  credPushApp = c.appId;
+  openModal(`内容分发 · ${c.name || c.appId}`, `<div id="push-body" class="push-body"><div class="push-empty">加载中…</div></div>`);
+  const modal = document.querySelector(".modal");
+  if (modal) modal.classList.add("modal-wide");
+  await credPushRender();
+}
+
+async function credPushRender() {
+  const box = document.getElementById("push-body");
+  if (!box || !credPushApp) return;
+  let res;
+  try {
+    res = await apiGet(`/api/push/rules?appId=${encodeURIComponent(credPushApp)}`);
+  } catch (e) {
+    box.innerHTML = `<div class="push-empty">读取失败：${escapeHtml(String((e && e.message) || e))}</div>`;
+    return;
+  }
+  const d = (res && res.data) || {};
+  const events = d.events || [];
+  const items = d.items || [];
+  const opts = events
+    .map((e) => `<option value="${escapeHtml(e.key)}">${escapeHtml(e.name)}</option>`)
+    .join("");
+  const list = items.length
+    ? `<div class="push-list">${items.map(credPushRow).join("")}</div>`
+    : `<div class="push-empty">还没有分发规则。选一个事件、填一个地址，事件到达时就会 POST 一份过去。</div>`;
+  box.innerHTML = `
+    <div class="push-form">
+      <select id="push-event" class="push-select">${opts}</select>
+      <input id="push-url" class="push-input" placeholder="https://example.com/hooks/feishu"
+        onkeydown="if (event.key === 'Enter') credPushAdd()" />
+      <button class="btn btn-primary" onclick="credPushAdd()">添加</button>
+    </div>
+    ${list}`;
+}
+
+function credPushRow(r) {
+  return `<div class="push-row">
+    <div class="push-ev">
+      <span class="push-ev-name">${escapeHtml(r.eventName || r.eventKey)}</span>
+      <span class="push-ev-key">${escapeHtml(r.eventKey)}</span>
+    </div>
+    <div class="push-url-cell" title="${escapeHtml(r.url)}">${escapeHtml(r.url)}</div>
+    <label class="push-switch">
+      <input type="checkbox" ${r.enabled ? "checked" : ""} onchange="credPushToggle('${r.id}', this.checked)" />
+      <i></i>
+    </label>
+    <button class="tool-btn push-del" onclick="credPushDel('${r.id}')">删除</button>
+  </div>`;
+}
+
+async function credPushAdd() {
+  if (!credPushApp) return;
+  const ev = (document.getElementById("push-event") || {}).value || "";
+  const url = ((document.getElementById("push-url") || {}).value || "").trim();
+  if (!ev) return toast("请选择事件");
+  if (!/^https?:\/\//i.test(url)) return toast("推送地址要以 http:// 或 https:// 开头");
+  let res;
+  try {
+    res = await apiSend("POST", "/api/push/rules", { appId: credPushApp, eventKey: ev, url, enabled: true });
+  } catch (e) {
+    return toast("保存失败：" + String((e && e.message) || e));
+  }
+  if (!res || res.success === false) return toast((res && res.error) || "保存失败");
+  toast("已添加分发规则");
+  credPushRender();
+}
+
+async function credPushToggle(id, enabled) {
+  let res;
+  try {
+    res = await apiSend("POST", `/api/push/rules/${encodeURIComponent(id)}/toggle`, { enabled });
+  } catch (e) { /* 忽略 */ }
+  if (res && res.success === false) toast(res.error || "操作失败");
+}
+
+async function credPushDel(id) {
+  if (!confirm("删除这条分发规则？")) return;
+  try { await apiSend("DELETE", `/api/push/rules/${encodeURIComponent(id)}`); } catch (e) { /* 忽略 */ }
+  toast("已删除该规则");
+  credPushRender();
+}
+
+async function credWsRefresh(force) {
+  let res;
+  try { res = await apiGet("/api/ws/status"); } catch (e) { return; }
+  const d = (res && res.data) || {};
+  const items = d.items || [];
+  credWs.clear();
+  for (const it of items) credWs.set(it.appId, it);
+  const totalEl = document.getElementById("cred-ws-total");
+  // 全站长连接总数（每个应用最多一条）
+  if (totalEl) totalEl.innerText = `· 已建立长连接 ${d.total || 0} 条`;
+  const sig = JSON.stringify(items);
+  if (!force && sig === credWsSig) return;
+  credWsSig = sig;
+  if (document.getElementById("cred-list")) credRenderList();
+}
+
+function credWsStartPoll() {
+  if (credWsPollTimer) clearInterval(credWsPollTimer);
+  credWsRefresh(true);
+  credWsPollTimer = setInterval(() => {
+    if (!document.getElementById("cred-list")) {
+      clearInterval(credWsPollTimer);
+      credWsPollTimer = null;
+      return;
+    }
+    credWsRefresh(false);
+  }, 3000);
+}
+
+async function credWsConnect(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  if (!credHasSecret(id)) { toast("这条凭证还没保存密钥，请先填写密钥再连接"); return; }
+  const r = await apiPost("/api/ws/connect", {
+    appId: c.appId, name: c.name || "", credId: c.id,
+  });
+  if (!r || !r.success) { toast((r && r.message) || "连接失败"); return; }
+  toast("正在建立飞书长连接…");
+  setTimeout(() => credWsRefresh(true), 800);
+}
+
+async function credWsDisconnect(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  await apiPost("/api/ws/disconnect", { appId: c.appId });
+  toast("已断开该凭证的长连接");
+  setTimeout(() => credWsRefresh(true), 400);
+}
+
+// ----- 增删改 -----
+
+async function credAdd() {
+  const nameEl = document.getElementById("cred-name");
+  const idEl = document.getElementById("cred-appid");
+  const secEl = document.getElementById("cred-secret");
+  const name = (nameEl.value || "").trim();
+  const appId = (idEl.value || "").trim();
+  const secret = (secEl.value || "").trim();
+  if (!name) { toast("请填写凭证名称"); nameEl.focus(); return; }
+  if (!appId) { toast("请填写 App ID"); idEl.focus(); return; }
+  if (!secret) { toast("请填写 App Secret"); secEl.focus(); return; }
+
+  let r = null;
+  try { r = await apiPost("/api/credentials", { name, appId, appSecret: secret }); } catch (e) { r = null; }
+  if (!r || !r.success) { toast((r && r.message) || "保存凭证失败"); return; }
+  await credSync();
+  const id = (r.data && r.data.id) || "";
+  nameEl.value = "";
+  idEl.value = "";
+  secEl.value = "";
+  credRenderList();
+  credNotifyChanged();
+  toast(`已加密保存凭证「${name}」，点「连接」建立长连接`);
+}
+
+async function credDelete(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  if (!confirm(`确定删除凭证「${c.name || c.appId}」？删除后不可恢复。`)) return;
+  credAuth.delete(id);
+  try { await apiSend("DELETE", `/api/credentials/${encodeURIComponent(id)}`); } catch (e) { /* 忽略 */ }
+  await credSync(); // 后端删除时顺带断开该应用的长连接
+  credNotifyChanged();
+  credRenderList();
+  toast("已删除该凭证");
+}
+
+/** 该凭证当前的用户授权状态（内存里，刷新即失效）。 */
+function credAuthState(id) {
+  const a = credAuth.get(id);
+  if (!a) return null;
+  if (a.expiresAt && a.expiresAt <= Date.now()) {
+    credAuth.delete(id);
+    return null;
+  }
+  return a;
+}
+
+/** 从后端进程内存同步授权：页面刷新、其他页面刚授权完都能对上。 */
+async function credSyncSessions() {
+  try {
+    const r = await apiGet("/api/auth/oauth/sessions");
+    const list = (r && r.success && r.data && r.data.sessions) || [];
+    const byApp = new Map();
+    list.forEach((x) => { if (x && x.app_id) byApp.set(x.app_id, x); });
+    let changed = false;
+    credAll().forEach((c) => {
+      const s = byApp.get(c.appId);
+      if (!s) return;
+      const prev = credAuth.get(c.id);
+      const next = {
+        uat: (prev && prev.uat) || "",
+        name: s.name || "",
+        state: s.state || "",
+        autoRefresh: !!s.auto_refresh,
+        expiresAt: Date.now() + (s.expires_in || 0) * 1000,
+      };
+      if (prev && prev.state === next.state) return;
+      credAuth.set(c.id, next);
+      changed = true;
+    });
+    if (changed) credRenderList();
+  } catch (e) { /* 服务未启动时忽略 */ }
+}
+
+function credAuthCell(id) {
+  const a = credAuthState(id);
+  if (a) {
+    return `<span class="cred-auth on">● ${escapeHtml(a.name || "已授权")}</span>
+      ${a.autoRefresh ? '<span class="cred-auth-auto">自动续期</span>' : ""}
+      <button class="tool-btn cred-auth-exit" onclick="credRevoke('${id}')">退出</button>`;
+  }
+  const pending = credAuthPending.has(id);
+  return `<button class="tool-btn cred-auth-btn" onclick="credAuthorize('${id}')" ${pending ? "disabled" : ""}>${pending ? "授权中…" : "👤 用户授权"}</button>`;
+}
+
+/** 点「用户授权」：用该凭证发起飞书 OAuth，回跳 http://127.0.0.1:8899。 */
+async function credAuthorize(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  if (!c.appId) { toast("该凭证缺少 App ID，无法发起授权"); return; }
+  if (!credHasSecret(id)) {
+    toast("请先填写该凭证的 App Secret，再发起用户授权");
+    credFillSecret(id);
+    return;
+  }
+  try {
+    const res = await apiPost("/api/auth/oauth/start", { app_id: c.appId });
+    if (!res.success) { toast(res.message || "发起授权失败"); return; }
+    const state = res.data.state;
+    credAuthPending.set(id, state);
+    credRenderList();
+    window.open(res.data.url, "_blank", "width=520,height=700");
+    toast("已打开授权页，请在新窗口完成登录授权");
+    credPollAuth(id, state);
+  } catch (e) {
+    toast("发起授权失败：本地服务未响应");
+  }
+}
+
+function credPollAuth(id, state) {
+  if (!window.__credAuthPolls) window.__credAuthPolls = {};
+  clearInterval(window.__credAuthPolls[id]);
+  let tries = 0;
+  window.__credAuthPolls[id] = setInterval(async () => {
+    tries += 1;
+    if (tries > 60) {
+      clearInterval(window.__credAuthPolls[id]);
+      credAuthPending.delete(id);
+      credRenderList();
+      return;
+    }
+    try {
+      const r = await apiGet(`/api/auth/oauth/result?state=${encodeURIComponent(state)}`);
+      const d = r && r.success ? r.data : null;
+      if (!d) return;
+      if (d.status === "ok") {
+        clearInterval(window.__credAuthPolls[id]);
+        credAuthPending.delete(id);
+        credAuth.set(id, {
+          uat: d.user_access_token,
+          name: d.name || "",
+          autoRefresh: !!d.auto_refresh,
+          expiresAt: Date.now() + (d.expires_in || 0) * 1000,
+          state,
+        });
+        credRenderList();
+        credNotifyChanged();
+        if (typeof idHydrateAll === "function") idHydrateAll();
+        toast(d.auto_refresh
+          ? `已授权：${d.name || "当前用户"}（已存到本地，会自动续期）`
+          : `已授权：${d.name || "当前用户"}（未开通 offline_access，2 小时后需重新授权）`);
+      } else if (d.status === "none") {
+        clearInterval(window.__credAuthPolls[id]);
+        credAuthPending.delete(id);
+        credRenderList();
+      }
+    } catch (e) { /* 轮询失败继续等 */ }
+  }, 1500);
+}
+
+async function credRevoke(id) {
+  const a = credAuth.get(id);
+  credAuth.delete(id);
+  const c = credAll().find((x) => x.id === id);
+  const body = { state: a ? a.state || "" : "", app_id: c ? c.appId || "" : "" };
+  if (body.state || body.app_id) {
+    try { await apiPost("/api/auth/oauth/revoke", body); } catch (e) { /* 忽略 */ }
+  }
+  credRenderList();
+  credNotifyChanged();
+  toast("已退出该凭证的用户授权");
+}
+
+/** 复制凭证：内容加密后写入剪贴板，payload 只带内部 id 与来源页 id。 */
+async function credCopy(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  if (c.tokenType) return credCopyToken(c);
+  let rv = null;
+  try { rv = await apiGet(`/api/credentials/${encodeURIComponent(id)}/reveal`); } catch (e) { rv = null; }
+  const secret = (rv && rv.success && rv.data && rv.data.appSecret) || "";
+  if (!secret) {
+    toast("该凭证还没保存密钥，请先填写密钥再复制");
+    credFillSecret(id);
+    return;
+  }
+  const enc = await credEncrypt({ name: c.name, appId: c.appId, appSecret: secret });
+  const payload = {
+    [CRED_MARK]: 2,
+    id: c.id,
+    page: credPageId(),
+    ts: Date.now(),
+    alg: enc.alg,
+    data: enc.data,
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(payload));
+    toast("已加密复制该凭证，可到其他页面的「凭证管理」一键添加");
+  } catch (e) {
+    toast("复制失败：浏览器未授权剪贴板写入");
+  }
+}
+
+/** Token 凭证的复制载荷：明文，交给别人粘贴即可导入。 */
+const CRED_TOKEN_MARK = "__platform_token";
+
+async function credCopyToken(c) {
+  let rv = null;
+  try { rv = await apiGet(`/api/credentials/${encodeURIComponent(c.id)}/reveal`); } catch (e) { rv = null; }
+  const token = (rv && rv.success && rv.data && rv.data.token) || "";
+  if (!token) { toast("这条凭证没有存 token"); return; }
+  const payload = {
+    [CRED_TOKEN_MARK]: 1,
+    kind: c.tokenType,
+    name: c.name || "",
+    appId: c.appId,
+    token,
+    expireAt: c.expireAt || 0,
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(payload));
+    toast("已复制该 Token 凭证，粘贴到别的电脑的凭证页即可导入");
+  } catch (e) {
+    toast("复制失败：浏览器未授权剪贴板写入");
+  }
+}
+
+function credExpireHtml(c) {
+  if (!c.expireAt) return `<span class="cred-exp-none">未设置</span>`;
+  const d = new Date(c.expireAt);
+  const pad = (n) => String(n).padStart(2, "0");
+  const txt = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return c.expired
+    ? `<span class="cred-exp bad">已过期 · ${txt}</span>`
+    : `<span class="cred-exp ok">有效至 ${txt}</span>`;
+}
+
+function credFmtInputDate(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** 添加一条直接录 token 的凭证（TAT / UAT）。 */
+async function credAddToken() {
+  const nameEl = document.getElementById("ctk-name");
+  const idEl = document.getElementById("ctk-appid");
+  const kindEl = document.getElementById("ctk-kind");
+  const tokEl = document.getElementById("ctk-token");
+  const expEl = document.getElementById("ctk-expire");
+  const name = (nameEl.value || "").trim();
+  const appId = (idEl.value || "").trim();
+  const kind = kindEl.value;
+  const token = (tokEl.value || "").trim();
+  if (!appId) { toast("请填写 App ID"); idEl.focus(); return; }
+  if (!token) { toast("请粘贴 Access Token"); tokEl.focus(); return; }
+  const expireAt = expEl.value ? new Date(expEl.value).getTime() : 0;
+
+  let r = null;
+  try { r = await apiPost("/api/credentials", { name, appId, kind, token, expireAt }); } catch (e) { r = null; }
+  if (!r || !r.success) { toast((r && r.message) || "保存凭证失败"); return; }
+  await credSync();
+  nameEl.value = "";
+  idEl.value = "";
+  tokEl.value = "";
+  expEl.value = "";
+  credRenderList();
+  credNotifyChanged();
+  const dup = r.data && r.data.duplicate;
+  toast(dup ? "这条 token 凭证已经存在" : `已加密保存 ${kind.toUpperCase()} 凭证`);
+}
+
+/** 读剪贴板，把识别到的 token 凭证填进表单（不直接保存）。 */
+async function credFillTokenForm() {
+  if (!navigator.clipboard || !navigator.clipboard.readText) { toast("当前浏览器不支持读剪贴板"); return; }
+  let text = "";
+  try { text = await navigator.clipboard.readText(); } catch (e) { text = ""; }
+  if (!text) { toast("读不到剪贴板内容"); return; }
+  const p = credParse(text);
+  if (!p || !(p.tokenCred || p.rawToken)) { toast("剪贴板里没有识别到 TAT / UAT"); return; }
+  const nEl = document.getElementById("ctk-name");
+  const iEl = document.getElementById("ctk-appid");
+  const kEl = document.getElementById("ctk-kind");
+  const tEl = document.getElementById("ctk-token");
+  const eEl = document.getElementById("ctk-expire");
+  if (nEl) nEl.value = p.name || "";
+  if (iEl) iEl.value = p.appId || "";
+  if (kEl) kEl.value = p.kind || "tat";
+  if (tEl) tEl.value = p.token || "";
+  if (eEl) eEl.value = p.expireAt ? credFmtInputDate(p.expireAt) : "";
+  toast(p.rawToken ? "已填入 token，请补充凭证名称和 App ID" : "已填入 token 凭证，确认后点添加");
+}
+
+// ----- 跨页面检测 -----
+
+let credPending = null;
+let credInspectSeq = 0;
+
+/** 解析剪贴板文本：v2 为加密载荷（只有 id/page/ts 与密文），v1 为早期明文。 */
+function credParse(text) {
+  if (!text) return null;
+  const t = String(text).trim();
+  if (t.startsWith("{")) {
+    try {
+      const o = JSON.parse(t);
+      if (o && o[CRED_TOKEN_MARK] === 1 && o.token) return { tokenCred: true, ...o };
+      if (o && o[CRED_MARK] === 2 && o.data) return { v2: true, ...o };
+      if (o && o[CRED_MARK] === 1 && (o.appId || o.appSecret)) return { v2: false, ...o };
+    } catch (e) { /* 不是凭证 JSON */ }
+    return null;
+  }
+  // 裸 token：飞书 tenant token 以 t- 开头、user token 以 u- 开头
+  if (/^[tu]-[A-Za-z0-9_-]{20,}$/.test(t)) {
+    return { rawToken: true, kind: t[0] === "t" ? "tat" : "uat", token: t };
+  }
+  return null;
+}
+
+async function credInspect(text) {
+  if (view !== "credentials") return;
+  const seq = ++credInspectSeq;
+  const p = credParse(text);
+  if (!p) { credHideDetect(); return; }
+  if (p.tokenCred || p.rawToken) {
+    credPending = {
+      tokenCred: true,
+      name: p.name || "",
+      appId: p.appId || "",
+      kind: p.kind === "uat" ? "uat" : "tat",
+      token: p.token || "",
+      expireAt: p.expireAt || 0,
+    };
+    const bar = document.getElementById("cred-detect");
+    const nameEl = document.getElementById("cred-detect-name");
+    const idEl = document.getElementById("cred-detect-id");
+    if (!bar || !nameEl) return;
+    nameEl.innerText = credPending.name || credPending.appId || credPending.kind.toUpperCase();
+    if (idEl) idEl.innerText = `（${credPending.kind.toUpperCase()}${credPending.appId ? " · " + credPending.appId : ""}）`;
+    bar.style.display = "flex";
+    return;
+  }
+  // 当前页面自己复制的：来源页 id 相同 → 不提示，也不能添加
+  if (p.page && p.page === credPageId()) { credHideDetect(); return; }
+  // 本机已经有了同 id 的凭证 → 不重复提示
+  if (p.id && credAll().some((c) => c.id === p.id)) { credHideDetect(); return; }
+
+  let info;
+  if (p.v2) {
+    try {
+      info = await credDecrypt(p);
+    } catch (e) {
+      if (seq === credInspectSeq) {
+        credHideDetect();
+        toast("检测到凭证，但当前环境无法解密（可能来自其他浏览器）");
+      }
+      return;
+    }
+  } else {
+    info = { name: p.name, appId: p.appId, appSecret: p.appSecret };
+  }
+  if (seq !== credInspectSeq) return; // 已有更新的检测结果
+
+  credPending = {
+    id: p.id,
+    page: p.page,
+    ts: p.ts,
+    name: (info && info.name) || "",
+    appId: (info && info.appId) || "",
+    appSecret: (info && info.appSecret) || "",
+  };
+  const bar = document.getElementById("cred-detect");
+  const nameEl = document.getElementById("cred-detect-name");
+  const idEl = document.getElementById("cred-detect-id");
+  if (!bar || !nameEl) return;
+  nameEl.innerText = credPending.name || credPending.appId || "未命名凭证";
+  if (idEl) idEl.innerText = p.id ? `（ID ${p.id}）` : "";
+  bar.style.display = "flex";
+}
+
+async function credCheckClipboard() {
+  if (view !== "credentials") return;
+  if (!navigator.clipboard || !navigator.clipboard.readText) return;
+  let text = "";
+  try {
+    text = await navigator.clipboard.readText();
+  } catch (e) {
+    return; // 没有剪贴板读取权限时静默，用户可点「检测剪贴板」重试
+  }
+  await credInspect(text);
+}
+
+function credHideDetect() {
+  credPending = null;
+  const bar = document.getElementById("cred-detect");
+  if (bar) bar.style.display = "none";
+}
+
+async function credApplyDetected() {
+  if (!credPending) return;
+  const p = credPending;
+  const list = credAll();
+  if (p.id && list.some((c) => c.id === p.id)) {
+    toast("该凭证已存在");
+    credHideDetect();
+    return;
+  }
+  if (p.tokenCred && !(p.appId || "").trim()) {
+    // 裸 token 没有 App ID，只能先填进表单
+    const nEl = document.getElementById("ctk-name");
+    const iEl = document.getElementById("ctk-appid");
+    const kEl = document.getElementById("ctk-kind");
+    const tEl = document.getElementById("ctk-token");
+    if (nEl) nEl.value = p.name || "";
+    if (kEl) kEl.value = p.kind || "tat";
+    if (tEl) tEl.value = p.token || "";
+    credHideDetect();
+    toast("已填入 token，请补充 App ID 后点添加");
+    return;
+  }
+  const name = p.name || p.appId || "未命名凭证";
+  let r = null;
+  try {
+    r = p.tokenCred
+      ? await apiPost("/api/credentials", {
+          name: p.name || "", appId: p.appId, kind: p.kind, token: p.token, expireAt: p.expireAt || 0,
+        })
+      : await apiPost("/api/credentials", { name, appId: p.appId || "", appSecret: p.appSecret || "" });
+  } catch (e) { r = null; }
+  if (!r || !r.success) { toast((r && r.message) || "保存凭证失败"); return; }
+  await credSync();
+  credHideDetect();
+  credRenderList();
+  credNotifyChanged();
+  toast(p.tokenCred ? "已导入 token 凭证" : `已添加凭证「${name}」`);
+}
+
+// 从别的页面复制过来后，切回本页面即可自动检测
+window.addEventListener("focus", () => {
+  if (view === "credentials") credCheckClipboard();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && view === "credentials") credCheckClipboard();
+});
+
+// 在本页 Ctrl+V 也能识别
+document.addEventListener("paste", (e) => {
+  if (view !== "credentials") return;
+  const t = (e.clipboardData || window.clipboardData || {}).getData
+    ? (e.clipboardData || window.clipboardData).getData("text")
+    : "";
+  credInspect(t).catch(() => {});
+});
+
+// 兜底轮询：停留在凭证页时每 3 秒看一眼剪贴板
+setInterval(() => {
+  if (view === "credentials") credCheckClipboard();
+}, 3000);
+
+/* 从别的页面授权完切回来，或本页刷新后，都把后端内存里的授权状态对齐 */
+window.addEventListener("focus", () => { if (document.getElementById("cred-list")) credSyncSessions(); });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && document.getElementById("cred-list")) credSyncSessions();
+});

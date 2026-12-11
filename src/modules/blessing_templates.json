@@ -1,0 +1,910 @@
+{
+  "onboard": {
+    "self": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "blue",
+        "title": {
+          "tag": "plain_text",
+          "content": "🎉 欢迎加入飞鹰，{name}"
+        },
+        "sub": {
+          "tag": "plain_text",
+          "content": "DAY 1　{join_date} · {dept}"
+        },
+        "bg": "#EAF1FF",
+        "color": "#2F6BFF"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "从今天起，{company} 的工位上有你的名字。\n桌上有新电脑，身边有新同事——**慢慢来，我们都在。**"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🧾 工号\n**{emp_no}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🤝 导师\n**{leader}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "📅 入职日期\n**{join_date}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🏷️ 所在团队\n**{dept}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "有事可以直接找 **{leader}**，也可以随时问我——不用客气，这是我们的日常。"
+          }
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "查看入职指南"
+              },
+              "type": "primary"
+            },
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "打个招呼"
+              },
+              "type": "default"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 来自 {company} 的入职祝福"
+            }
+          ]
+        }
+      ]
+    },
+    "leader": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "blue",
+        "title": {
+          "tag": "plain_text",
+          "content": "🎉 你的新同事 {name} 今天入职"
+        },
+        "sub": {
+          "tag": "plain_text",
+          "content": "DAY 1　{join_date} · {dept}"
+        },
+        "bg": "#EAF1FF",
+        "color": "#2F6BFF"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "**{name}** 今天加入 {dept}，工号 **{emp_no}**。\n接下来第一周，麻烦你带 TA 认认人、过一遍文档。"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🧾 工号\n**{emp_no}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "📅 入职日期\n**{join_date}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🏷️ 所在团队\n**{dept}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🤝 直属上级\n**就是你**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "新人最容易卡在「不知道问谁」。第一周多问一句，后面就顺了。"
+          }
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "查看新人档案"
+              },
+              "type": "primary"
+            },
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "安排第一周"
+              },
+              "type": "default"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 来自 {company} 的入职提醒"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "birthday": {
+    "self": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "orange",
+        "title": {
+          "tag": "plain_text",
+          "content": "🎂 生日快乐，{name}"
+        },
+        "bg": "#FDF2E7",
+        "color": "#F5741C"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "今天是属于你的日子。\n想借这张卡片说一句：**辛苦啦，也谢谢你在。**\n愿新的一岁，工作有回响、生活有惊喜——**想要的都拥有，得不到的都释怀。**"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🎈 生日\n**{birthday}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🏷️ 团队\n**{dept}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🕰️ 入职\n**{join_date}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🤝 直属上级\n**{leader}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "愿你被世界温柔以待，也继续温柔地对待世界。🌿"
+          }
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "收下祝福"
+              },
+              "type": "primary"
+            },
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "回一句祝福"
+              },
+              "type": "default"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 来自 {company} 的生日祝福"
+            }
+          ]
+        }
+      ]
+    },
+    "leader": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "orange",
+        "title": {
+          "tag": "plain_text",
+          "content": "🎂 你的同事今天生日"
+        },
+        "bg": "#FDF2E7",
+        "color": "#F5741C"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "**{leader}**，你的直接下属 **{name}** 今天生日。\n一句祝福胜过千言，别忘了送上你的生日快乐。"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🎈 生日\n**{birthday}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🕰️ 入职\n**{join_date}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "去送祝福"
+              },
+              "type": "primary"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 团队关怀提醒"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "anniversary": {
+    "self": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "purple",
+        "title": {
+          "tag": "plain_text",
+          "content": "🏅 入职 {years} 周年 · {name}"
+        },
+        "bg": "#F1EDFF",
+        "color": "#6B4CFF"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "时间过得真快，{join_date} 好像就在昨天。\n**{years} 年里，你把很多「不太可能」变成了「已经做完」。**\n谢谢你一直在这里。"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "📅 入职日期\n**{join_date}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🕰️ 同行时长\n**{years} 年**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🤝 直属上级\n**{leader}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🏷️ 团队\n**{dept}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "下一个年头，继续一起把事情做成。🚀"
+          }
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "写下一句感言"
+              },
+              "type": "primary"
+            },
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "看团队这些年"
+              },
+              "type": "default"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 在 {company} 的第 {years} 年"
+            }
+          ]
+        }
+      ]
+    },
+    "leader": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "purple",
+        "title": {
+          "tag": "plain_text",
+          "content": "🏅 下属入职周年"
+        },
+        "bg": "#F1EDFF",
+        "color": "#6B4CFF"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "**{leader}**，**{name}** 今天迎来入职 **{years}** 周年。\n值得一句认可，也值得一次认真的一对一。"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "📅 入职日期\n**{join_date}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🕰️ 同行时长\n**{years} 年**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "写一句认可"
+              },
+              "type": "primary"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{join_date} · 团队成长记录"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "festival": {
+    "self": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "orange",
+        "title": {
+          "tag": "plain_text",
+          "content": "🎊 {festival}快乐，{dept}的伙伴们"
+        },
+        "sub": {
+          "tag": "plain_text",
+          "content": "群发 · {chat_name} · {members} 人"
+        },
+        "bg": "#FFF1E6",
+        "color": "#D9573D"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "今天是 **{festival}**，{dept} 的 {members} 位伙伴，辛苦了。\n该吃的吃，该歇的歇，剩下的明天再说。"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🎊 节日\n**{festival}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "👥 群里\n**{members} 人**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "📅 日期\n**{date}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🏷️ 团队\n**{dept}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "祝大家节日快乐，也谢谢这一年在工位上的每一份认真。"
+          }
+        },
+        {
+          "tag": "action",
+          "actions": [
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "看看节日安排"
+              },
+              "type": "primary"
+            },
+            {
+              "tag": "button",
+              "text": {
+                "tag": "plain_text",
+                "content": "回个祝福"
+              },
+              "type": "default"
+            }
+          ]
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 来自 {company} 的节日祝福"
+            }
+          ]
+        }
+      ]
+    },
+    "leader": {
+      "config": {
+        "wide_screen_mode": true
+      },
+      "header": {
+        "template": "orange",
+        "title": {
+          "tag": "plain_text",
+          "content": "🎊 {festival}·记得给团队说句话"
+        },
+        "sub": {
+          "tag": "plain_text",
+          "content": "{date} · {dept}"
+        },
+        "bg": "#FFF1E6",
+        "color": "#D9573D"
+      },
+      "elements": [
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "今天是 **{festival}**。\n团队群里已经发了群版卡片，你这边可以补一句自己的话。"
+          }
+        },
+        {
+          "tag": "column_set",
+          "flex_mode": "bisect",
+          "background_style": "grey",
+          "columns": [
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "🎊 节日\n**{festival}**"
+                  }
+                }
+              ]
+            },
+            {
+              "tag": "column",
+              "width": "weighted",
+              "weight": 1,
+              "elements": [
+                {
+                  "tag": "div",
+                  "text": {
+                    "tag": "lark_md",
+                    "content": "👥 团队\n**{dept}**"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "tag": "div",
+          "text": {
+            "tag": "lark_md",
+            "content": "一句「节日快乐」不费什么，但大家会记很久。"
+          }
+        },
+        {
+          "tag": "note",
+          "elements": [
+            {
+              "tag": "plain_text",
+              "content": "{date} · 来自 {company} 的节日提醒"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

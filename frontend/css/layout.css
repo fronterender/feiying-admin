@@ -1,0 +1,157 @@
+/* =========================================================
+   布局层：标题栏 / 侧边栏 / 主区域骨架
+   ========================================================= */
+
+/* ----- 顶部窗口标题栏（装饰） ----- */
+.titlebar {
+  height: 48px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  flex: none;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
+.brand .logo {
+  width: 24px; height: 24px; border-radius: 7px;
+  background: var(--primary); color: #fff;
+  display: flex; align-items: center; justify-content: center; font-size: 13px;
+}
+.brand .ver {
+  font-size: 11px; font-weight: 500; color: var(--sub);
+  background: var(--bg); border: 1px solid var(--line);
+  padding: 1px 7px; border-radius: 6px;
+}
+.brand .divider { width: 1px; height: 16px; background: var(--line); margin: 0 4px; }
+.brand .page { font-size: 13px; font-weight: 500; color: var(--sub); }
+.win-controls { display: flex; align-items: center; gap: 2px; color: var(--muted); }
+/* 每个窗口按钮：最大化与取消最大化合并为同一个按钮，图标随状态切换 */
+.win-btn {
+  width: 36px; height: 30px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 6px; background: transparent;
+  color: var(--muted); cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+.win-btn svg { width: 16px; height: 16px; display: block; }
+.win-btn:hover { background: rgba(31, 35, 41, .07); color: var(--text); }
+.win-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.win-btn.close:hover { background: #F54A45; color: #fff; }
+
+/* ----- 主体两栏 ----- */
+.body { flex: 1; display: flex; overflow: hidden; }
+
+/* ----- 侧边栏 ----- */
+.sidebar {
+  width: 248px; flex: none;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+  display: flex; flex-direction: column;
+  padding: 14px 12px;
+}
+.mode-tabs { display: flex; gap: 8px; padding: 2px; background: var(--bg); border-radius: 12px; }
+.mode-tab {
+  flex: 1; text-align: center; padding: 9px 6px; border-radius: 10px;
+  font-size: 13.5px; color: var(--sub); cursor: pointer;
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+}
+.mode-tab.active {
+  background: var(--panel); color: var(--text); font-weight: 600;
+  box-shadow: 0 1px 3px rgba(16,24,40,.08);
+}
+.side-section { margin: 18px 10px 8px; font-size: 12px; color: var(--muted); }
+.side-nav { display: flex; flex-direction: column; gap: 2px; }
+.side-item {
+  display: flex; align-items: center; gap: 10px; position: relative;
+  padding: 10px 12px; border-radius: 10px; font-size: 14px; color: var(--text);
+  cursor: pointer;
+}
+.side-item:hover { background: var(--bg); }
+.side-item.active { background: var(--primary-weak); color: var(--primary); font-weight: 600; }
+.side-item.active::before {
+  content: ""; position: absolute; left: 0; top: 9px; bottom: 9px;
+  width: 3px; border-radius: 0 3px 3px 0; background: var(--primary);
+}
+.side-item .si-icon {
+  width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center;
+  color: #5a6472;
+}
+.si-icon svg {
+  width: 18px; height: 18px; fill: none;
+  stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round;
+}
+.side-item:hover .si-icon { color: #1d2129; }
+.side-item.active .si-icon { color: var(--primary); }
+.side-item.active .si-icon svg { stroke-width: 2.1; fill: rgba(47, 107, 255, .12); }
+.side-item.disabled-item { color: var(--muted); }
+.side-item.disabled-item .si-icon { color: var(--muted); }
+
+/* 顶部两个模式页签里的图标比侧栏稍小 */
+.mode-tab .si-icon { width: 16px; height: 16px; }
+.mode-tab .si-icon svg { width: 16px; height: 16px; stroke-width: 1.8; }
+.mode-tab.active .si-icon { color: var(--primary); }
+
+/* 左下角「设置」与「关闭程序」 */
+.settings-entry .si-icon { width: 16px; height: 16px; color: var(--muted); }
+.settings-entry .si-icon svg { width: 16px; height: 16px; }
+.settings-item .si-icon { width: 15px; height: 15px; }
+.settings-item .si-icon svg { width: 15px; height: 15px; }
+
+.sidebar .side-nav:last-child { padding-bottom: 6px; }
+
+/* 左下角设置入口（唯一真正关闭程序的入口） */
+.side-footer { margin-top: auto; padding-top: 10px; position: relative; }
+
+.settings-entry { user-select: none; }
+.settings-entry .settings-caret { margin-left: auto; color: var(--muted); font-size: 12px; }
+
+.settings-menu {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 46px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .12);
+  padding: 6px;
+  z-index: 60;
+}
+
+.settings-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: var(--text, #1f2329);
+  cursor: pointer;
+}
+.settings-item:hover { background: #f2f3f5; }
+.settings-item.danger { color: #d54941; }
+.settings-item.danger:hover { background: #fdf1f0; }
+.settings-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+
+/* ----- 主区域 ----- */
+.main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+.main-top {
+  height: 60px; flex: none;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 24px;
+}
+.page-title { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+.crumb { display: flex; align-items: center; gap: 8px; font-size: 13.5px; color: var(--sub); }
+.crumb .link { cursor: pointer; }
+.crumb .sep { color: #cbd5e1; }
+.crumb .current { color: var(--text); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.top-actions { display: flex; align-items: center; gap: 10px; }
+
+.content { flex: 1; overflow-y: auto; padding: 4px 24px 24px; }
+
+/* 查询进行中的「中止查询」按钮 */
+.btn-danger { background: #f54a45; color: #fff; }
+.btn-danger:hover { background: #d83931; }

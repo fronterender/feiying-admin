@@ -1,0 +1,12 @@
+# Windows 目标静态链接 C 运行时（等价 /MT）：产出的 exe 不依赖
+# VCRUNTIME140.dll / VCRUNTIME140_1.dll / MSVCP140.dll，拷到没装
+# VC++ 2015-2022 Redistributable 的机器也能直接双击运行。
+#
+# 只对下面这两个 Windows 目标生效，macOS / Linux 的本机构建不受影响。
+# 注意：cargo 只读 .cargo/config.toml（或旧名 config），不读 yaml/toml 之外的格式，
+# 也不能写在 Cargo.toml 的 [profile.*] 里。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

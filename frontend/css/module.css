@@ -1,0 +1,17 @@
+/* =========================================================
+   通用模块工作台：面板 / 表单网格
+   ========================================================= */
+
+.back-bar { margin-bottom: 16px; }
+.back-link { color: var(--primary); cursor: pointer; font-size: 13.5px; }
+
+.work-panel {
+  background: var(--panel); border-radius: var(--radius); padding: 26px;
+  box-shadow: 0 1px 3px rgba(16,24,40,.05);
+}
+.work-panel h2 { margin: 0 0 6px; font-size: 19px; display: flex; align-items: center; gap: 10px; }
+.work-panel .w-sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+
+.config-grid { display: grid; grid-template-columns: 1fr 1fr auto; gap: 16px; align-items: end; margin-bottom: 20px; }
+.input-group { display: flex; flex-direction: column; gap: 6px; }
+.input-group label { font-size: 13px; color: var(--sub); font-weight: 500; }

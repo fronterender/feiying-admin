@@ -1,0 +1,164 @@
+/* 身份选择条（应用身份 / 用户身份）：左边切换，右边按选中身份展开 */
+#audit-id-bar,
+#files-id-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 6px 0 4px;
+  padding: 10px 14px;
+  border: 1px solid #eef0f2;
+  border-radius: 10px;
+  background: #fafbfc;
+}
+
+.id-panel {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.id-sep { width: 1px; height: 20px; background: #e6e8eb; }
+
+.id-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin: 12px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid #eef0f2;
+  border-radius: 10px;
+  background: #fafbfc;
+}
+
+.id-seg {
+  display: inline-flex;
+  background: #eceef0;
+  border-radius: 8px;
+  padding: 3px;
+}
+
+.id-tab {
+  border: 0;
+  background: transparent;
+  padding: 6px 16px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #646a73;
+  cursor: pointer;
+  transition: all .15s;
+}
+
+.id-tab.active {
+  background: #fff;
+  color: #1f2329;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .1);
+}
+
+.id-cred {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.id-label {
+  font-size: 13px;
+  color: #646a73;
+}
+
+.id-select {
+  height: 32px;
+  min-width: 180px;
+  max-width: 340px;
+  border: 1px solid #dee0e3;
+  border-radius: 6px;
+  padding: 0 8px;
+  font-size: 13px;
+  background: #fff;
+  color: #1f2329;
+}
+
+.id-key { font-size: 12px; color: #8f959e; }
+.id-key.ok { color: #2ba471; }
+.id-key.warn { color: #d54941; }
+
+.id-auth {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.id-auth-btn { height: 32px; padding: 0 12px; font-size: 13px; }
+.id-token {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: #eef6f1;
+  border: 1px solid #d6ecdf;
+  font-size: 12px;
+  color: #1f2329;
+  cursor: pointer;
+  max-width: 100%;
+}
+.id-token:hover { border-color: #9fd8b9; }
+.id-token-label {
+  font-weight: 600;
+  color: #2ba471;
+  letter-spacing: .3px;
+}
+.id-token-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #1f2329;
+}
+.id-token-meta { color: #8f959e; }
+.id-token.empty {
+  background: #f7f8fa;
+  border-color: #eef0f2;
+  color: #8f959e;
+  cursor: pointer;
+}
+.id-token.loading {
+  background: #f7f8fa;
+  border-color: #eef0f2;
+  color: #8f959e;
+  cursor: default;
+}
+
+.id-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  cursor: pointer;
+}
+.id-dot.ok { background: #2ba471; }
+.id-dot.off { background: #c9cdd4; }
+.id-hint { font-size: 12px; color: #b3b8bf; }
+
+.id-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin: 14px 0 2px;
+}
+
+.id-empty { font-size: 13px; color: #8f959e; }
+.id-link { color: var(--primary, #3370ff); cursor: pointer; }
+
+.id-tip {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #8f959e;
+}
