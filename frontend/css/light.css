@@ -293,3 +293,14 @@
 .lt-form-msg { flex: 1; font-size: 12.5px; color: #8f959e; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .lt-form-msg.ok { color: #2ea121; }
 .lt-form-msg.bad { color: #d83931; }
+
+/* 分区标题右侧的一键操作（停止 / 静音） */
+.lt-sec-title { display: flex; align-items: center; justify-content: space-between; }
+.lt-sec-ops { display: inline-flex; gap: 6px; }
+.lt-mini {
+  height: 24px; padding: 0 10px; border-radius: 5px; cursor: pointer;
+  border: 1px solid #e5e6eb; background: #fff; color: #1f2329;
+  font-size: 12px; line-height: 22px; letter-spacing: 0;
+}
+.lt-mini:hover { border-color: #1A887D; color: #1A887D; }
+.lt-mini.disabled { opacity: .5; pointer-events: none; }

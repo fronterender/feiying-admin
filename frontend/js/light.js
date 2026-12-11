@@ -550,8 +550,16 @@ function ltRenderCmds() {
     const HIDDEN = ["set_baud", "set_addr"];
     const list = LT.actions.filter((a) => a.group === group && !HIDDEN.includes(a.key));
     if (!list.length) return "";
+    // 声音相关的两个一键操作：停止（取消当前播放）、静音（音量直接归 0）
+    const headOps =
+      group === "setting"
+        ? `<span class="lt-sec-ops">
+             <button class="lt-mini" onclick="ltStop(this)" title="0x16 停止播放（同时关灯）">停止</button>
+             <button class="lt-mini" onclick="ltMute(this)" title="0x06 音量 = 0">静音</button>
+           </span>`
+        : "";
     return `<div class="lt-sec">
-      <div class="lt-sec-title">${title}</div>
+      <div class="lt-sec-title"><span>${title}</span>${headOps}</div>
       <div class="lt-grid">${list.map(ltCmdNode).join("")}</div>
     </div>`;
   }).join("");
@@ -649,6 +657,48 @@ async function ltGdgj(btn) {
   }
   const name = r.name || "曲目";
   toast(`${text} → ${name}${r.frame ? " " + r.frame : ""}`, 2600);
+  ltRefreshLogs();
+}
+
+/** 停止：直接下发 0x16，取消当前播放（这颗芯片停止时会顺手把警灯关掉）。 */
+async function ltStop(btn) {
+  await ltCmd("stop", btn);
+}
+
+/** 静音：音量一键归 0（0x06 + 参数 0），并把「设定音量」的输入框同步成 0。 */
+async function ltMute(btn) {
+  const d = ltCur();
+  if (!d) { toast("先添加一台设备"); return; }
+  if (!d.connected) {
+    toast(`${d.name} 还没连接，先在设备列表点「连接」`, 3500);
+    return;
+  }
+  if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
+  if (LT.busy) { toast("上一条指令还在下发，稍等", 1500); return; }
+
+  LT.busy = true;
+  LT.busyAt = Date.now();
+  if (btn) btn.classList.add("disabled");
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/cmd", { device_id: d.id, action: "set_vol", params: [0] });
+  } catch (e) {
+    LT.busy = false;
+    if (btn) btn.classList.remove("disabled");
+    toast("静音失败：本地服务未响应");
+    return;
+  }
+  LT.busy = false;
+  if (btn) btn.classList.remove("disabled");
+
+  if (!res || !res.success) {
+    toast((res && res.message) || "静音失败", 4000);
+    ltRefreshLogs();
+    return;
+  }
+  const el = document.getElementById("ltp-set_vol-vol");
+  if (el) el.value = "0";
+  toast("已静音：音量 0（要恢复就把音量调回去）", 2600);
   ltRefreshLogs();
 }
 

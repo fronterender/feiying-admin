@@ -387,10 +387,14 @@ function credWsCellHtml(c) {
   // 状态 + 飞书侧在线条数（每个应用最多一条，多于一条就是有别的客户端也在连）
   const label = online === null ? stateText : `${stateText} · 在线 ${online}`;
   const tip = dup
-    ? `飞书侧共 ${online} 条长连接，平台只持有其中 1 条`
+    ? (ok
+        ? `飞书侧共 ${online} 条长连接，平台只持有其中 1 条`
+        : `飞书侧已经有 ${online} 条长连接（可能在别的设备或别的程序上），本机没连`)
     : s && s.message
       ? `${stateText}：${s.message}`
-      : "";
+      : online !== null && online > 0 && !ok
+        ? `飞书侧有 ${online} 条长连接，本机没连`
+        : "";
   return `<span class="cred-ws ${cls}"${tip ? ` title="${escapeHtml(tip)}"` : ""}><i></i>${label}</span>`;
 }
 
@@ -584,6 +588,8 @@ async function credAdd() {
   secEl.value = "";
   credRenderList();
   credNotifyChanged();
+  // 添加完立刻查一次飞书侧长连接数（每个凭证一条），不等下一轮轮询
+  await credWsRefresh(true);
   toast(`已加密保存凭证「${name}」，点「连接」建立长连接`);
 }
 
