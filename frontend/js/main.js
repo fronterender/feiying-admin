@@ -19,6 +19,7 @@ window.onload = async () => {
   if (page === "blessing") { openModule("blessing"); return; }
   if (page === "logs") { openModule("log"); return; }
   if (page === "light") { openModule("light"); return; }
+  if (page === "liman") { openModule("liman"); return; }
   if (page === "authz") { openAuthz(); return; }
   const key = new URLSearchParams(location.search).get("module");
   const m = key && modules.find((x) => x.meta.key === key);

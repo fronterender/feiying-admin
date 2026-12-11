@@ -107,6 +107,7 @@ const NAV_PAGE_ALIAS = {
   blessing: "blessing",
   log: "logs",
   light: "light",
+  liman: "liman",
   tools: "tools",
   credentials: "credentials",
 };
@@ -166,6 +167,7 @@ function openModule(key) {
   }
   else if (key === "log") renderLogs(m);
   else if (key === "light") renderLight(m);
+  else if (key === "liman") renderLiman(m);
   else renderWork(m);
   navSetPath(key);
 }

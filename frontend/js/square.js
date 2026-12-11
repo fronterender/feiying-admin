@@ -15,6 +15,9 @@ function matched(m) {
 /** 广场里不展示的内置工作台页面（日志检索只从侧栏进）。 */
 const SQUARE_HIDDEN = ["log"];
 
+/** 专属模块：卡片带「专属」标与品牌色描边，与通用模块区分。 */
+const SOLE_MODULES = { liman: true };
+
 function renderSquare() {
   const area = document.getElementById("content");
   area.classList.remove("audit-mode");
@@ -25,6 +28,9 @@ function renderSquare() {
   const available = all.filter((m) => !m.enabled);
 
   area.innerHTML = `
+    <div class="section-head first">
+      <div class="section-title"><span class="sec-bar"></span>已开通模块<span class="count">${enabled.length}</span></div>
+    </div>
     <div class="grid-enabled">
       ${enabled.map(enabledCard).join("") || `<div class="empty-tip">暂无可展示的已开通模块</div>`}
     </div>
@@ -46,12 +52,13 @@ function renderSquare() {
 function enabledCard(m) {
   const meta = m.meta;
   const dot = meta.status_dot ? `<span class="dot"></span>` : "";
+  const sole = SOLE_MODULES[meta.key] ? `<span class="badge sole">专属</span>` : "";
   return `
-    <div class="m-card" ondblclick="openModule('${meta.key}')">
+    <div class="m-card${SOLE_MODULES[meta.key] ? " sole" : ""}" ondblclick="openModule('${meta.key}')">
       <div class="card-head">
         ${iconBox(meta)}
         <div class="titles">
-          <div class="title-row">${escapeHtml(meta.title)} <span class="badge on"><span class="dot"></span>已开通</span></div>
+          <div class="title-row">${escapeHtml(meta.title)} <span class="badge on"><span class="dot"></span>已开通</span>${sole}</div>
           <div class="subtitle">${escapeHtml(meta.subtitle || "")}</div>
         </div>
         <div class="menu" onclick="toast('更多操作暂未开放')">⋮</div>

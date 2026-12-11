@@ -694,6 +694,37 @@ pub async fn light_cmd(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     }
 }
 
+/// 按 GDGJ 指令下发：`{device_id?, text:"GDGJ-1-3"}`。
+/// 曲目 + 遍数由 `light::parse_gdgj` 解析，1 遍走「指定曲目」，多遍展开成「组合播放」。
+pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
+    let device_id = input
+        .get("device_id")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let text = input
+        .get("text")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if text.is_empty() {
+        return ApiResponse::fail("缺少指令，例如 GDGJ-1-3");
+    }
+    let Some(cmd) = crate::modules::light::parse_gdgj(&text) else {
+        return ApiResponse::fail("指令格式不对，写成 GDGJ-曲目-次数，例如 GDGJ-1-3（曲目 1-3000、次数 1-30）");
+    };
+    let (action, pairs) = match crate::modules::light::gdgj_action(&cmd) {
+        Ok(v) => v,
+        Err(e) => return ApiResponse::fail(e),
+    };
+    let values: Vec<u32> = if action == "play_track" { vec![cmd.track] } else { Vec::new() };
+    match crate::modules::light::send_action(device_id.as_deref(), action, &values, &pairs, None).await {
+        Ok(rec) => ApiResponse::ok(rec),
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
 /// 扫描网段，发现可连的串口服务器。
 pub async fn light_scan(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     let cfg = crate::modules::light::load_config();

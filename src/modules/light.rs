@@ -23,15 +23,9 @@ pub const CMD_LIGHT: u8 = 0xC2;
 pub const CMD_QUERY: u8 = 0x70;
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join(".platform_data");
-            if std::fs::create_dir_all(&p).is_ok() {
-                return p;
-            }
-        }
-    }
-    PathBuf::from(".platform_data")
+    let p = crate::ws_relay::data_root().join(".platform_data");
+    let _ = std::fs::create_dir_all(&p);
+    p
 }
 
 fn config_path() -> PathBuf {
@@ -1275,6 +1269,54 @@ fn extract_text(content: &str) -> String {
     out
 }
 
+/// 群消息里的设备指令：`GDGJ-曲目-次数`，也可写 `GDGJ-文件夹-曲目-次数`。
+///
+/// `GDGJ-1-3` = 第 1 首播 3 遍；`GDGJ-2-1-3` = 02 文件夹第 1 首播 3 遍。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdgjCmd {
+    pub folder: u32,
+    pub track: u32,
+    pub times: u32,
+}
+
+/// 从消息文本里抠出 GDGJ 指令；字母大小写不敏感，分隔符可以是 - _ ／ 空格或中文标点。
+pub fn parse_gdgj(text: &str) -> Option<GdgjCmd> {
+    let up = text.to_ascii_uppercase();
+    let at = up.find("GDGJ")?;
+    let rest = &text[at + 4..];
+    let nums: Vec<u32> = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .take(3)
+        .collect();
+    let (folder, track, times) = match nums.len() {
+        2 => (1, nums[0], nums[1]),
+        3 => (nums[0], nums[1], nums[2]),
+        _ => return None,
+    };
+    if !(1..=255).contains(&folder) || !(1..=3000).contains(&track) || !(1..=30).contains(&times) {
+        return None;
+    }
+    Some(GdgjCmd { folder, track, times })
+}
+
+/// GDGJ 指令 → (指令 key, 组合播放参数)。
+/// 1 遍走「指定曲目」（按物理顺序，不受文件夹限制）；多遍展开成「组合播放」的重复段，播完自动停。
+pub fn gdgj_action(cmd: &GdgjCmd) -> Result<(&'static str, String), String> {
+    if cmd.times == 1 {
+        return Ok(("play_track", String::new()));
+    }
+    if cmd.track > 255 {
+        return Err(format!(
+            "组合播放的曲目号最大 255，第 {} 首播不了 {} 遍",
+            cmd.track, cmd.times
+        ));
+    }
+    let seg = format!("{:02X}-{:02X}", cmd.folder, cmd.track);
+    Ok(("combo_play", vec![seg; cmd.times as usize].join(",")))
+}
+
 fn match_action(text: &str) -> Option<&'static str> {
     let t = text.trim();
     if t.is_empty() {
@@ -1369,6 +1411,40 @@ pub fn on_message(app_id: &str, payload: &Value) {
     if !mark_seen(id) {
         return;
     }
+    // GDGJ-曲目-次数：设备指令优先，命中就按曲目 + 次数下发。
+    if text.to_ascii_uppercase().contains("GDGJ") {
+        let Some(cmd) = parse_gdgj(&text) else {
+            log_recv(&text, "GDGJ", "格式不对", "GDGJ-曲目-次数（如 GDGJ-1-3），曲目 1-3000、次数 1-30");
+            return;
+        };
+        let Some(dev) = pick_by_text(&cfg, &text) else {
+            log_recv(&text, "GDGJ", "无设备", "灯控里没有可下发的设备，先添加报警灯");
+            return;
+        };
+        let (action, pairs) = match gdgj_action(&cmd) {
+            Ok(v) => v,
+            Err(e) => {
+                log_recv(&text, "GDGJ", "参数不支持", &e);
+                return;
+            }
+        };
+        let device_id = dev.id.clone();
+        let values: Vec<u32> = if action == "play_track" { vec![cmd.track] } else { Vec::new() };
+        let ctx = TriggerCtx {
+            text: text.clone(),
+            hit: if cmd.times == 1 {
+                format!("GDGJ 第 {} 曲 1 遍", cmd.track)
+            } else {
+                format!("GDGJ 第 {} 曲 {} 遍", cmd.track, cmd.times)
+            },
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = send_action(Some(&device_id), action, &values, &pairs, Some(ctx)).await;
+            });
+        }
+        return;
+    }
     // 先记账后执行：原文一律进下发记录，命中关键词才真的下发。
     let Some(action) = resolve_trigger(cfg.feishu_enabled, &cfg.trigger_app_ids, app_id, &text) else {
         log_recv(&text, "", "未匹配", "消息里没有指令词，未下发");
@@ -1445,6 +1521,67 @@ impl WorkModule for LightModule {
         send_action(device_id, &action, &values, &pairs, None)
             .await
             .map_err(ModuleError::Network)
+    }
+}
+
+#[cfg(test)]
+mod gdgj_tests {
+    use super::{gdgj_action, parse_gdgj, GdgjCmd};
+
+    #[test]
+    fn parses_the_documented_form() {
+        // GDGJ-曲目-次数
+        assert_eq!(
+            parse_gdgj("GDGJ-1-3"),
+            Some(GdgjCmd { folder: 1, track: 1, times: 3 })
+        );
+        // 大小写、全角横杠、空格、@ 前缀都能认
+        assert_eq!(
+            parse_gdgj("@_user_1 gdgj_1_3"),
+            Some(GdgjCmd { folder: 1, track: 1, times: 3 })
+        );
+        assert_eq!(
+            parse_gdgj("GDGJ 12－5"),
+            Some(GdgjCmd { folder: 1, track: 12, times: 5 })
+        );
+        // 三段：GDGJ-文件夹-曲目-次数
+        assert_eq!(
+            parse_gdgj("GDGJ-2-7-2"),
+            Some(GdgjCmd { folder: 2, track: 7, times: 2 })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert_eq!(parse_gdgj("没有指令"), None);
+        assert_eq!(parse_gdgj("GDGJ"), None);            // 缺参数
+        assert_eq!(parse_gdgj("GDGJ-1"), None);          // 只有曲目
+        assert_eq!(parse_gdgj("GDGJ-0-3"), None);        // 曲目从 1 开始
+        assert_eq!(parse_gdgj("GDGJ-1-0"), None);        // 次数至少 1
+        assert_eq!(parse_gdgj("GDGJ-1-31"), None);       // 次数上限 30
+        assert_eq!(parse_gdgj("GDGJ-3001-1"), None);     // 曲目上限 3000
+    }
+
+    #[test]
+    fn maps_to_device_commands() {
+        let one = GdgjCmd { folder: 1, track: 1, times: 1 };
+        assert_eq!(gdgj_action(&one).unwrap(), ("play_track", String::new()));
+
+        let three = GdgjCmd { folder: 1, track: 1, times: 3 };
+        assert_eq!(
+            gdgj_action(&three).unwrap(),
+            ("combo_play", "01-01,01-01,01-01".to_string())
+        );
+
+        let folder = GdgjCmd { folder: 2, track: 7, times: 2 };
+        assert_eq!(
+            gdgj_action(&folder).unwrap(),
+            ("combo_play", "02-07,02-07".to_string())
+        );
+
+        // 多遍走组合播放，曲目号受 255 限制
+        let big = GdgjCmd { folder: 1, track: 300, times: 2 };
+        assert!(gdgj_action(&big).is_err());
     }
 }
 

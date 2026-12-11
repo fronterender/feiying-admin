@@ -9,13 +9,15 @@ edition = "2021"
 # 不给参数（或用 scripts/pack.sh）默认全量。
 [features]
 default = ["all-modules"]
-all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs"]
+all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman"]
 light = []
 blessing = []
 audit_app = []
 file_view = []
 ai_usage = []
 logs = []
+# 理文提单：LM 账号自动登录理文行政办公系统 + 对外 MCP 服务
+liman = []
 # 占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 stubs = []
 # 把 frontend/ 编进二进制：产出单个可执行文件，Windows 上就是单个 exe。

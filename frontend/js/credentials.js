@@ -526,14 +526,29 @@ function credWsStartPoll() {
   }, 3000);
 }
 
-async function credWsConnect(id) {
+async function credWsConnect(id, force) {
   const c = credAll().find((x) => x.id === id);
   if (!c) return;
   if (!credHasSecret(id)) { toast("这条凭证还没保存密钥，请先填写密钥再连接"); return; }
   const r = await apiPost("/api/ws/connect", {
-    appId: c.appId, name: c.name || "", credId: c.id,
+    appId: c.appId, name: c.name || "", credId: c.id, force: !!force,
   });
-  if (!r || !r.success) { toast((r && r.message) || "连接失败"); return; }
+  if (!r || !r.success) {
+    const msg = (r && r.message) || "连接失败";
+    // 飞书侧还有实例占着这条凭证：先让用户去那边断开，确需接管再确认一次
+    if (!force && msg.indexOf("强制连接") >= 0) {
+      const text = msg.replace(/；确需接管可点「强制连接」$/, "");
+      openModal("该凭证已有连接在线", `
+        <div style="font-size:13px;line-height:1.8;color:#1f2329;">${escapeHtml(text)}</div>
+        <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;">
+          <button class="btn btn-light" onclick="closeModal()">知道了</button>
+          <button class="btn btn-primary" onclick="closeModal();credWsConnect('${escapeHtml(id)}', true)">强制连接</button>
+        </div>`);
+      return;
+    }
+    toast(msg, 4000);
+    return;
+  }
   toast("正在建立飞书长连接…");
   setTimeout(() => credWsRefresh(true), 800);
 }

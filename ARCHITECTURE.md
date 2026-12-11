@@ -1093,4 +1093,80 @@ Rust 侧跨平台，Windows 上装好 Rust（MSVC 工具链）后直接 `cargo b
 
 消息触发卡片带出所选凭证的连接状态：勾了但一个都没连上时提示「这些凭证还没连接，去「凭证管理」点「连接」，消息才会进来」；多选面板每行右侧标「已连接 / 未连接」。
 
+## 模块：理文提单（模块 `liman`）
 
+定位：把「登录理文行政办公系统」这一步交给平台，AI 拿到会话后自动填写行政申请单。模块自带一个 MCP 服务，平台既是页面也是 MCP server。
+
+**两件事，两个入口**
+
+| 入口 | 用途 |
+| --- | --- |
+| `POST /api/modules/liman/run` | 页面用。传 `url` / `account` / `password` / `org_code`，跑一遍登录并返回过程。 |
+| `POST /api/liman/mcp` | AI 用。JSON-RPC 2.0，`initialize` / `tools/list` / `tools/call`，工具名 `liman_login`。 |
+
+`/api/liman/mcp` 的 `tools/call` 返回标准 MCP 结构 `{content:[{type:"text",text:"<结果 JSON>"}], isError}`，登录失败时 `isError=true` 但仍是 200，避免 MCP 客户端把业务失败当协议错误。
+
+**登录方式为什么不写死接口**
+
+理文登录页的提交逻辑在外部 `js/login.min.js` 里，看不到固定 POST 端点。所以流程是「拉登录页 → 读表单」：
+
+1. `GET url`，取回 HTML；不是 HTML（比如直接给了接口地址）就退化为对同一地址 POST。
+2. 用字符串扫描找出第一个 `<form>` 的 `action`，相对路径按页面 URL 解析成绝对地址；`action` 为空或 `#` 时退回页面 URL 本身。
+3. 扫描所有 `<input>` 的 `name` / `type` / `value`：`type=hidden` 的字段（csrf / token）原样带回；再覆盖写入 `username`、`password`，页面有 `orgCode` 才写组织编码，有 `loginMethod` 才写登录方式。
+4. 提交 `application/x-www-form-urlencoded`，带 `Referer` 和已收到的 cookie；响应 `Set-Cookie` 手工解析累积成 `Cookie` 头（`reqwest` 没开 `cookies` feature）。
+5. 判成功：状态码 < 400、响应里没有再出现 `password` 输入框（没被踢回登录页）、没有 `"success":false`。
+
+登录方式固定为 **LM 账号**：`loginMethod=false`（`true` 是域账号）。密码不回显，结果里只给长度/掩码。
+
+**示例登录页**
+
+真实系统还没接进来，所以模块自带一页结构一致的示例页（`GET /api/modules/liman/demo/login.html`，提交到 `POST /api/modules/liman/demo/login`），字段名与理文一致：`username` / `password` / `orgCode` / `loginMethod`。页面上的「打开示例登录页」和默认填入的地址都指向它，用于端到端验证「自动填入账号密码 → 提交 → 判定成功」这条链路；正式接入时把地址换成真实登录页即可，解析与提交代码不用改。
+
+**MCP 工具签名**
+
+```
+liman_login(url, account, password, org_code?, login_method?)   # login_method: lm(默认) | domain
+```
+
+**开通与裁剪**
+
+`liman` 已进 `AppConfig::default().enabled_modules`（模块广场默认可见），并加进 `Cargo.toml` 的 `liman` feature、`all-modules`、`scripts/pack.ps1` / `pack.sh` 的模块清单与 GitHub Actions 的 `$allowed`。打包：`.\scripts\pack.ps1 liman` 或 `light,liman`。
+
+### 专属模块与专属图标
+
+`liman` 是第一个按「专属模块」呈现的模块：卡片用 LM 字标图标（`ICONS.liman`）、青绿品牌色（`icon_bg: teal`）、标题旁多一个「专属」标，卡片左侧一条青绿→蓝的竖条；模块页顶部是一条品牌头（理文行政办公系统 / Lee & Man Office Suite）。
+
+前端只需在 `frontend/js/square.js` 的 `SOLE_MODULES` 里加一行就多一个专属模块，样式类 `.m-card.sole` / `.badge.sole` 在 `frontend/css/square.css`。图标在 `frontend/js/config.js` 的 `ICONS` 里按名字加 SVG，后端 `meta.icon` 写这个名字即可。
+
+## 设备指令 GDGJ（群消息 → 播报）
+
+群里发一条 `GDGJ-曲目-次数`，机器人就往设备下发对应播报，例如 `GDGJ-1-3` = 第 1 首播 3 遍。
+
+**解析**（`light::parse_gdgj`）：大小写不敏感，分隔符接受 `-` `_` `／` 空格与中文标点，`@机器人` 前缀不影响；取 GDGJ 之后的前 2 或 3 个数字。
+
+| 写法 | 含义 |
+| --- | --- |
+| `GDGJ-1-3` | 第 1 首，播 3 遍（文件夹按 01） |
+| `GDGJ-1-1` | 第 1 首，播 1 遍 |
+| `GDGJ-2-7-2` | 02 文件夹第 7 首，播 2 遍 |
+
+**下发**（`light::gdgj_action`）：
+
+- 次数 = 1 → 发「指定曲目」`03 DH DL`，按物理顺序播一遍，不受文件夹限制；
+- 次数 ≥ 2 → 展开成「组合播放」`21`，段列表 = 同一曲重复 N 次（`01-01,01-01,01-01`），一帧搞定，设备按列表连播 N 遍后自动停，不是三条独立指令（那条路会互相覆盖）；
+- 次数上限 30（组合播放最多 30 段），多遍时曲目号上限 255（组合播放段里曲目是 1 字节）。
+
+`GDGJ` 优先级高于关键词：文本里出现 GDGJ 就不再走「爆闪/慢闪/常亮/熄灭」那套匹配。解析失败、无设备、参数不支持都会写进下发记录（`未匹配 / 格式不对 / 无设备 / 参数不支持`），不会被静默丢掉。
+
+实测（假设备）：`GDGJ-1-3` → `7E FF 09 21 01 01 01 01 01 01 FE D1 EF`；`GDGJ-1-1` → `7E FF 06 03 00 00 01 FE F7 EF`。
+
+### 指令面板：用「曲目」输入指令（v4.17）
+
+页面上的指令分组从「灯光 / 播放 / 指定内容 / 设置 / 查询」精简为「灯光 / 曲目 / 设置 / 查询」。
+
+- 「播放」12 条与「指定内容」6 条不再出现在面板上，批量下拉也一并过滤（`a.group !== "play" && a.group !== "media"`）；
+- 新增「曲目」区：一个输入框 + 「下发」，填 `GDGJ-1-3` 这种指令直接发到当前设备，输入框下有一行格式提示；
+- 走新接口 `POST /api/modules/light/gdgj`，body `{device_id?, text:"GDGJ-1-3"}`，内部复用 `parse_gdgj` + `gdgj_action`，和群消息触发同一条逻辑；
+- 协议层没删：`ACTIONS` 里 37 条指令仍在，`/api/modules/light/cmd` 仍可直接发 `play / play_track / combo_play` 等，只是页面不再摆出来。
+
+实测：`GDGJ-1-3` → `7EFF0921010101010101FED1EF`、`GDGJ-1-1` → `7EFF0603000001FEF7EF`、`GDGJ-2-7-2` → `7EFF072102070207FEC7EF`；`GDGJ-0-5` 被拦下并提示「指令格式不对，写成 GDGJ-曲目-次数」。

@@ -11,6 +11,7 @@
 #
 # 可用模块名（也等于 Cargo feature 名）：
 #   light      飞书灯控
+#   liman      理文提单（LM 账号登录 + 自带 MCP 服务）
 #   blessing   祝福卡片
 #   audit_app  应用审计
 #   file_view  文件查看
@@ -35,9 +36,10 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$AllModules = @("light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs")
+$AllModules = @("light", "liman", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs")
 $Zh = @{
     "light"     = "飞书灯控"
+    "liman"     = "理文提单"
     "blessing"  = "祝福卡片"
     "audit_app" = "应用审计"
     "file_view" = "文件查看"

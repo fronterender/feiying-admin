@@ -1,12 +1,36 @@
 name: Build Windows EXE
 
-# 产物形态：exe + frontend 目录（不内嵌前端），改界面直接改 frontend 里的文件，刷新即生效。
-# 需要单文件 exe 时，把构建命令的 features 加上 embed-frontend，并删掉拷 frontend 那一步。
+# =====================================================================
+#  ★ 想打哪个模块，只改下面 env 里的 MODULE 这一行，其他地方都不用动
+#
+#    单个模块：light
+#    多个模块：light,blessing        （逗号分隔，不要空格）
+#    全量    ：all
+#
+#    可选模块名（等于 Cargo feature 名）：
+#      light       飞书灯控
+#      liman       理文提单
+#      blessing    祝福卡片
+#      audit_app   应用审计
+#      file_view   文件查看
+#      ai_usage    AI 用量
+#      logs        日志检索
+#      stubs       占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
+#      all         全量（上面七个）
+#
+#    产物：dist/platform-<模块标记>\（platform.exe + frontend\）+ 同名 zip
+#          模块标记：light → light；light,blessing → light-blessing；all → full
+# =====================================================================
+
 on:
   push:
     branches: [ master, main ]
     tags: [ "v*" ]
   workflow_dispatch:
+
+env:
+  # ★★★ 改这一行就行 ★★★
+  MODULE: light
 
 jobs:
   build-windows:
@@ -27,19 +51,39 @@ jobs:
           workspaces: ". -> target"
 
       # 静态链接 C 运行时（+crt-static）由仓库里的 .cargo/config.toml 提供，
-      # 这里不要再设 RUSTFLAGS：环境变量的优先级高于 config，一旦设置会覆盖掉 config 里的配置，
-      # 而且会作用到所有 crate，出问题时很难定位。
-      - name: 4. 编译（release）
-        run: cargo build --release --no-default-features --features light
+      # 这里不要再设 RUSTFLAGS：环境变量优先级更高，会覆盖掉 config 里的配置。
+      - name: 4. 校验模块并编译（release）
+        shell: pwsh
+        run: |
+          $allowed = @('all','light','liman','blessing','audit_app','file_view','ai_usage','logs','stubs')
+          $mods = $env:MODULE -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+          if (-not $mods) { throw "MODULE 是空的，填一个模块名，例如 light" }
 
-      # 全量模块改成：cargo build --release          （默认 features = all-modules）
-      # 单文件 exe 改成：cargo build --release --no-default-features --features light,embed-frontend
+          $bad = @($mods | Where-Object { $allowed -notcontains $_ })
+          if ($bad.Count -gt 0) {
+            throw "未知模块：$($bad -join ', ')。可选：$($allowed -join ', ')"
+          }
+
+          # 产物标记：all → full，其余用模块名连起来
+          $tag = if ($mods -contains 'all') { 'full' } else { $mods -join '-' }
+          "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "构建模块：$($mods -join ', ')  产物标记：$tag"
+
+          $feat = ($mods | Where-Object { $_ -ne 'all' }) -join ','
+
+          if ($mods -contains 'all') {
+            # all = Cargo 的默认 features（all-modules），不需要 --no-default-features
+            cargo build --release
+          } else {
+            cargo build --release --no-default-features --features $feat
+          }
+          if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（exit $LASTEXITCODE）" }
 
       - name: 5. 组装发布目录并压缩
         shell: pwsh
         run: |
-          $out = "dist/platform-light"
-          if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+          if (Test-Path dist) { Remove-Item dist -Recurse -Force }
+          $out = "dist/platform-$env:TAG"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
 
           if (-not (Test-Path "target/release/platform.exe")) {
@@ -49,20 +93,21 @@ jobs:
           # 前端整目录必须和 exe 同级：exe 是按自己所在目录找 frontend/ 的，缺了就是白屏
           Copy-Item "frontend" "$out/frontend" -Recurse -Force
 
-          Compress-Archive -Path "$out/*" -DestinationPath "platform-light-windows-x64.zip" -Force
+          $zip = "platform-$env:TAG-windows-x64.zip"
+          Compress-Archive -Path "$out/*" -DestinationPath $zip -Force
 
           Write-Host "== 产物清单 =="
           Get-ChildItem $out -Recurse -File |
             Select-Object @{n='File';e={$_.FullName.Replace((Get-Location).Path + '\', '')}}, @{n='KB';e={[math]::Round($_.Length/1KB,1)}} |
             Format-Table -AutoSize
           Write-Host ("exe 大小: {0:N1} MB" -f ((Get-Item "$out/platform.exe").Length/1MB))
-          Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item "platform-light-windows-x64.zip").Length/1MB))
+          Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item $zip).Length/1MB))
 
       - name: 6. 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: platform-light-windows-x64
+          name: platform-windows-x64
           path: |
-            dist/platform-light/**
-            platform-light-windows-x64.zip
+            dist/platform-*/**
+            platform-*-windows-x64.zip
           if-no-files-found: error

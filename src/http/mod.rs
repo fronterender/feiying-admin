@@ -85,6 +85,7 @@ pub fn router(state: AppState) -> Router {
     let api = audit_app_routes(api);
     let api = blessing_routes(api);
     let api = light_routes(api);
+    let api = liman_routes(api);
     let api = api.with_state(state);
 
     // 前后端分离：允许本机任意来源（独立端口 / file://）直接调用接口。
@@ -168,6 +169,27 @@ fn blessing_routes(r: Router<AppState>) -> Router<AppState> {
     r
 }
 
+#[cfg(feature = "liman")]
+fn liman_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route(
+        "/api/liman/mcp",
+        post(crate::modules::liman::mcp),
+    )
+    .route(
+        "/api/modules/liman/demo/login.html",
+        get(crate::modules::liman::demo_page),
+    )
+    .route(
+        "/api/modules/liman/demo/login",
+        post(crate::modules::liman::demo_login),
+    )
+}
+
+#[cfg(not(feature = "liman"))]
+fn liman_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+
 #[cfg(feature = "light")]
 fn light_routes(r: Router<AppState>) -> Router<AppState> {
     r.route(
@@ -190,6 +212,7 @@ fn light_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/light/device/disconnect",
         post(module::light_device_disconnect),
     )
+    .route("/api/modules/light/gdgj", post(module::light_gdgj))
     .route("/api/modules/light/batch", post(module::light_batch))
     .route("/api/modules/light/scan", post(module::light_scan))
 }

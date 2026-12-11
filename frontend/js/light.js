@@ -319,7 +319,7 @@ function ltRenderTrigger() {
   } else if (gone) {
     msg = `${gone} 个凭证已被删除，重新勾选`;
   } else if (!picked) {
-    msg = "勾选凭证后点启用，这些机器人收到消息都会下发指令";
+    msg = "勾选凭证后点启用；指令写 GDGJ-曲目-次数（如 GDGJ-1-3 表示第 1 曲播 3 遍）";
   } else if (!ok) {
     msg = "勾的凭证都没有 App Secret（TAT / UAT 收不到消息），去「凭证管理」加应用凭证";
   } else if (!ids.some((id) => (LT.trigger.ws || {})[id] === "connected")) {
@@ -327,7 +327,7 @@ function ltRenderTrigger() {
   } else if (!LT.trigger.hasDevice) {
     msg = "还没有设备，先在上面添加报警灯，否则消息来了无处下发";
   } else if (LT.trigger.enabled) {
-    msg = "群里发「爆闪」「慢闪」「常亮」「熄灭」，机器人自动下发到设备";
+    msg = "群里发「GDGJ-1-3」（曲目 1 播 3 遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
   } else {
     msg = "点「启用」后开始监听这些机器人的消息";
   }
@@ -520,9 +520,8 @@ async function ltToggleConn(id) {
 
 const LT_GROUPS = [
   ["light", "灯光"],
-  ["play", "播放"],
-  ["media", "指定内容"],
-  ["setting", "设置"],
+  ["gdgj", "曲目"],
+  ["setting", "音量"],
   ["query", "查询"],
 ];
 
@@ -534,7 +533,22 @@ function ltRenderCmds() {
     return;
   }
   box.innerHTML = LT_GROUPS.map(([group, title]) => {
-    const list = LT.actions.filter((a) => a.group === group);
+    if (group === "gdgj") {
+      return `<div class="lt-sec">
+        <div class="lt-sec-title">曲目</div>
+        <div class="lt-grid">
+          <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目-次数，例如 GDGJ-1-3 表示第 1 曲播 3 遍">
+            <span class="lt-pname">指令</span>
+            <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-1-3" />
+            <button class="lt-pgo" onclick="ltGdgj(this)">下发</button>
+          </div>
+        </div>
+        <div class="lt-cmd-hint">第 2 段是曲目号，第 3 段是播报遍数（1-30）；要指定文件夹写 GDGJ-文件夹-曲目-次数</div>
+      </div>`;
+    }
+    // 波特率、机号属于现场施工设置，不在面板上暴露
+    const HIDDEN = ["set_baud", "set_addr"];
+    const list = LT.actions.filter((a) => a.group === group && !HIDDEN.includes(a.key));
     if (!list.length) return "";
     return `<div class="lt-sec">
       <div class="lt-sec-title">${title}</div>
@@ -582,6 +596,60 @@ function ltCmdNode(a) {
   }
 
   return `<button class="lt-btn" title="${escapeHtml(a.desc)}" onclick="ltCmd('${key}', this)">${name}</button>`;
+}
+
+/** 「曲目」区：把 GDGJ-曲目-次数 直接下发到当前设备。 */
+async function ltGdgj(btn) {
+  const d = ltCur();
+  if (!d) {
+    toast("先添加一台设备");
+    return;
+  }
+  if (!d.connected) {
+    toast(`${d.name} 还没连接，先在设备列表点「连接」`, 3500);
+    return;
+  }
+  const el = document.getElementById("ltp-gdgj");
+  const text = el ? String(el.value || "").trim() : "";
+  if (!text) {
+    toast("先写指令，例如 GDGJ-1-3");
+    return;
+  }
+  if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
+  if (LT.busy) {
+    toast("上一条指令还在下发，稍等", 1500);
+    return;
+  }
+
+  LT.busy = true;
+  LT.busyAt = Date.now();
+  if (btn) btn.classList.add("disabled");
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/gdgj", { device_id: d.id, text });
+  } catch (e) {
+    LT.busy = false;
+    if (btn) btn.classList.remove("disabled");
+    toast("下发失败：本地服务未响应");
+    return;
+  }
+  LT.busy = false;
+  if (btn) btn.classList.remove("disabled");
+
+  if (!res || !res.success) {
+    toast((res && res.message) || "下发失败", 4000);
+    ltRefreshLogs();
+    return;
+  }
+  const r = res.data || {};
+  if (r.ok === false) {
+    toast(r.error || "下发失败", 4000);
+    ltRefreshLogs();
+    return;
+  }
+  const name = r.name || "曲目";
+  toast(`${text} → ${name}${r.frame ? " " + r.frame : ""}`, 2600);
+  ltRefreshLogs();
 }
 
 async function ltCmd(key, btn) {
@@ -701,7 +769,13 @@ function ltRenderBatch() {
   const sel = document.getElementById("lt-batch-act");
   if (sel) {
     const keep = sel.value;
-    const list = LT.actions.filter((a) => (!a.params || !a.params.length) && a.key !== "combo_play");
+    const list = LT.actions.filter(
+      (a) =>
+        (!a.params || !a.params.length) &&
+        a.key !== "combo_play" &&
+        a.group !== "play" &&
+        a.group !== "media"
+    );
     sel.innerHTML = list.map((a) => `<option value="${escapeHtml(a.key)}">${escapeHtml(a.name)}</option>`).join("");
     if (keep && list.some((a) => a.key === keep)) sel.value = keep;
   }

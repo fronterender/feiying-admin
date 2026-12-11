@@ -13,6 +13,8 @@ use super::blessing::BlessingModule;
 use super::file_view::FileViewModule;
 #[cfg(feature = "light")]
 use super::light::LightModule;
+#[cfg(feature = "liman")]
+use super::liman::LimanModule;
 #[cfg(feature = "logs")]
 use super::logs::LogModule;
 #[cfg(feature = "stubs")]
@@ -47,6 +49,10 @@ impl Registry {
         // 真实接入：飞书灯控（默认已开通）
         #[cfg(feature = "light")]
         modules.push(Box::new(LightModule::new()));
+
+        // 真实接入：理文提单（LM 账号自动登录 + MCP 服务）
+        #[cfg(feature = "liman")]
+        modules.push(Box::new(LimanModule::new()));
 
         // 占位：可开通模块
         #[cfg(feature = "stubs")]

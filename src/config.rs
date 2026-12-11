@@ -39,6 +39,7 @@ impl Default for AppConfig {
                 "log".to_string(),
                 "ai_usage".to_string(),
                 "light".to_string(),
+                "liman".to_string(),
             ],
             ai: AiConfig::default(),
         }

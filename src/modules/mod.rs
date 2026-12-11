@@ -4,6 +4,8 @@ pub mod audit_app;
 pub mod blessing;
 pub mod file_view;
 pub mod light;
+#[cfg(feature = "liman")]
+pub mod liman;
 pub mod logs;
 pub mod registry;
 pub mod stub;

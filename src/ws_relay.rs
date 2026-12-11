@@ -175,13 +175,38 @@ fn header_of<'a>(f: &'a Frame, key: &str) -> Option<&'a str> {
 // ---------------- 事件留痕 ----------------
 
 /// 事件留痕目录：程序同级 `data/`。
-pub fn event_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join(".data");
+/// 数据根目录。`PLATFORM_DATA` 可覆盖；开发态（exe 在 `target/debug|release` 下）
+/// 落到项目根，避免 `cargo clean` / 删 `target/` 把凭证、规则、台账一起删掉；
+/// 发行版仍是 exe 同级目录。
+pub fn data_root() -> PathBuf {
+    if let Ok(p) = std::env::var("PLATFORM_DATA") {
+        let t = p.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
         }
     }
-    PathBuf::from(".data")
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let profile = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let under_target = (profile == "debug" || profile == "release")
+                && dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    == Some("target");
+            if under_target {
+                if let Some(root) = dir.parent().and_then(|p| p.parent()) {
+                    return root.to_path_buf();
+                }
+            }
+            return dir.to_path_buf();
+        }
+    }
+    PathBuf::from(".")
+}
+
+pub fn event_dir() -> PathBuf {
+    data_root().join(".data")
 }
 
 /// 最近见过的事件 event_id：飞书未收到 ack 会原样重推，重推的直接丢掉，避免日志与队列出现重复条目。
@@ -525,7 +550,15 @@ where
     }
 }
 
+fn last_closed() -> &'static Mutex<HashMap<String, i64>> {
+    static C: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub fn disconnect_app(app_id: &str) {
+    if let Ok(mut m) = last_closed().lock() {
+        m.insert(app_id.to_string(), chrono::Utc::now().timestamp());
+    }
     if let Ok(mut m) = conns().lock() {
         if let Some(c) = m.remove(app_id) {
             c.stop.store(true, Ordering::SeqCst);
@@ -557,6 +590,9 @@ pub struct ConnectReq {
     pub name: String,
     #[serde(default, rename = "credId")]
     pub cred_id: String,
+    /// 目标凭证在飞书侧已有实例在线时，是否强行接管（前端二次确认后才传 true）
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Deserialize)]
@@ -586,6 +622,26 @@ pub async fn connect(Json(req): Json<ConnectReq>) -> Json<ApiResponse<Value>> {
             let st = c.live.lock().map(|l| l.state.clone()).unwrap_or_default();
             if st == "connected" {
                 return ApiResponse::ok(json!({ "appId": app_id, "state": st }));
+            }
+        }
+    }
+    // 同一凭证同时只允许一条长连接：本机已在连就直接返回；本机没有但飞书侧还有实例在线，
+    // 说明别的设备（或别的程序）正占着这条凭证，先让它断开，不抢也不顶。
+    if !req.force {
+        let just_closed = last_closed()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&app_id).copied())
+            .map(|ts| chrono::Utc::now().timestamp() - ts < 20)
+            .unwrap_or(false);
+        if !just_closed {
+            let client = reqwest::Client::new();
+            if let Some(n) = online_instances_with(&client, &app_id, &secret).await {
+                if n >= 1 {
+                    return ApiResponse::fail(format!(
+                        "这个凭证已经有 {n} 个长连接在线（可能在另一台设备或另一个程序上）。先到那边断开，再在这里连接；确需接管可点「强制连接」"
+                    ));
+                }
             }
         }
     }
@@ -624,8 +680,13 @@ pub async fn connect(Json(req): Json<ConnectReq>) -> Json<ApiResponse<Value>> {
 /// 飞书侧某个应用当前的长连接在线实例数（`GET /open-apis/event/v1/connection`）。
 async fn online_instances(client: &reqwest::Client, app_id: &str) -> Option<i64> {
     let secret = crate::credentials::secret_for(app_id)?;
+    online_instances_with(client, app_id, &secret).await
+}
+
+/// 调用方已拿到密钥时用这个：连接前检查不依赖本机存储。
+async fn online_instances_with(client: &reqwest::Client, app_id: &str, secret: &str) -> Option<i64> {
     let base = api_base();
-    let tok = crate::token_cache::tenant_token(client, app_id, &secret, &base)
+    let tok = crate::token_cache::tenant_token(client, app_id, secret, &base)
         .await
         .ok()?
         .token;

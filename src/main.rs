@@ -48,9 +48,40 @@ fn migrate_legacy_dirs() {
     }
 }
 
+/// 数据目录从 exe 同级迁到项目根时，把旧文件复制过去（只补缺，不覆盖、不删除）。
+fn migrate_to_data_root() {
+    let Some(base) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    else {
+        return;
+    };
+    let root = crate::ws_relay::data_root();
+    if root == base {
+        return;
+    }
+    for name in [".data", ".platform_data"] {
+        let old = base.join(name);
+        let new = root.join(name);
+        if !old.is_dir() {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(&new);
+        if let Ok(rd) = std::fs::read_dir(&old) {
+            for entry in rd.flatten() {
+                let target = new.join(entry.file_name());
+                if !target.exists() {
+                    let _ = std::fs::copy(entry.path(), &target);
+                }
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     migrate_legacy_dirs();
+    migrate_to_data_root();
     let state = AppState::new(AppConfig::default());
 
     // 监听地址：默认所有服务都绑 0.0.0.0，局域网 / 其他机器可直接访问；

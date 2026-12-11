@@ -1,0 +1,686 @@
+//! 理文提单：以 LM 账号自动登录理文行政办公系统，为「自动填写行政申请单」准备会话。
+//!
+//! 模块对外提供两件事：
+//!
+//! 1. 模块页面（`POST /api/modules/liman/run`）：传入登录地址 + 账号 + 密码，
+//!    自动打开登录页、解析表单、按 LM 账号方式提交，返回每一步的过程与会话 cookie。
+//! 2. MCP 服务（`POST /api/liman/mcp`，JSON-RPC 2.0）：暴露 `liman_login` 工具，
+//!    参数 url / account / password / org_code / login_method，AI 侧可直接调用完成登录。
+//!
+//! 登录不写死接口：先拉登录页，读 `<form action>` 与 input 的 name/value，
+//! 字段名按理文 EAF 框架的固定命名对齐（username / password / orgCode / loginMethod），
+//! 提交地址取 form action（相对路径按页面 URL 解析）。页面里的隐藏字段（csrf/token）原样带回。
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use axum::response::Html;
+use axum::{extract::Form, Json};
+use serde_json::{json, Value};
+
+use super::{FieldSpec, FieldType, ModuleContext, ModuleError, ModuleMeta, WorkModule};
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+pub struct LimanModule;
+
+impl LimanModule {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl WorkModule for LimanModule {
+    fn meta(&self) -> ModuleMeta {
+        ModuleMeta {
+            key: "liman".into(),
+            title: "理文提单".into(),
+            description: "以 LM 账号自动登录理文行政办公系统，拿到会话后自动填写行政申请单。模块自带 MCP 服务，AI 可直接调用。".into(),
+            icon: "liman".into(),
+            version: "0.1.0".into(),
+            inputs: vec![
+                FieldSpec {
+                    key: "url".into(),
+                    label: "登录地址".into(),
+                    field_type: FieldType::Text,
+                    required: true,
+                    placeholder: Some("https://lmofsuat.leemanpaper.com/main/login.html".into()),
+                    default: None,
+                },
+                FieldSpec {
+                    key: "account".into(),
+                    label: "LM 账号".into(),
+                    field_type: FieldType::Text,
+                    required: true,
+                    placeholder: Some("LM 账号（不是域账号）".into()),
+                    default: None,
+                },
+                FieldSpec {
+                    key: "password".into(),
+                    label: "密码".into(),
+                    field_type: FieldType::Password,
+                    required: true,
+                    placeholder: Some("登录密码，只在内存里过一遍".into()),
+                    default: None,
+                },
+                FieldSpec {
+                    key: "org_code".into(),
+                    label: "组织编码".into(),
+                    field_type: FieldType::Text,
+                    required: false,
+                    placeholder: Some("页面要求选公司时填".into()),
+                    default: None,
+                },
+            ],
+            has_demo: false,
+            subtitle: Some("Lee & Man Form".into()),
+            category: Some("办公自动化".into()),
+            icon_bg: Some("teal".into()),
+            meta_left: Some("MCP 已就绪".into()),
+            meta_right: Some("LM 账号登录".into()),
+            status_dot: Some(true),
+        }
+    }
+
+    async fn run(&self, input: Value, ctx: &ModuleContext) -> Result<Value, ModuleError> {
+        let s = |k: &str| {
+            input
+                .get(k)
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        let req = LoginReq {
+            url: s("url"),
+            account: s("account"),
+            password: input
+                .get("password")
+                .and_then(|x| x.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            org_code: s("org_code"),
+            login_method: {
+                let m = s("login_method");
+                if m.is_empty() { "lm".to_string() } else { m }
+            },
+        };
+        if req.url.is_empty() || req.account.is_empty() || req.password.is_empty() {
+            return Err(ModuleError::InvalidInput(
+                "登录地址、LM 账号、密码都不能为空".into(),
+            ));
+        }
+        Ok(login(&ctx.http, req).await)
+    }
+}
+
+// ---------------------------------------------------------------- 登录流程
+
+pub struct LoginReq {
+    pub url: String,
+    pub account: String,
+    pub password: String,
+    pub org_code: String,
+    /// `lm`（默认，LM 账号）或 `domain`（域账号）
+    pub login_method: String,
+}
+
+/// 走一遍真实登录：打开登录页 → 解析表单 → 提交 → 判定结果。
+/// 失败也返回结构化结果，前端能看到卡在哪一步。
+pub async fn login(http: &reqwest::Client, req: LoginReq) -> Value {
+    let t0 = Instant::now();
+    let mut steps: Vec<Value> = Vec::new();
+    let mut cookies: Vec<(String, String)> = Vec::new();
+    let page_url = normalize_url(&req.url);
+
+    let res = match http
+        .get(&page_url)
+        .header("User-Agent", UA)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "message": format!("打开登录页失败：{e}"),
+                "steps": steps,
+                "elapsedMs": now_ms(t0),
+            })
+        }
+    };
+    let status = res.status().as_u16();
+    let page_final = res.url().to_string();
+    let ctype = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    merge_cookies(&mut cookies, &res);
+    let html = res.text().await.unwrap_or_default();
+
+    let looks_html = ctype.contains("html") || html.to_ascii_lowercase().contains("<form");
+    steps.push(json!({
+        "step": "打开登录页",
+        "url": page_url,
+        "status": status,
+        "contentType": ctype,
+        "ms": now_ms(t0),
+    }));
+
+    // 找到真正要提交的地址：优先 form action，没有就用页面 URL 本身
+    let fields = if looks_html { input_fields(&html) } else { Vec::new() };
+    let submit_url = if looks_html {
+        let form = first_tag(&html, "form").unwrap_or("");
+        let action = attr(form, "action").unwrap_or_default();
+        let action = action.trim().to_string();
+        if action.is_empty() || action == "#" {
+            page_final.clone()
+        } else {
+            join_url(&page_final, &action)
+        }
+    } else {
+        page_final.clone()
+    };
+    if looks_html {
+        steps.push(json!({
+            "step": "解析表单",
+            "submitUrl": submit_url,
+            "fields": fields.iter().map(|(n, _, _)| n.clone()).collect::<Vec<_>>(),
+            "ms": now_ms(t0),
+        }));
+    }
+
+    let has = |name: &str| fields.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name));
+
+    // 提交参数：页面隐藏字段原样带回，再覆盖登录凭据
+    let mut form: Vec<(String, String)> = Vec::new();
+    for (n, t, v) in &fields {
+        let is_hidden = t
+            .as_deref()
+            .map(|x| x.eq_ignore_ascii_case("hidden"))
+            .unwrap_or(false);
+        if is_hidden && !n.is_empty() {
+            form.push((n.clone(), v.clone().unwrap_or_default()));
+        }
+    }
+    form.push(("username".into(), req.account.clone()));
+    form.push(("password".into(), req.password.clone()));
+    if has("orgCode") && !req.org_code.trim().is_empty() {
+        form.push(("orgCode".into(), req.org_code.trim().to_string()));
+    }
+    if has("loginMethod") {
+        let v = if req.login_method.eq_ignore_ascii_case("domain") {
+            "true"
+        } else {
+            "false"
+        };
+        form.push(("loginMethod".into(), v.to_string()));
+    }
+
+    let mut builder = http
+        .post(&submit_url)
+        .header("User-Agent", UA)
+        .header("Referer", &page_final)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .form(&form);
+    let cookie_hdr = cookie_header(&cookies);
+    if !cookie_hdr.is_empty() {
+        builder = builder.header("Cookie", cookie_hdr);
+    }
+    let res2 = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "ok": false,
+                "submitUrl": submit_url,
+                "message": format!("提交登录失败：{e}"),
+                "steps": steps,
+                "elapsedMs": now_ms(t0),
+            })
+        }
+    };
+
+    let status2 = res2.status().as_u16();
+    let final_url = res2.url().to_string();
+    merge_cookies(&mut cookies, &res2);
+    let body2 = res2.text().await.unwrap_or_default();
+    let lower = body2.to_ascii_lowercase();
+
+    // 判成功：状态码正常、没有再回登录页（页面里还有 password 输入框）、没有显式 success=false
+    let back_to_login = (body2.contains("<form") || lower.contains("<form"))
+        && (lower.contains("name=\"password\"") || lower.contains("name='password'"));
+    let explicit_fail = lower.contains("\"success\":false") || lower.contains("\"success\": false");
+    let ok = status2 < 400 && !back_to_login && !explicit_fail;
+
+    steps.push(json!({
+        "step": "提交登录",
+        "url": submit_url,
+        "status": status2,
+        "finalUrl": final_url,
+        "cookies": cookies.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        "ms": now_ms(t0),
+    }));
+
+    let message = pick_message(&body2).unwrap_or_else(|| {
+        if ok {
+            "登录成功，已拿到会话 cookie".to_string()
+        } else if back_to_login {
+            "仍停留在登录页，账号或密码可能有误".to_string()
+        } else if explicit_fail {
+            "系统返回登录失败".to_string()
+        } else {
+            format!("登录返回 {status2}，请检查地址是否正确")
+        }
+    });
+
+    let submitted: Vec<Value> = form
+        .iter()
+        .map(|(k, v)| {
+            let masked = if k.eq_ignore_ascii_case("password") {
+                "******".to_string()
+            } else {
+                v.clone()
+            };
+            json!({ "field": k, "value": masked })
+        })
+        .collect();
+
+    json!({
+        "ok": ok,
+        "loginMethod": if req.login_method.eq_ignore_ascii_case("domain") { "domain" } else { "lm" },
+        "account": req.account,
+        "submitUrl": submit_url,
+        "finalUrl": final_url,
+        "status": status2,
+        "cookies": cookies.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        "submitted": submitted,
+        "message": message,
+        "steps": steps,
+        "elapsedMs": now_ms(t0),
+    })
+}
+
+fn now_ms(t0: Instant) -> u64 {
+    t0.elapsed().as_millis() as u64
+}
+
+fn normalize_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_string()
+    } else {
+        format!("https://{t}")
+    }
+}
+
+fn join_url(base: &str, action: &str) -> String {
+    match reqwest::Url::parse(base).and_then(|b| b.join(action)) {
+        Ok(u) => u.to_string(),
+        Err(_) => action.to_string(),
+    }
+}
+
+/// 取标签里的某个属性值，支持双引号、单引号和不带引号三种写法。
+fn attr(tag: &str, key: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = key.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(needle.as_str()) {
+        let at = from + pos;
+        let prev_ok = at == 0
+            || !(bytes[at - 1].is_ascii_alphanumeric()
+                || bytes[at - 1] == b'-'
+                || bytes[at - 1] == b'_');
+        if prev_ok {
+            let rest = &lower[at + needle.len()..];
+            if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
+                let v = after_eq.trim_start();
+                if let Some(s) = v.strip_prefix('"') {
+                    return s.split('"').next().map(|x| x.to_string());
+                }
+                if let Some(s) = v.strip_prefix('\'') {
+                    return s.split('\'').next().map(|x| x.to_string());
+                }
+                let raw: String = v
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
+                    .collect();
+                return Some(raw);
+            }
+        }
+        from = at + needle.len();
+    }
+    None
+}
+
+/// 找第一个 `<name ...>` 标签的文本（不含尖括号）。
+fn first_tag<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("<{name}");
+    let start = lower.find(needle.as_str())?;
+    let end = lower[start..].find('>')? + start;
+    Some(&html[start..end])
+}
+
+/// 所有 input 的 (name, type, value)。
+fn input_fields(html: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    let lower = html.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(p) = lower[i..].find("<input") {
+        let s = i + p;
+        let e = match lower[s..].find('>') {
+            Some(x) => s + x,
+            None => break,
+        };
+        let tag = &html[s..e];
+        let name = attr(tag, "name").unwrap_or_default();
+        let ty = attr(tag, "type");
+        let val = attr(tag, "value");
+        if !name.is_empty() {
+            out.push((name, ty, val));
+        }
+        i = e + 1;
+    }
+    out
+}
+
+fn merge_cookies(into: &mut Vec<(String, String)>, res: &reqwest::Response) {
+    for v in res.headers().get_all("set-cookie").iter() {
+        let Ok(s) = v.to_str() else { continue };
+        let Some(first) = s.split(';').next() else { continue };
+        let Some((k, val)) = first.split_once('=') else { continue };
+        let (k, val) = (k.trim().to_string(), val.trim().to_string());
+        if k.is_empty() {
+            continue;
+        }
+        if let Some(slot) = into.iter_mut().find(|(n, _)| n == &k) {
+            slot.1 = val;
+        } else {
+            into.push((k, val));
+        }
+    }
+}
+
+fn cookie_header(pairs: &[(String, String)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// 从返回体里挑一句人类可读的提示（JSON 的 msg/message，或 HTML 里的错误串）。
+fn pick_message(body: &str) -> Option<String> {
+    for key in ["msg", "message", "errorMsg", "errmsg"] {
+        let needle = format!("\"{key}\"");
+        if let Some(pos) = body.find(needle.as_str()) {
+            let rest = &body[pos + needle.len()..];
+            if let Some(c) = rest.find(':') {
+                let after = rest[c + 1..].trim_start();
+                if let Some(s) = after.strip_prefix('"') {
+                    if let Some(end) = s.find('"') {
+                        let m = s[..end].trim();
+                        if !m.is_empty() {
+                            return Some(m.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- MCP 服务
+
+fn tool_def() -> Value {
+    json!({
+        "name": "liman_login",
+        "description": "用 LM 账号登录理文行政办公系统，返回会话 cookie 与登录结果。后续自动填写行政申请单时复用这套会话。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "登录页地址，例如 https://lmofsuat.leemanpaper.com/main/login.html"
+                },
+                "account": {
+                    "type": "string",
+                    "description": "LM 账号（登录方式固定为 LM 账号，不是域账号）"
+                },
+                "password": { "type": "string", "description": "登录密码" },
+                "org_code": {
+                    "type": "string",
+                    "description": "组织编码，登录页要求选公司时填写"
+                },
+                "login_method": {
+                    "type": "string",
+                    "enum": ["lm", "domain"],
+                    "default": "lm",
+                    "description": "登录方式，默认 lm（LM 账号）"
+                }
+            },
+            "required": ["url", "account", "password"]
+        }
+    })
+}
+
+async fn run_login(args: &Value) -> Result<Value, String> {
+    let s = |k: &str| {
+        args.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let req = LoginReq {
+        url: s("url"),
+        account: s("account"),
+        password: args
+            .get("password")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        org_code: s("org_code"),
+        login_method: {
+            let m = s("login_method");
+            if m.is_empty() { "lm".to_string() } else { m }
+        },
+    };
+    if req.url.is_empty() || req.account.is_empty() || req.password.is_empty() {
+        return Err("url、account、password 都不能为空".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(login(&client, req).await)
+}
+
+/// MCP 端点：JSON-RPC 2.0，支持 initialize / tools/list / tools/call / ping。
+pub async fn mcp(Json(req): Json<Value>) -> Json<Value> {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(|x| x.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let out: Result<Value, String> = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "liman", "version": "0.1.0" },
+            "instructions": "理文提单：liman_login 用 LM 账号登录理文行政办公系统，返回会话 cookie。"
+        })),
+        "tools/list" => Ok(json!({ "tools": [tool_def()] })),
+        "ping" => Ok(json!({})),
+        "tools/call" => {
+            let name = params.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if name != "liman_login" {
+                Err(format!("未知工具：{name}"))
+            } else {
+                match run_login(&args).await {
+                    Ok(v) => {
+                        let failed = !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        Ok(json!({
+                            "content": [{ "type": "text", "text": v.to_string() }],
+                            "isError": failed
+                        }))
+                    }
+                    Err(e) => Ok(json!({
+                        "content": [{ "type": "text", "text": e }],
+                        "isError": true
+                    })),
+                }
+            }
+        }
+        other => Err(format!("不支持的方法：{other}")),
+    };
+
+    let body = match out {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err(m) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": m }
+        }),
+    };
+    Json(body)
+}
+
+// ---------------------------------------------------------------- 示例登录页
+
+/// 示例登录页：仿理文登录页结构，提交到本模块的演示端点。
+/// 真实系统接进来后，把地址换成正式登录页即可，解析与提交逻辑通用。
+pub async fn demo_page() -> Html<&'static str> {
+    Html(DEMO_LOGIN_HTML)
+}
+
+pub async fn demo_login(Form(form): Form<HashMap<String, String>>) -> Html<String> {
+    let account = form.get("username").cloned().unwrap_or_default();
+    let has_pwd = form
+        .get("password")
+        .map(|p| !p.trim().is_empty())
+        .unwrap_or(false);
+    let method = form
+        .get("loginMethod")
+        .map(|v| if v == "true" { "域账号" } else { "LM 账号" })
+        .unwrap_or("未提交");
+    let org = form.get("orgCode").cloned().unwrap_or_default();
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    let body = if account.trim().is_empty() || !has_pwd {
+        format!(
+            r#"<div class="card fail"><div class="t">登录失败（示例）</div>
+            <div class="l">没收到账号或密码，字段名应为 <code>username</code> / <code>password</code>。</div>
+            <div class="l">实际收到：<code>{}</code></div></div>"#,
+            escape(&form.keys().cloned().collect::<Vec<_>>().join(", "))
+        )
+    } else {
+        format!(
+            r#"<div class="card ok"><div class="t">登录成功（示例）</div>
+            <div class="l">账号：<b>{account}</b></div>
+            <div class="l">登录方式：<b>{method}</b></div>
+            <div class="l">组织编码：<b>{org}</b></div>
+            <div class="l">密码：已收到（长度 {}）</div>
+            <div class="l">时间：{now}</div>
+            <div class="m">这是理文提单模块的演示端点，用来验证「自动填入账号密码并提交」这条链路。真实系统接入后换地址即可。</div></div>"#,
+            form.get("password").map(|p| p.chars().count()).unwrap_or(0),
+            org = if org.trim().is_empty() { "未填".to_string() } else { escape(&org) },
+            method = method,
+            account = escape(&account),
+            now = now
+        )
+    };
+    Html(format!(
+        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>理文提单 · 登录结果</title>
+<style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+background:#f3f6f5;font:14px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2329}}
+.card{{background:#fff;border-radius:10px;padding:26px 30px;min-width:380px;box-shadow:0 8px 30px rgba(26,136,125,.12);
+border-top:3px solid #1A887D}}
+.card.fail{{border-top-color:#d83931}}
+.t{{font-size:18px;font-weight:700;color:#1A887D;margin-bottom:14px}}
+.card.fail .t{{color:#d83931}}
+.l{{margin:6px 0}}.m{{margin-top:14px;font-size:12.5px;color:#8f959e}}
+code{{background:#f5f6f7;padding:1px 5px;border-radius:4px;font-size:12.5px}}
+</style></head><body>{body}</body></html>"#
+    ))
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+const DEMO_LOGIN_HTML: &str = r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>理文行政办公系统 · 示例登录页</title>
+<style>
+* { box-sizing: border-box; }
+body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+  background:linear-gradient(135deg,#e8f3f1 0%,#f6f8f8 100%);
+  font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; color:#1f2329; }
+.panel { width:400px; background:#fff; border-radius:8px; padding:30px 36px 26px;
+  box-shadow:0 12px 40px rgba(26,136,125,.16); border-top:4px solid #1A887D; }
+.sys { font-size:26px; font-weight:700; color:#1A887D; }
+.sys-en { font-size:13px; color:#1A887D; opacity:.8; margin:2px 0 22px; }
+label.f { display:block; margin-bottom:14px; }
+label.f span { display:block; font-size:12.5px; color:#646a73; margin-bottom:5px; }
+label.f input { width:100%; height:36px; padding:0 10px; border:1px solid #dcdfe6; border-radius:5px; font-size:14px; }
+label.f input:focus { outline:none; border-color:#1A887D; box-shadow:0 0 0 2px rgba(26,136,125,.12); }
+.method { display:flex; gap:22px; margin:6px 0 18px; font-size:13.5px; color:#374151; }
+.method label { display:flex; align-items:center; gap:6px; cursor:pointer; }
+.method input { accent-color:#1A887D; }
+.ops { display:flex; gap:10px; }
+.ops button { flex:1; height:38px; border-radius:6px; border:1px solid #1A887D; background:#1A887D;
+  color:#fff; font-size:14px; cursor:pointer; }
+.ops button.ghost { background:#fff; color:#1A887D; }
+.note { margin-top:16px; font-size:12px; color:#9aa3ab; line-height:1.6; }
+</style>
+</head>
+<body>
+<div class="panel">
+  <div class="sys">理文行政办公系统</div>
+  <div class="sys-en">Lee &amp; Man Office Suite</div>
+
+  <form id="fmLogin" method="post" action="login">
+    <label class="f"><span>用户名</span>
+      <input id="username" name="username" autocomplete="username" required>
+    </label>
+    <label class="f"><span>密码</span>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <label class="f"><span>组织编码</span>
+      <input id="orgCode" name="orgCode" placeholder="选填">
+    </label>
+
+    <div class="method">
+      <label><input type="radio" name="loginMethod" value="true"> 域账号</label>
+      <label><input type="radio" name="loginMethod" value="false" checked> LM账号</label>
+    </div>
+
+    <div class="ops">
+      <button type="submit">登录</button>
+      <button type="reset" class="ghost">重置</button>
+    </div>
+  </form>
+
+  <div class="note">示例登录页：结构与理文行政办公系统一致（username / password / orgCode / loginMethod）。后台自动登录会把账号、密码按 LM 账号方式填进这里并提交。正式接入时换成真实登录页地址即可。</div>
+</div>
+</body>
+</html>"#;
