@@ -38,7 +38,7 @@ pub fn frontend_dir() -> Option<PathBuf> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(base) = exe.parent() {
-            for up in [0usize, 2, 3] {
+            for up in [0usize, 1, 2, 3] {
                 if let Some(dir) = base.ancestors().nth(up) {
                     let cand = dir.join("frontend");
                     if cand.join("index.html").exists() {
@@ -84,8 +84,65 @@ pub fn mount(router: Router) -> Router {
     #[cfg(not(feature = "embed-frontend"))]
     {
         println!("⚠️ 未找到 frontend/ 目录，界面将无法打开（可用 PLATFORM_FRONTEND 指定）");
-        router
+        router.fallback(no_frontend_page).layer(middleware::from_fn(no_cache))
     }
+}
+
+/// 没有 `frontend/` 时页面上直接说清楚：服务是活的，缺的是界面文件。
+#[cfg(not(feature = "embed-frontend"))]
+async fn no_frontend_page(req: Request) -> Response<Body> {
+    use axum::response::IntoResponse;
+    let path = req.uri().path().to_string();
+    if path.starts_with("/api/") {
+        return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "（读不到）".to_string());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.display().to_string()))
+        .unwrap_or_else(|| "（读不到）".to_string());
+    let env_hint = std::env::var("PLATFORM_FRONTEND").unwrap_or_else(|_| "（未设置）".to_string());
+    let html = format!(
+        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>界面文件没找到 · 飞鹰服务管理端</title>
+<style>
+body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f5f6f7;
+font:14px/1.7 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2329}}
+.card{{width:640px;background:#fff;border-radius:10px;padding:28px 32px;box-shadow:0 10px 34px rgba(0,0,0,.08);
+border-top:4px solid #f0a020}}
+h1{{font-size:19px;margin:0 0 6px;color:#1f2329}}
+.sub{{color:#646a73;font-size:13px;margin-bottom:18px}}
+.row{{margin:9px 0;display:flex;gap:10px}}
+.k{{flex:none;width:176px;color:#8f959e}}
+.v{{flex:1;word-break:break-all;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px}}
+ol{{margin:14px 0 0;padding-left:20px}}
+li{{margin:7px 0}}
+code{{background:#f2f3f5;padding:1px 5px;border-radius:4px;font-size:12.5px}}
+.tip{{margin-top:16px;padding:10px 12px;border-radius:7px;background:#f6f8ff;color:#3d5a99;font-size:12.5px}}
+</style></head><body><div class="card">
+<h1>服务已经在跑，但界面文件没找到</h1>
+<div class="sub">当前访问 <code>{path}</code>，后端没有找到 <code>frontend\index.html</code>，所以只能回这张说明页（不是程序崩溃）。</div>
+<div class="row"><div class="k">exe 位置</div><div class="v">{exe}</div></div>
+<div class="row"><div class="k">exe 所在目录</div><div class="v">{exe_dir}</div></div>
+<div class="row"><div class="k">PLATFORM_FRONTEND</div><div class="v">{env_hint}</div></div>
+<div class="row"><div class="k">期望文件</div><div class="v">{exe_dir}\frontend\index.html</div></div>
+<ol>
+<li>把下载的 zip <b>完整解压</b>到一个普通文件夹，再双击 <code>platform.exe</code>；<b>不要在压缩包里直接双击</b>（Windows 只会把 exe 临时解压出来，界面文件夹不会跟过去）。</li>
+<li>确认 <code>frontend</code> 文件夹和 <code>platform.exe</code> 在同一层，<code>frontend</code> 里能看到 <code>index.html</code>、<code>js</code>、<code>css</code>。</li>
+<li>放在有写权限的目录（桌面、D 盘都行），不要放 <code>C:\Program Files</code>。</li>
+<li>界面文件放在别处时，可以先设环境变量：<code>set PLATFORM_FRONTEND=D:\your\frontend</code> 再启动。</li>
+</ol>
+<div class="tip">想彻底不再依赖 frontend 目录：用单文件模式打包（<code>pack.ps1 light -Single</code>，或 Actions 里 <code>SINGLE_FILE: true</code>），前端会编进 exe。</div>
+</div></body></html>"#,
+        path = path
+    );
+    (
+        [(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))],
+        Body::from(html),
+    )
+        .into_response()
 }
 
 /// 内嵌前端：单文件发布时从二进制里取页面与资源。

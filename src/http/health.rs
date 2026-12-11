@@ -9,7 +9,14 @@ use crate::state::AppState;
 
 pub async fn ping(State(state): State<AppState>) -> Json<ApiResponse<serde_json::Value>> {
     state.touch_ping();
-    ApiResponse::ok(json!({ "ok": true }))
+    // app/pid 是给「端口被旧实例占着」时判断用的：看到 app == "platform"
+    // 就说明对面是同一个程序，可以结束它、由当前这份代码接管端口。
+    ApiResponse::ok(json!({
+        "ok": true,
+        "app": "platform",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+    }))
 }
 
 /// 显式退出：先回响应，再延迟一点结束进程，保证前端能收到结果。

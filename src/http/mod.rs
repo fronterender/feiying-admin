@@ -183,6 +183,23 @@ fn liman_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/liman/demo/login",
         post(crate::modules::liman::demo_login),
     )
+    .route(
+        "/api/modules/liman/ticket",
+        post(crate::modules::liman::ticket_api),
+    )
+    .route(
+        "/api/modules/liman/demo/index.html",
+        get(crate::modules::liman::demo_index),
+    )
+    .route(
+        "/api/modules/liman/demo/BasicServiceSupportsSingle.html",
+        get(crate::modules::liman::demo_basic_page),
+    )
+    .route(
+        "/api/modules/liman/demo/query",
+        get(crate::modules::liman::demo_query_get)
+            .post(crate::modules::liman::demo_query_form),
+    )
 }
 
 #[cfg(not(feature = "liman"))]

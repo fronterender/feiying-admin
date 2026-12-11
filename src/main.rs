@@ -91,17 +91,10 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8899);
-    let bind_addr = format!("{host}:{port}");
-    let local_url = format!("http://127.0.0.1:{port}");
+    // 实际监听端口：默认 8899，被占用时可能自动往后挪
+    let mut actual_port = port;
 
-    // 1. 延迟打开默认浏览器
-    let open_url = local_url.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let _ = webbrowser::open(&open_url);
-    });
-
-    // 2. 空闲退出：默认关闭，仅当显式设置 PLATFORM_IDLE_EXIT_SECS 时才启用。
+    // 1. 空闲退出：默认关闭，仅当显式设置 PLATFORM_IDLE_EXIT_SECS 时才启用。
     //    刷新页面、切标签页都会短暂中断心跳，按“页面断开就退出”会把服务杀掉，
     //    所以服务只在收到显式 /api/shutdown 时才退出。
     if let Some(secs) = std::env::var("PLATFORM_IDLE_EXIT_SECS")
@@ -121,7 +114,7 @@ async fn main() {
         });
     }
 
-    // 3. 装配路由并启动本地服务
+    // 2. 装配路由并启动本地服务
     // 历史明文数据就地加密（只做一次，已是密文的会跳过）
     let blessing_dir = crate::modules::blessing::storage_dir();
     for name in [
@@ -147,54 +140,113 @@ async fn main() {
     crate::modules::blessing::spawn_refresh_loop(state.http.clone());
     let app = http::router(state);
 
-    // 端口已被占用：大概率是本程序已经在跑（刷新页面、重复双击都会走到这里）。
-    // 此时不再重复起服务，直接把页面打开即可，避免直接 panic。
-    let mut listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            let alive = reqwest::Client::new()
-                .get(format!("{local_url}/api/ping"))
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            if !alive {
-                eprintln!("端口 8899 被其他程序占用：{e}");
-                std::process::exit(1);
-            }
-            // 端口上是本程序的旧实例（多半是上次 cargo run / 后台启动留下的）：
-            // 结束它再启动，否则新代码永远跑不起来，看到的还是旧页面。
-            match listener_pid(port).and_then(|pid| process_exe(pid).map(|exe| (pid, exe))) {
-                Some((pid, exe)) if is_same_program(&exe) => {
-                    println!("检测到旧实例还在运行（pid {pid}），先结束它，再启动当前这份代码…");
-                    let _ = std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status();
-                    let mut last = e;
-                    let mut ok = None;
-                    for _ in 0..40 {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                        match tokio::net::TcpListener::bind(&bind_addr).await {
-                            Ok(l) => { ok = Some(l); break; }
-                            Err(err) => last = err,
-                        }
-                    }
-                    match ok {
-                        Some(l) => l,
-                        None => {
-                            eprintln!("旧实例结束失败，端口仍被占用：{last}");
-                            std::process::exit(1);
+    // 3. 拿端口：被旧实例占着就结束它；被别的程序占着就往后挪，绝不把用户送到别人的页面上。
+    let listener = loop {
+        let addr = format!("{host}:{actual_port}");
+        match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => break l,
+            Err(e) => {
+                let probe = format!("http://127.0.0.1:{actual_port}/api/ping");
+                let mut alive = false;
+                let mut same_app_pid: Option<u32> = None;
+                if let Ok(resp) = reqwest::Client::new()
+                    .get(&probe)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        alive = true;
+                        if let Ok(v) = resp.json::<serde_json::Value>().await {
+                            if v["data"]["app"] == "platform" {
+                                same_app_pid = v["data"]["pid"].as_u64().map(|x| x as u32);
+                            }
                         }
                     }
                 }
-                _ => {
-                    println!("已在运行（不是当前程序启动的实例），直接打开页面：{local_url}");
-                    let _ = webbrowser::open(&local_url);
-                    std::process::exit(0);
+                let pid = same_app_pid.or_else(|| listener_pid(actual_port));
+                let exe = pid.and_then(process_exe);
+                // 对面是不是同一个程序：优先看 /api/ping 回里的 app 标识（跨平台可靠），
+                // 老版本没有这个字段时退回进程名比较。
+                let same_app =
+                    same_app_pid.is_some() || exe.as_deref().map(is_same_program).unwrap_or(false);
+
+                if same_app {
+                    match pid {
+                        Some(pid) => {
+                            println!(
+                                "端口 {actual_port} 上是本程序的旧实例（pid {pid}），先结束它，再由当前这份代码接管…"
+                            );
+                            let kill_err = kill_pid(pid);
+                            if !kill_err.is_empty() {
+                                println!("结束旧实例失败：{kill_err}");
+                            }
+                            let mut freed = false;
+                            for _ in 0..40 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                if tokio::net::TcpListener::bind(&addr).await.is_ok() {
+                                    freed = true;
+                                    break;
+                                }
+                            }
+                            if freed {
+                                continue;
+                            }
+                            eprintln!("旧实例结束失败，端口 {actual_port} 仍被占用：{e}");
+                        }
+                        None => {
+                            println!("端口 {actual_port} 上是本程序的旧实例，但拿不到进程号，只能换端口");
+                        }
+                    }
+                } else {
+                    match (pid, exe) {
+                        (Some(pid), Some(exe)) => {
+                            println!("端口 {actual_port} 被 {exe}（pid {pid}）占用，换端口启动");
+                        }
+                        (Some(pid), None) => {
+                            println!("端口 {actual_port} 被 pid {pid} 占用，换端口启动");
+                        }
+                        (None, _) => {
+                            if alive {
+                                println!("端口 {actual_port} 被别的程序占用，换端口启动");
+                            } else {
+                                eprintln!("端口 {actual_port} 不能用：{e}");
+                            }
+                        }
+                    }
+                }
+
+                // 往后找可用端口
+                let mut next = None;
+                for p in (actual_port + 1)..=(actual_port + 10) {
+                    if let Ok(l) = tokio::net::TcpListener::bind(format!("{host}:{p}")).await {
+                        actual_port = p;
+                        next = Some(l);
+                        break;
+                    }
+                }
+                match next {
+                    Some(l) => {
+                        println!("已改用端口 {actual_port}");
+                        break l;
+                    }
+                    None => {
+                        eprintln!("{port}–{} 都被占用，服务起不来", port + 10);
+                        std::process::exit(1);
+                    }
                 }
             }
         }
     };
-    let _ = &mut listener;
+
+    let local_url = format!("http://127.0.0.1:{actual_port}");
+
+    // 4. 延迟打开默认浏览器（用真实端口）
+    let open_url = local_url.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = webbrowser::open(&open_url);
+    });
 
     // 测试 MCP 与主服务共用端口：路由已挂在 http::router 的 /api/mcp/test/:id 上，不再另开 8900。
 
@@ -229,35 +281,166 @@ async fn main() {
 }
 
 /// 谁在监听这个端口（macOS / Linux 都用 lsof，拿不到就返回 None）。
+/// 找可执行文件的真实位置：优先绝对路径，都没有再退回命令名（靠 PATH）。
+/// 打包后的 exe 由资源管理器/双击启动，PATH 可能很干净，所以不能只靠 PATH。
+fn resolve_cmd(cands: &[String]) -> String {
+    for c in cands {
+        if std::path::Path::new(c).is_file() {
+            return c.clone();
+        }
+    }
+    cands
+        .last()
+        .cloned()
+        .unwrap_or_else(|| String::new())
+}
+
+/// Windows 系统目录下的工具（netstat / taskkill / tasklist / powershell 都在这）。
+#[cfg(target_os = "windows")]
+fn win_sys(sub: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    format!("{root}\\System32\\{sub}")
+}
+
+/// 谁在监听这个端口：Windows 用 netstat，macOS / Linux 用 lsof。
 fn listener_pid(port: u16) -> Option<u32> {
-    let lsof = if std::path::Path::new("/usr/sbin/lsof").exists() { "/usr/sbin/lsof" } else { "lsof" };
-    let out = std::process::Command::new(lsof)
-        .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse::<u32>()
-        .ok()
+    #[cfg(target_os = "windows")]
+    {
+        let netstat = resolve_cmd(&[win_sys("netstat.exe"), "netstat".to_string()]);
+        let out = std::process::Command::new(netstat)
+            .args(["-ano", "-p", "tcp"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let needle = format!(":{port}");
+        for line in text.lines() {
+            let l = line.trim();
+            if !l.to_ascii_uppercase().contains("LISTENING") {
+                continue;
+            }
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            // 第二列是本地地址，精确比对端口，避免 :88990 之类误命中
+            if !cols[1].ends_with(&needle) {
+                continue;
+            }
+            if let Ok(pid) = cols[cols.len() - 1].parse::<u32>() {
+                return Some(pid);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let lsof = if std::path::Path::new("/usr/sbin/lsof").exists() {
+            "/usr/sbin/lsof"
+        } else {
+            "lsof"
+        };
+        let out = std::process::Command::new(lsof)
+            .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    }
 }
 
-/// 该 pid 的可执行文件路径（ps -o comm=）。
+/// 该 pid 的可执行文件（Windows 用 PowerShell / tasklist，其他平台用 ps）。
 fn process_exe(pid: u32) -> Option<String> {
-    let out = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() { None } else { Some(s) }
+    #[cfg(target_os = "windows")]
+    {
+        let ps = resolve_cmd(&[
+            win_sys("WindowsPowerShell\\v1.0\\powershell.exe"),
+            win_sys("powershell.exe"),
+            "powershell".to_string(),
+        ]);
+        if let Ok(out) = std::process::Command::new(ps)
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Path"),
+            ])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        // 拿不到完整路径就退回进程名
+        let tasklist = resolve_cmd(&[win_sys("tasklist.exe"), "tasklist".to_string()]);
+        if let Ok(out) = std::process::Command::new(tasklist)
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let first = s.lines().next().unwrap_or("").trim();
+            let name = first.split('"').nth(1).unwrap_or("").trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // ps 在不同系统上的位置不一样，绝对路径优先，避免 PATH 里没有
+        let ps = resolve_cmd(&["/bin/ps".to_string(), "/usr/bin/ps".to_string(), "ps".to_string()]);
+        let out = std::process::Command::new(ps)
+            .args(["-p", &pid.to_string(), "-o", "comm="])
+            .output()
+            .ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
 }
 
-/// 旧实例是不是「同一个程序」：比文件名，也允许同目录的 target/*/platform。
+/// 结束进程：Windows 用 taskkill，其他平台 kill -9。返回空串表示成功，否则是失败原因。
+fn kill_pid(pid: u32) -> String {
+    #[cfg(target_os = "windows")]
+    let out = std::process::Command::new(resolve_cmd(&[
+        win_sys("taskkill.exe"),
+        "taskkill".to_string(),
+    ]))
+    .args(["/PID", &pid.to_string(), "/F"])
+    .output();
+    #[cfg(not(target_os = "windows"))]
+    let out = std::process::Command::new(resolve_cmd(&[
+        "/bin/kill".to_string(),
+        "/usr/bin/kill".to_string(),
+        "kill".to_string(),
+    ]))
+    .args(["-9", &pid.to_string()])
+    .output();
+
+    match out {
+        Ok(o) if o.status.success() => String::new(),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if err.is_empty() { stdout } else { err }
+        }
+        Err(e) => format!("结束进程的命令无法执行：{e}"),
+    }
+}
+
+/// 旧实例是不是「同一个程序」：比文件名（Windows 上带 .exe，大小写也不敏感）。
 fn is_same_program(exe: &str) -> bool {
     let name = std::path::Path::new(exe)
         .file_name()
         .and_then(|x| x.to_str())
         .unwrap_or("");
-    name == "platform"
+    name.eq_ignore_ascii_case("platform") || name.eq_ignore_ascii_case("platform.exe")
 }
+

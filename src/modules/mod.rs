@@ -6,6 +6,8 @@ pub mod file_view;
 pub mod light;
 #[cfg(feature = "liman")]
 pub mod liman;
+#[cfg(feature = "liman")]
+pub mod liman_browser;
 pub mod logs;
 pub mod registry;
 pub mod stub;

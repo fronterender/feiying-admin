@@ -140,6 +140,15 @@ if (-not $Single) {
 
 $lines = @()
 $lines += "飞鹰服务管理端 —— 模块打包（Windows）"
+$lines += "======================================================================"
+if ($Single) {
+    $lines += "用法：解压，双击 platform.exe，浏览器自动打开界面。就一个文件，没有别的要管。"
+} else {
+    $lines += "用法：先把整个压缩包【完整解压】到一个普通文件夹，再双击 platform.exe。"
+    $lines += "      不要在压缩软件里直接双击 exe —— 那样界面文件夹不会跟过去，"
+    $lines += "      浏览器只会看到「找不到此 127.0.0.1 页 / HTTP ERROR 404」。"
+}
+$lines += "======================================================================"
 $lines += ""
 $lines += "包含模块："
 foreach ($m in $Mods) { $lines += "  - $m  $($Zh[$m])" }
@@ -166,7 +175,8 @@ if (-not $Debug -and -not $NoZip) {
     $Zip = Join-Path $Root "dist\$OutName-$Plat.zip"
     if (Test-Path $Zip) { Remove-Item $Zip -Force }
     Write-Host "==> 打 zip：$Zip"
-    Compress-Archive -Path $Out -DestinationPath $Zip -Force
+    # 压目录内容而不是目录本身：解压出来直接就是 platform.exe，不再多一层文件夹
+    Compress-Archive -Path (Join-Path $Out "*") -DestinationPath $Zip -Force
 }
 
 Write-Host ""

@@ -18,8 +18,14 @@ name: Build Windows EXE
 #      stubs       占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 #      all         全量（上面七个）
 #
-#    产物：dist/platform-<模块标记>\（platform.exe + frontend\）+ 同名 zip
-#          模块标记：light → light；light,blessing → light-blessing；all → full
+#  ★ SINGLE_FILE：true = 前端编进 exe，产物只有一个 platform.exe
+#                  （不会再出现「找不到界面文件」的 404，代价是 exe 变大、
+#                    改前端要重新编译；默认 false = exe + frontend 目录）
+#
+#    产物：artifact 名 platform-<模块标记>-windows-x64，下载解压后直接是
+#          platform.exe + frontend\ + README.txt
+#          （不再套一层 zip，也不再有 dist 目录）
+#    模块标记：light → light；light,blessing → light-blessing；all → full
 # =====================================================================
 
 on:
@@ -31,6 +37,9 @@ on:
 env:
   # ★★★ 改这一行就行 ★★★
   MODULE: light
+  # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用（默认）
+  #   改成 false 则出「platform.exe + frontend\」两件套，改前端不用重编
+  SINGLE_FILE: true
 
 jobs:
   build-windows:
@@ -67,19 +76,18 @@ jobs:
           # 产物标记：all → full，其余用模块名连起来
           $tag = if ($mods -contains 'all') { 'full' } else { $mods -join '-' }
           "TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "构建模块：$($mods -join ', ')  产物标记：$tag"
 
-          $feat = ($mods | Where-Object { $_ -ne 'all' }) -join ','
+          $feat = if ($mods -contains 'all') { 'all-modules' } else { $mods -join ',' }
+          $single = ($env:SINGLE_FILE -eq 'true')
+          if ($single) { $feat = "$feat,embed-frontend" }
 
-          if ($mods -contains 'all') {
-            # all = Cargo 的默认 features（all-modules），不需要 --no-default-features
-            cargo build --release
-          } else {
-            cargo build --release --no-default-features --features $feat
-          }
+          Write-Host "构建模块：$($mods -join ', ')  产物标记：$tag  单文件：$single"
+          Write-Host "features：$feat"
+
+          cargo build --release --no-default-features --features $feat
           if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（exit $LASTEXITCODE）" }
 
-      - name: 5. 组装发布目录并压缩
+      - name: 5. 组装发布目录
         shell: pwsh
         run: |
           if (Test-Path dist) { Remove-Item dist -Recurse -Force }
@@ -90,24 +98,61 @@ jobs:
             throw "没找到 target/release/platform.exe，编译可能失败了"
           }
           Copy-Item "target/release/platform.exe" "$out/platform.exe" -Force
-          # 前端整目录必须和 exe 同级：exe 是按自己所在目录找 frontend/ 的，缺了就是白屏
-          Copy-Item "frontend" "$out/frontend" -Recurse -Force
 
-          $zip = "platform-$env:TAG-windows-x64.zip"
-          Compress-Archive -Path "$out/*" -DestinationPath $zip -Force
+          $single = ($env:SINGLE_FILE -eq 'true')
+          if (-not $single) {
+            # 前端整目录必须和 exe 同级：exe 是按自己所在目录找 frontend/ 的
+            Copy-Item "frontend" "$out/frontend" -Recurse -Force
+          }
+
+          $lines = @()
+          $lines += "飞鹰服务管理端（Windows x64）"
+          $lines += "======================================================================"
+          if ($single) {
+            $lines += "用法：解压，双击 platform.exe，浏览器自动打开界面。就一个文件，没有别的要管。"
+            $lines += "      （在压缩软件里直接双击也能启动，但数据会写到临时目录，建议先解压）"
+          } else {
+            $lines += "用法：先把整个压缩包【完整解压】到一个普通文件夹，再双击 platform.exe。"
+            $lines += "      不要在压缩软件里直接双击 exe —— 那样界面文件夹不会跟过去，"
+            $lines += "      浏览器只会看到「找不到此 127.0.0.1 页 / HTTP ERROR 404」。"
+          }
+          $lines += "======================================================================"
+          $lines += ""
+          if ($single) {
+            $lines += "本包是单文件：前端已编进 exe，platform.exe 单独拷到哪里都能用。"
+          } else {
+            $lines += "本包是两件套：platform.exe 必须和 frontend\ 文件夹放在同一层。"
+            $lines += "  platform.exe"
+            $lines += "  frontend\index.html"
+          }
+          $lines += ""
+          $lines += "启动："
+          $lines += "  双击 platform.exe          默认 8899 端口，自动打开浏览器"
+          $lines += "  或命令行：set PLATFORM_PORT=9000 && platform.exe"
+          $lines += ""
+          $lines += "关于端口（之前跑过旧版本的一定看这段）："
+          $lines += "  · 8899 上如果还是本程序的旧实例（比如以前从临时目录跑起来那个），"
+          $lines += "    新版本会先结束它，再由当前这份接管 8899，浏览器打开的就是新界面。"
+          $lines += "  · 8899 被别的程序占着时，会自动往后退到 8900、8901…"
+          $lines += "    真实地址看窗口第一屏那行「✅ 本地服务已启动: http://127.0.0.1:xxxx」。"
+          $lines += "  · 窗口一闪就没、浏览器却还是 404，说明旧的 exe 还在后台跑，"
+          $lines += "    去任务管理器搜 platform.exe 全部结束，再双击。"
+          $lines += ""
+          $lines += "数据写在 exe 同目录的 .platform_data\，请放在有写权限的目录"
+          $lines += "（桌面、D 盘都行），不要放 C:\Program Files。"
+          [System.IO.File]::WriteAllText("$out/README.txt", ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
 
           Write-Host "== 产物清单 =="
           Get-ChildItem $out -Recurse -File |
             Select-Object @{n='File';e={$_.FullName.Replace((Get-Location).Path + '\', '')}}, @{n='KB';e={[math]::Round($_.Length/1KB,1)}} |
             Format-Table -AutoSize
           Write-Host ("exe 大小: {0:N1} MB" -f ((Get-Item "$out/platform.exe").Length/1MB))
-          Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item $zip).Length/1MB))
 
+      # 注意：这里直接上传目录内容，不再自己 Compress-Archive。
+      # artifact 下载下来本身就是 zip，再压一层会出现「解压后一个 dist + 一个 zip」的套娃。
       - name: 6. 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: platform-windows-x64
-          path: |
-            dist/platform-*/**
-            platform-*-windows-x64.zip
+          name: platform-${{ env.TAG }}-windows-x64
+          path: dist/platform-${{ env.TAG }}/*
           if-no-files-found: error

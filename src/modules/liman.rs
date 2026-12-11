@@ -20,6 +20,7 @@ use axum::{extract::Form, Json};
 use serde_json::{json, Value};
 
 use super::{FieldSpec, FieldType, ModuleContext, ModuleError, ModuleMeta, WorkModule};
+use crate::error::ApiResponse;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
@@ -130,6 +131,14 @@ pub struct LoginReq {
 /// 走一遍真实登录：打开登录页 → 解析表单 → 提交 → 判定结果。
 /// 失败也返回结构化结果，前端能看到卡在哪一步。
 pub async fn login(http: &reqwest::Client, req: LoginReq) -> Value {
+    login_core(http, req).await.0
+}
+
+/// 与 `login` 相同，但把会话 cookie 一起交出来 —— 后续「查单」要用同一套会话。
+async fn login_core(
+    http: &reqwest::Client,
+    req: LoginReq,
+) -> (Value, Vec<(String, String)>) {
     let t0 = Instant::now();
     let mut steps: Vec<Value> = Vec::new();
     let mut cookies: Vec<(String, String)> = Vec::new();
@@ -143,12 +152,15 @@ pub async fn login(http: &reqwest::Client, req: LoginReq) -> Value {
     {
         Ok(r) => r,
         Err(e) => {
-            return json!({
-                "ok": false,
-                "message": format!("打开登录页失败：{e}"),
-                "steps": steps,
-                "elapsedMs": now_ms(t0),
-            })
+            return (
+                json!({
+                    "ok": false,
+                    "message": format!("打开登录页失败：{e}"),
+                    "steps": steps,
+                    "elapsedMs": now_ms(t0),
+                }),
+                Vec::new(),
+            )
         }
     };
     let status = res.status().as_u16();
@@ -234,13 +246,16 @@ pub async fn login(http: &reqwest::Client, req: LoginReq) -> Value {
     let res2 = match builder.send().await {
         Ok(r) => r,
         Err(e) => {
-            return json!({
-                "ok": false,
-                "submitUrl": submit_url,
-                "message": format!("提交登录失败：{e}"),
-                "steps": steps,
-                "elapsedMs": now_ms(t0),
-            })
+            return (
+                json!({
+                    "ok": false,
+                    "submitUrl": submit_url,
+                    "message": format!("提交登录失败：{e}"),
+                    "steps": steps,
+                    "elapsedMs": now_ms(t0),
+                }),
+                cookies,
+            )
         }
     };
 
@@ -289,7 +304,7 @@ pub async fn login(http: &reqwest::Client, req: LoginReq) -> Value {
         })
         .collect();
 
-    json!({
+    let body = json!({
         "ok": ok,
         "loginMethod": if req.login_method.eq_ignore_ascii_case("domain") { "domain" } else { "lm" },
         "account": req.account,
@@ -301,7 +316,8 @@ pub async fn login(http: &reqwest::Client, req: LoginReq) -> Value {
         "message": message,
         "steps": steps,
         "elapsedMs": now_ms(t0),
-    })
+    });
+    (body, cookies)
 }
 
 fn now_ms(t0: Instant) -> u64 {
@@ -339,7 +355,10 @@ fn attr(tag: &str, key: &str) -> Option<String> {
         if prev_ok {
             let rest = &lower[at + needle.len()..];
             if let Some(after_eq) = rest.trim_start().strip_prefix('=') {
-                let v = after_eq.trim_start();
+                // 取值时回到原始大小写：URL 路径大小写敏感，不能返回小写副本
+                let _ = after_eq;
+                let eq_at = at + needle.len() + (rest.len() - rest.trim_start().len());
+                let v = tag[eq_at + 1..].trim_start();
                 if let Some(s) = v.strip_prefix('"') {
                     return s.split('"').next().map(|x| x.to_string());
                 }
@@ -437,6 +456,738 @@ fn pick_message(body: &str) -> Option<String> {
     None
 }
 
+// ---------------------------------------------------------------- 查单
+
+/// 查单入参：登录三件套 + 服务单号。
+pub struct TicketReq {
+    pub url: String,
+    pub account: String,
+    pub password: String,
+    pub org_code: String,
+    pub login_method: String,
+    pub service_no: String,
+}
+
+/// 登录后进入「IT服务支持 → 基础服务支持」，按服务单号查询，返回第一条记录的全部字段。
+///
+/// 全程不写死接口：首页里找该页 iframe 的地址 → 在该页里找 datagrid 的查询地址与
+/// 「服务单号」输入框字段名 → 按 EasyUI 分页参数提交 → 解析 rows[0]。
+/// 查单入口：默认走无头浏览器（真在页面上点）；机器上没有 Chrome/Edge 时
+/// 退回 HTTP 探测（直接找列表页的 datagrid 接口）。
+pub async fn ticket(http: &reqwest::Client, req: TicketReq) -> Value {
+    if req.service_no.trim().is_empty() {
+        return json!({
+            "ok": false,
+            "engine": "browser",
+            "stage": "input",
+            "message": "服务单号不能为空",
+        });
+    }
+    let login_url = normalize_url(&req.url);
+    match crate::modules::liman_browser::run(
+        &login_url,
+        &req.account,
+        &req.password,
+        &req.org_code,
+        req.service_no.trim(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if !e.contains("没找到 Chrome") {
+                return json!({
+                    "ok": false,
+                    "engine": "browser",
+                    "stage": "browser",
+                    "message": e,
+                    "steps": [],
+                });
+            }
+            let mut v = ticket_http(http, req).await;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("engine".into(), json!("http"));
+                obj.insert(
+                    "engineNote".into(),
+                    json!("本机没装 Chrome/Edge，已退回 HTTP 探测；装浏览器后会改成真实点击"),
+                );
+            }
+            v
+        }
+    }
+}
+
+async fn ticket_http(http: &reqwest::Client, req: TicketReq) -> Value {
+    let t0 = Instant::now();
+    let mut steps: Vec<Value> = Vec::new();
+    let no = req.service_no.trim().to_string();
+    if no.is_empty() {
+        return json!({
+            "ok": false,
+            "stage": "input",
+            "message": "服务单号不能为空",
+            "steps": steps,
+            "elapsedMs": now_ms(t0),
+        });
+    }
+
+    let (lr, mut cookies) = login_core(
+        http,
+        LoginReq {
+            url: req.url.clone(),
+            account: req.account.clone(),
+            password: req.password.clone(),
+            org_code: req.org_code.clone(),
+            login_method: req.login_method.clone(),
+        },
+    )
+    .await;
+    let login_ok = lr.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    steps.push(json!({
+        "step": "LM 账号登录",
+        "ok": login_ok,
+        "message": lr.get("message").cloned().unwrap_or(Value::Null),
+        "ms": now_ms(t0),
+    }));
+    if !login_ok {
+        return json!({
+            "ok": false,
+            "stage": "login",
+            "message": "登录失败，先确认地址与账号密码",
+            "login": lr,
+            "steps": steps,
+            "elapsedMs": now_ms(t0),
+        });
+    }
+
+    let base = site_base(&req.url);
+    let home_url = if req.url.to_ascii_lowercase().contains("index.html") {
+        normalize_url(&req.url)
+    } else {
+        join_url(&base, "index.html")
+    };
+
+    // 1. 首页：找到「基础服务支持」那个 iframe
+    let (st_home, home_final, home_html) =
+        match fetch(http, &home_url, &mut cookies, None).await {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({
+                    "ok": false, "stage": "home", "message": e,
+                    "steps": steps, "elapsedMs": now_ms(t0),
+                })
+            }
+        };
+    let frame_rel = find_frame_src(&home_html, &["BasicServiceSupports"]);
+    let frame_url = match &frame_rel {
+        Some(src) => join_url(&home_final, src),
+        None => join_url(&base, "BasicServiceSupportsSingle.html"),
+    };
+    steps.push(json!({
+        "step": "进入 IT服务支持 / 基础服务支持",
+        "url": home_url,
+        "status": st_home,
+        "frameUrl": frame_url,
+        "detected": frame_rel.is_some(),
+        "ms": now_ms(t0),
+    }));
+
+    // 2. 列表页：取查询地址与服务单号字段
+    let (st_page, page_final, page_html) =
+        match fetch(http, &frame_url, &mut cookies, Some(&home_final)).await {
+            Ok(v) => v,
+            Err(e) => {
+                return json!({
+                    "ok": false, "stage": "page", "frameUrl": frame_url, "message": e,
+                    "steps": steps, "elapsedMs": now_ms(t0),
+                })
+            }
+        };
+    let page_lower = page_html.to_ascii_lowercase();
+    if page_lower.contains("name=\"password\"") || page_lower.contains("name='password'") {
+        return json!({
+            "ok": false,
+            "stage": "page",
+            "frameUrl": frame_url,
+            "message": "列表页又跳回登录页，会话没带上（可能登录未生效或被单点登录拦截）",
+            "steps": steps,
+            "elapsedMs": now_ms(t0),
+        });
+    }
+
+    let grid = find_grid_url(&page_html);
+    let field = find_no_field(&page_html).unwrap_or_else(|| "serviceNo".to_string());
+    steps.push(json!({
+        "step": "解析查询表单",
+        "url": frame_url,
+        "status": st_page,
+        "queryApi": grid,
+        "serviceNoField": field,
+        "ms": now_ms(t0),
+    }));
+
+    let Some(grid_rel) = grid else {
+        return json!({
+            "ok": false,
+            "stage": "form",
+            "frameUrl": frame_url,
+            "message": "列表页里没找到查询接口（datagrid 的 url），这个页面可能不是普通列表页",
+            "steps": steps,
+            "elapsedMs": now_ms(t0),
+        });
+    };
+    let query_url = join_url(&page_final, &grid_rel);
+
+    // 3. 提交查询：EasyUI 分页参数 page/rows + 服务单号
+    let form = vec![
+        ("page".to_string(), "1".to_string()),
+        ("rows".to_string(), "50".to_string()),
+        (field.clone(), no.clone()),
+    ];
+    let mut builder = http
+        .post(&query_url)
+        .header("User-Agent", UA)
+        .header("Referer", &page_final)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .form(&form);
+    let ck = cookie_header(&cookies);
+    if !ck.is_empty() {
+        builder = builder.header("Cookie", ck);
+    }
+    let res = match builder.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return json!({
+                "ok": false, "stage": "query", "queryUrl": query_url,
+                "message": format!("提交查询失败：{e}"),
+                "steps": steps, "elapsedMs": now_ms(t0),
+            })
+        }
+    };
+    let st_query = res.status().as_u16();
+    merge_cookies(&mut cookies, &res);
+    let body = res.text().await.unwrap_or_default();
+
+    let (total, rows) = parse_rows(&body);
+    steps.push(json!({
+        "step": "查询服务单",
+        "url": query_url,
+        "status": st_query,
+        "total": total,
+        "count": rows.len(),
+        "ms": now_ms(t0),
+    }));
+
+    // 查询接口不吃 POST 时退回 GET
+    let (total, rows) = if rows.is_empty() && st_query >= 400 {
+        let qurl = format!(
+            "{}{}page=1&rows=50&{}={}",
+            query_url,
+            if query_url.contains('?') { "&" } else { "?" },
+            field,
+            urlencode(&no)
+        );
+        match fetch(http, &qurl, &mut cookies, Some(&page_final)).await {
+            Ok((st, _, b)) => {
+                let (t, r) = parse_rows(&b);
+                steps.push(json!({
+                    "step": "查询服务单（GET 重试）",
+                    "url": qurl, "status": st, "total": t, "count": r.len(),
+                    "ms": now_ms(t0),
+                }));
+                (t, r)
+            }
+            Err(_) => (total, rows),
+        }
+    } else {
+        (total, rows)
+    };
+
+    let first = rows.first().cloned().unwrap_or(Value::Null);
+    let found = !rows.is_empty();
+    let message = if found {
+        format!("查到服务单 {no}，已返回第一条")
+    } else {
+        format!("没查到服务单 {no}，接口返回 {st_query}")
+    };
+
+    json!({
+        "ok": true,
+        "found": found,
+        "stage": "done",
+        "serviceNo": no,
+        "total": total,
+        "count": rows.len(),
+        "ticket": first,
+        "queryUrl": query_url,
+        "serviceNoField": field,
+        "frameUrl": frame_url,
+        "message": message,
+        "steps": steps,
+        "elapsedMs": now_ms(t0),
+    })
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+async fn fetch(
+    http: &reqwest::Client,
+    url: &str,
+    cookies: &mut Vec<(String, String)>,
+    referer: Option<&str>,
+) -> Result<(u16, String, String), String> {
+    let mut req = http.get(url).header("User-Agent", UA);
+    let ck = cookie_header(cookies);
+    if !ck.is_empty() {
+        req = req.header("Cookie", ck);
+    }
+    if let Some(r) = referer {
+        req = req.header("Referer", r);
+    }
+    let res = req.send().await.map_err(|e| format!("请求失败：{e}"))?;
+    let status = res.status().as_u16();
+    let final_url = res.url().to_string();
+    merge_cookies(cookies, &res);
+    let body = res.text().await.unwrap_or_default();
+    Ok((status, final_url, body))
+}
+
+/// 登录地址 → 站点目录，例如 `https://host/main/login.html` → `https://host/main/`。
+fn site_base(raw: &str) -> String {
+    let u = normalize_url(raw);
+    match reqwest::Url::parse(&u) {
+        Ok(p) => {
+            let mut s = format!("{}://{}", p.scheme(), p.host_str().unwrap_or(""));
+            if let Some(port) = p.port() {
+                s.push_str(&format!(":{port}"));
+            }
+            let dir = p.path().rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            s.push_str(&format!("{dir}/"));
+            s
+        }
+        Err(_) => u,
+    }
+}
+
+/// 首页里挑一个 src 命中关键字的 iframe（如 pagekey="BasicServiceSupportsSingle-10"）。
+fn find_frame_src(html: &str, keys: &[&str]) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let keys: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+    let mut i = 0usize;
+    while let Some(p) = lower[i..].find("<iframe") {
+        let s = i + p;
+        let e = lower[s..].find('>').map(|x| s + x).unwrap_or(html.len());
+        let tag = &html[s..e];
+        let blob = tag.to_ascii_lowercase();
+        if keys.iter().any(|k| blob.contains(k.as_str())) {
+            if let Some(src) = attr(tag, "src") {
+                if !src.trim().is_empty() {
+                    return Some(src.trim().to_string());
+                }
+            }
+        }
+        i = e.max(s + 7);
+    }
+    None
+}
+
+/// 页面里 datagrid 的查询地址：`url: 'x'` / `url = "x"`。
+fn find_grid_url(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut hits: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while let Some(p) = lower[i..].find("url") {
+        let at = i + p;
+        i = at + 3;
+        let prev_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        if !prev_ok {
+            continue;
+        }
+        let tail = &html[at + 3..];
+        let tail_l = &lower[at + 3..];
+        let trimmed = tail.trim_start();
+        let trimmed_l = tail_l.trim_start();
+        if !(trimmed_l.starts_with(':') || trimmed_l.starts_with('=')) {
+            continue;
+        }
+        let after = trimmed[1..].trim_start();
+        let val = if let Some(x) = after.strip_prefix('\'') {
+            x.split('\'').next()
+        } else if let Some(x) = after.strip_prefix('"') {
+            x.split('"').next()
+        } else {
+            None
+        };
+        if let Some(v) = val {
+            let v = v.trim();
+            if !v.is_empty() && !v.starts_with("data:") {
+                hits.push(v.to_string());
+            }
+        }
+        let _ = trimmed;
+    }
+    let score = |u: &str| -> usize {
+        let l = u.to_ascii_lowercase();
+        ["query", "list", "search", "task", "ticket", "grid", "page", "data"]
+            .iter()
+            .filter(|k| l.contains(*k))
+            .count()
+    };
+    hits.into_iter().max_by_key(|u| score(u))
+}
+
+/// 找「服务单号」输入框的字段名：先看标签文本附近的 input，再按字段名猜。
+fn find_no_field(html: &str) -> Option<String> {
+    for label in ["服务单号", "工单号", "单号", "服务编号"] {
+        let mut from = 0usize;
+        while let Some(p) = html[from..].find(label) {
+            let at = from + p;
+            from = at + label.len();
+            let lo = at.saturating_sub(500);
+            let hi = (at + 500).min(html.len());
+            let win = &html[lo..hi];
+            let center = at - lo;
+            if let Some(name) = nearest_input_name(win, center) {
+                return Some(name);
+            }
+        }
+    }
+    let names: Vec<String> = input_fields(html).into_iter().map(|(n, _, _)| n).collect();
+    for n in &names {
+        let l = n.to_ascii_lowercase();
+        let kind = l.contains("service") || l.contains("ticket") || l.contains("order") || l.contains("bill");
+        let id = l.contains("no") || l.contains("code") || l.contains("num") || l.contains("id");
+        if kind && id {
+            return Some(n.clone());
+        }
+    }
+    for n in &names {
+        let l = n.to_ascii_lowercase();
+        if l.contains("no") || l.contains("code") {
+            return Some(n.clone());
+        }
+    }
+    None
+}
+
+fn nearest_input_name(win: &str, center: usize) -> Option<String> {
+    let lower = win.to_ascii_lowercase();
+    let mut best: Option<(usize, String)> = None;
+    let mut i = 0usize;
+    while let Some(p) = lower[i..].find("<input") {
+        let s = i + p;
+        let e = lower[s..].find('>').map(|x| s + x).unwrap_or(win.len());
+        let tag = &win[s..e];
+        if let Some(n) = attr(tag, "name") {
+            let n = n.trim().to_string();
+            if !n.is_empty() {
+                let dist = if s > center { s - center } else { center - s };
+                if best.as_ref().map(|(d, _)| dist < *d).unwrap_or(true) {
+                    best = Some((dist, n));
+                }
+            }
+        }
+        i = e.max(s + 6);
+    }
+    best.map(|(_, n)| n)
+}
+
+/// 解析查询结果：EasyUI `{total, rows}`、`{data:{list}}`、顶层数组都认；
+/// 不是 JSON 就按 HTML 表格取第一行（表头当字段名）。
+fn parse_rows(body: &str) -> (Option<u64>, Vec<Value>) {
+    let t = body.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        let total = ["total", "count", "recordsTotal", "totalCount"]
+            .iter()
+            .find_map(|k| v.get(*k).and_then(|x| x.as_u64()))
+            .or_else(|| {
+                v.get("data")
+                    .and_then(|d| d.get("total"))
+                    .and_then(|x| x.as_u64())
+            });
+        if let Some(arr) = v.as_array() {
+            return (total.or(Some(arr.len() as u64)), arr.clone());
+        }
+        let paths: Vec<Vec<&str>> = vec![
+            vec!["rows"],
+            vec!["data", "rows"],
+            vec!["data", "list"],
+            vec!["data", "records"],
+            vec!["data", "data"],
+            vec!["list"],
+            vec!["records"],
+            vec!["result", "rows"],
+            vec!["result", "list"],
+        ];
+        for path in paths {
+            let mut cur = &v;
+            let mut ok = true;
+            for k in &path {
+                match cur.get(*k) {
+                    Some(n) => cur = n,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if let Some(arr) = cur.as_array() {
+                    return (total.or(Some(arr.len() as u64)), arr.clone());
+                }
+            }
+        }
+        return (total, Vec::new());
+    }
+    (None, html_table_rows(body))
+}
+
+fn html_table_rows(html: &str) -> Vec<Value> {
+    let lower = html.to_ascii_lowercase();
+    let Some(ts) = lower.find("<table") else {
+        return Vec::new();
+    };
+    let te = lower[ts..].find("</table>").map(|x| ts + x).unwrap_or(html.len());
+    let table = &html[ts..te];
+    let tlower = table.to_ascii_lowercase();
+    let mut header: Vec<String> = Vec::new();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut i = 0usize;
+    while let Some(p) = tlower[i..].find("<tr") {
+        let s = i + p;
+        let e = tlower[s..].find("</tr>").map(|x| s + x).unwrap_or(table.len());
+        let row = &table[s..e];
+        let rl = row.to_ascii_lowercase();
+        if rl.contains("<th") {
+            header = cells(row, "th")
+                .into_iter()
+                .map(|c| strip_tags(&c))
+                .collect();
+        } else {
+            let vals: Vec<String> = cells(row, "td")
+                .into_iter()
+                .map(|c| strip_tags(&c))
+                .collect();
+            if !vals.is_empty() {
+                let mut obj = serde_json::Map::new();
+                for (idx, v) in vals.iter().enumerate() {
+                    let key = header
+                        .get(idx)
+                        .filter(|h| !h.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("col{}", idx + 1));
+                    obj.insert(key, Value::String(v.clone()));
+                }
+                rows.push(Value::Object(obj));
+                if rows.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        i = e.max(s + 3);
+    }
+    rows
+}
+
+fn cells(row: &str, tag: &str) -> Vec<String> {
+    let lower = row.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(p) = lower[i..].find(open.as_str()) {
+        let s = i + p;
+        let gt = match lower[s..].find('>') {
+            Some(x) => s + x,
+            None => break,
+        };
+        let ce = lower[gt..].find(close.as_str()).map(|x| gt + x).unwrap_or(row.len());
+        out.push(row[gt + 1..ce].to_string());
+        i = (ce + close.len()).max(gt + 1);
+        if i >= row.len() {
+            break;
+        }
+    }
+    out
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .trim()
+        .to_string()
+}
+
+// ---------------------------------------------------------------- 示例系统：IT服务支持 / 基础服务支持
+
+/// 示例首页：菜单里挂「IT服务支持 → 基础服务支持」，iframe 用真实系统的 pagekey 命名。
+pub async fn demo_index() -> Html<&'static str> {
+    Html(DEMO_INDEX_HTML)
+}
+
+pub async fn demo_basic_page() -> Html<&'static str> {
+    Html(DEMO_BASIC_HTML)
+}
+
+pub async fn demo_query_form(Form(f): Form<HashMap<String, String>>) -> Json<Value> {
+    Json(demo_query(&f))
+}
+
+pub async fn demo_query_get(axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>) -> Json<Value> {
+    Json(demo_query(&q))
+}
+
+fn demo_query(params: &HashMap<String, String>) -> Value {
+    let no = params
+        .get("serviceNo")
+        .or_else(|| params.get("service_no"))
+        .cloned()
+        .unwrap_or_default();
+    let all: Vec<Value> = vec![
+        json!({
+            "serviceNo": "LMIT2026120001",
+            "title": "打印机无法连接共享队列",
+            "category": "基础服务支持 / 办公设备",
+            "status": "处理中",
+            "priority": "中",
+            "applicant": "李延平",
+            "dept": "创造力服务平台-技术飞鹰",
+            "handler": "IT 值班组",
+            "phone": "138****0000",
+            "applyTime": "2026-12-09 09:12:41",
+            "expectTime": "2026-12-11 18:00:00",
+            "location": "深圳 3F-A12",
+            "content": "共享打印机队列显示离线，重启电脑后仍无法连接。",
+            "remark": "已派单，等待现场处理",
+        }),
+        json!({
+            "serviceNo": "LMIT2026120002",
+            "title": "邮箱附件超过 20MB 无法发送",
+            "category": "基础服务支持 / 邮件",
+            "status": "已完成",
+            "priority": "低",
+            "applicant": "李延平",
+            "dept": "创造力服务平台-技术飞鹰",
+            "handler": "邮箱管理员",
+            "phone": "138****0000",
+            "applyTime": "2026-12-05 14:33:02",
+            "expectTime": "2026-12-06 12:00:00",
+            "location": "深圳 3F-A12",
+            "content": "附件 25MB 提示超出限制，申请临时扩容。",
+            "remark": "已临时放开到 50MB",
+        }),
+        json!({
+            "serviceNo": "LMIT2026120003",
+            "title": "新增同事的域账号开通",
+            "category": "基础服务支持 / 账号",
+            "status": "待受理",
+            "priority": "高",
+            "applicant": "李延平",
+            "dept": "创造力服务平台-技术飞鹰",
+            "handler": "未分配",
+            "phone": "138****0000",
+            "applyTime": "2026-12-10 16:05:19",
+            "expectTime": "2026-12-12 12:00:00",
+            "location": "深圳 3F-A12",
+            "content": "新同事入职，需要开通域账号、邮箱与共享盘权限。",
+            "remark": "",
+        }),
+    ];
+    let rows: Vec<Value> = all
+        .into_iter()
+        .filter(|v| {
+            if no.trim().is_empty() {
+                return true;
+            }
+            v.get("serviceNo")
+                .and_then(|x| x.as_str())
+                .map(|s| s.contains(no.trim()))
+                .unwrap_or(false)
+        })
+        .collect();
+    json!({ "total": rows.len(), "rows": rows })
+}
+
+const DEMO_INDEX_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>理文行政办公系统 · 示例首页</title>
+<style>
+body{margin:0;font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2329;background:#f4f6f8}
+.top{height:46px;background:#1A887D;color:#fff;display:flex;align-items:center;padding:0 18px;font-weight:600}
+.nav{display:flex;height:34px;background:#eef4f3;border-bottom:1px solid #dfe7e5;align-items:center;padding:0 14px;gap:18px;font-size:13px;color:#3d4b4a}
+.nav b{color:#1A887D}
+.nav .on{background:#fff;border:1px solid #dfe7e5;border-bottom-color:#fff;padding:3px 12px;border-radius:3px 3px 0 0;color:#1A887D}
+.wrap{padding:0}
+iframe{width:100%;height:calc(100vh - 80px);border:0;display:block}
+</style></head><body>
+<div class="top">理文行政办公系统 · 示例</div>
+<div class="nav"><span>IT服务支持</span><span>»</span><b>基础服务支持</b><span class="on">基础服务支持</span></div>
+<iframe pagekey="BasicServiceSupportsSingle-10" frameborder="0" src="BasicServiceSupportsSingle.html"></iframe>
+</body></html>"#;
+
+const DEMO_BASIC_HTML: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<title>基础服务支持</title>
+<style>
+body{margin:0;padding:14px;font:13px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2329;background:#fff}
+.bar{display:flex;gap:12px;align-items:center;margin-bottom:12px}
+.bar label{color:#646a73}
+.bar input{height:30px;width:220px;padding:0 9px;border:1px solid #dcdfe6;border-radius:4px}
+.bar button{height:30px;padding:0 16px;border:0;border-radius:4px;background:#1A887D;color:#fff;cursor:pointer}
+table{width:100%;border-collapse:collapse}
+th,td{border:1px solid #e5e8eb;padding:7px 9px;text-align:left;font-size:12.5px}
+th{background:#f5f8f8;color:#4a5553;font-weight:600}
+</style></head><body>
+<div class="bar">
+  <label for="serviceNo">服务单号</label>
+  <input id="serviceNo" name="serviceNo" placeholder="输入服务单号后查询">
+  <button onclick="doQuery()">查询</button>
+</div>
+<table id="dg"><thead><tr><th>服务单号</th><th>标题</th><th>状态</th><th>申请人</th></tr></thead>
+<tbody id="rows"><tr><td colspan="4" style="color:#9aa3ab">点「查询」加载数据</td></tr></tbody></table>
+<script>
+// 真实系统这里是 EasyUI datagrid：查询地址写在 url 上，平台就是从这句里探测查询接口的。
+try { if (window.jQuery) { jQuery('#dg').datagrid({ url: 'query', pagination: true, pageSize: 20 }); } } catch (e) {}
+function doQuery(){
+  var no=document.getElementById('serviceNo').value||'';
+  fetch('query?rows=50&serviceNo='+encodeURIComponent(no)).then(function(r){return r.json()}).then(function(d){
+    var tb=document.getElementById('rows');tb.innerHTML='';
+    (d.rows||[]).forEach(function(x){
+      var tr=document.createElement('tr');
+      [x.serviceNo,x.title,x.status,x.applicant].forEach(function(v){
+        var td=document.createElement('td');td.textContent=v==null?'':v;tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+    if(!(d.rows||[]).length){tb.innerHTML='<tr><td colspan="4" style="color:#9aa3ab">没有数据</td></tr>';}
+  });
+}
+</script>
+</body></html>"#;
+
 // ---------------------------------------------------------------- MCP 服务
 
 fn tool_def() -> Value {
@@ -469,6 +1220,116 @@ fn tool_def() -> Value {
             "required": ["url", "account", "password"]
         }
     })
+}
+
+fn ticket_tool_def() -> Value {
+    json!({
+        "name": "liman_ticket",
+        "description": "登录理文行政办公系统后，进入「IT服务支持 → 基础服务支持」，按服务单号查询，返回第一条记录的全部字段（含标题、状态、申请人、处理人、申请时间等）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "service_no": {
+                    "type": "string",
+                    "description": "要查询的服务单号，例如 LMIT2026120001"
+                },
+                "url": {
+                    "type": "string",
+                    "description": "登录页地址，例如 https://lmofsuat.leemanpaper.com/main/login.html"
+                },
+                "account": { "type": "string", "description": "LM 账号" },
+                "password": { "type": "string", "description": "登录密码" },
+                "org_code": { "type": "string", "description": "组织编码，选填" },
+                "login_method": {
+                    "type": "string",
+                    "enum": ["lm", "domain"],
+                    "default": "lm",
+                    "description": "登录方式，默认 lm（LM 账号）"
+                }
+            },
+            "required": ["service_no", "url", "account", "password"]
+        }
+    })
+}
+
+async fn run_ticket(args: &Value) -> Result<Value, String> {
+    let s = |k: &str| {
+        args.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let service_no = {
+        let a = s("service_no");
+        if a.is_empty() { s("serviceNo") } else { a }
+    };
+    let req = TicketReq {
+        url: s("url"),
+        account: s("account"),
+        password: args
+            .get("password")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        org_code: s("org_code"),
+        login_method: {
+            let m = s("login_method");
+            if m.is_empty() { "lm".to_string() } else { m }
+        },
+        service_no,
+    };
+    if req.url.is_empty() || req.account.is_empty() || req.password.is_empty() || req.service_no.is_empty() {
+        return Err("service_no、url、account、password 都不能为空".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(ticket(&client, req).await)
+}
+
+/// 页面上的「查询服务单」：同一套流程，供理文提单页面直接调用。
+pub async fn ticket_api(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let s = |k: &str| {
+        body.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let service_no = {
+        let a = s("service_no");
+        if a.is_empty() { s("serviceNo") } else { a }
+    };
+    let req = TicketReq {
+        url: s("url"),
+        account: s("account"),
+        password: body
+            .get("password")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        org_code: s("org_code"),
+        login_method: {
+            let m = s("login_method");
+            if m.is_empty() { "lm".to_string() } else { m }
+        },
+        service_no,
+    };
+    if req.url.is_empty() || req.account.is_empty() || req.password.is_empty() || req.service_no.is_empty() {
+        return ApiResponse::fail("登录地址、LM 账号、密码、服务单号都不能为空");
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ApiResponse::fail(format!("创建请求客户端失败：{e}"));
+        }
+    };
+    ApiResponse::ok(ticket(&client, req).await)
 }
 
 async fn run_login(args: &Value) -> Result<Value, String> {
@@ -514,9 +1375,9 @@ pub async fn mcp(Json(req): Json<Value>) -> Json<Value> {
             "protocolVersion": "2025-06-18",
             "capabilities": { "tools": {} },
             "serverInfo": { "name": "liman", "version": "0.1.0" },
-            "instructions": "理文提单：liman_login 用 LM 账号登录理文行政办公系统，返回会话 cookie。"
+            "instructions": "理文提单：liman_login 用 LM 账号登录理文行政办公系统，返回会话 cookie；liman_ticket 走完「IT服务支持 → 基础服务支持」，按服务单号查回第一条记录的全部字段。"
         })),
-        "tools/list" => Ok(json!({ "tools": [tool_def()] })),
+        "tools/list" => Ok(json!({ "tools": [tool_def(), ticket_tool_def()] })),
         "ping" => Ok(json!({})),
         "tools/call" => {
             let name = params.get("name").and_then(|x| x.as_str()).unwrap_or("");
@@ -524,6 +1385,22 @@ pub async fn mcp(Json(req): Json<Value>) -> Json<Value> {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if name == "liman_ticket" {
+                let result = match run_ticket(&args).await {
+                    Ok(v) => {
+                        let failed = !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        json!({
+                            "content": [{ "type": "text", "text": v.to_string() }],
+                            "isError": failed
+                        })
+                    }
+                    Err(e) => json!({
+                        "content": [{ "type": "text", "text": e }],
+                        "isError": true
+                    }),
+                };
+                return Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
+            }
             if name != "liman_login" {
                 Err(format!("未知工具：{name}"))
             } else {
@@ -600,8 +1477,14 @@ pub async fn demo_login(Form(form): Form<HashMap<String, String>>) -> Html<Strin
             now = now
         )
     };
+    // 登录成功后自动进首页，和真实系统一样，方便浏览器流程接着点菜单
+    let auto_refresh = if body.contains("card ok") {
+        r#"<meta http-equiv="refresh" content="2;url=index.html">"#
+    } else {
+        ""
+    };
     Html(format!(
-        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">{auto_refresh}
 <title>理文提单 · 登录结果</title>
 <style>
 body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
@@ -613,7 +1496,8 @@ border-top:3px solid #1A887D}}
 .card.fail .t{{color:#d83931}}
 .l{{margin:6px 0}}.m{{margin-top:14px;font-size:12.5px;color:#8f959e}}
 code{{background:#f5f6f7;padding:1px 5px;border-radius:4px;font-size:12.5px}}
-</style></head><body>{body}</body></html>"#
+</style></head><body>{body}</body></html>"#,
+        auto_refresh = auto_refresh
     ))
 }
 

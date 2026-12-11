@@ -15,7 +15,13 @@ function lmStore() {
 function lmRemember(v) {
   try {
     // 只记地址、账号、组织，密码不落地
-    localStorage.setItem(LM.storeKey, JSON.stringify({ url: v.url, account: v.account, org: v.org }));
+    const prev = lmStore();
+    localStorage.setItem(LM.storeKey, JSON.stringify({
+      url: v.url,
+      account: v.account,
+      org: v.org,
+      ticket: v.ticket !== undefined ? v.ticket : (prev.ticket || ""),
+    }));
   } catch (e) { /* 隐私模式忽略 */ }
 }
 
@@ -38,6 +44,7 @@ function renderLiman(m) {
         </div>
         <div class="lm-hero-tags">
           <span class="lm-hero-tag">LM 账号登录</span>
+          <span class="lm-hero-tag">基础服务支持查单</span>
           <span class="lm-hero-tag ok">MCP 已就绪</span>
         </div>
       </div>
@@ -65,6 +72,22 @@ function renderLiman(m) {
 
       <div class="lm-card">
         <div class="lm-head">
+          <div class="lm-title">服务单查询<span class="lm-tag">IT服务支持 · 基础服务支持</span></div>
+          <div class="lm-ops">
+            <button class="lm-btn" id="lm-tk-go" onclick="lmTicket()">查询</button>
+          </div>
+        </div>
+        <div class="lm-form">
+          <label class="lm-f wide"><span>服务单号</span>
+            <input id="lm-ticket-no" placeholder="例如 LMIT2026120001"
+                   value="${escapeHtml(saved.ticket || "")}"></label>
+        </div>
+        <div class="lm-hint">用上面填的地址 / 账号 / 密码登录，再进 <b>IT服务支持 → 基础服务支持</b> 按单号查询，返回第一条记录的全部字段。</div>
+        <div class="lm-ticket" id="lm-ticket"></div>
+      </div>
+
+      <div class="lm-card">
+        <div class="lm-head">
           <div class="lm-title">MCP 服务<span class="lm-tag ok">已就绪</span></div>
           <div class="lm-ops"><button class="lm-btn ghost" onclick="lmCopyMcp()">复制地址</button></div>
         </div>
@@ -72,6 +95,7 @@ function renderLiman(m) {
           <div class="lm-row"><span>端点</span><code>${escapeHtml(mcp)}</code></div>
           <div class="lm-row"><span>方法</span><code>initialize · tools/list · tools/call</code></div>
           <div class="lm-row"><span>工具</span><code>liman_login(url, account, password, org_code?, login_method?)</code></div>
+          <div class="lm-row"><span>工具</span><code>liman_ticket(service_no, url, account, password, org_code?, login_method?)</code></div>
         </div>
       </div>
 
@@ -135,6 +159,76 @@ async function lmLogin() {
   lmRemember({ url, account, org });
   lmRenderResult(LM.last);
   toast(LM.last.ok ? "登录成功，已拿到会话" : (LM.last.message || "登录失败"));
+}
+
+async function lmTicket() {
+  if (LM.running) return;
+  const url = lmVal("lm-url");
+  const account = lmVal("lm-account");
+  const org = lmVal("lm-org");
+  const password = (document.getElementById("lm-password") || {}).value || "";
+  const no = lmVal("lm-ticket-no");
+
+  if (!url) { toast("先填登录地址"); return; }
+  if (!account) { toast("先填 LM 账号"); return; }
+  if (!password) { toast("先填密码"); return; }
+  if (!no) { toast("先填服务单号"); return; }
+
+  LM.running = true;
+  const btn = document.getElementById("lm-tk-go");
+  if (btn) { btn.classList.add("disabled"); btn.innerText = "查询中…"; }
+  const box = document.getElementById("lm-ticket");
+  if (box) box.innerHTML = `<div class="lm-empty">登录 → 进入 IT服务支持 / 基础服务支持 → 查询中…</div>`;
+
+  let res = null;
+  try {
+    res = await apiPost("/api/modules/liman/ticket", {
+      url,
+      account,
+      password,
+      org_code: org,
+      login_method: "lm",
+      service_no: no,
+    });
+  } catch (e) {
+    res = null;
+  }
+
+  LM.running = false;
+  if (btn) { btn.classList.remove("disabled"); btn.innerText = "查询"; }
+
+  if (!res || !res.success) {
+    const msg = (res && res.message) || "本地服务没响应";
+    if (box) box.innerHTML = `<div class="lm-empty bad">${escapeHtml(msg)}</div>`;
+    toast(msg);
+    return;
+  }
+
+  const d = res.data || {};
+  lmRemember({ url, account, org, ticket: no });
+  lmRenderTicket(d);
+  toast(d.found ? "已返回第一条服务单" : (d.message || "没查到"));
+}
+
+function lmRenderTicket(d) {
+  const box = document.getElementById("lm-ticket");
+  if (!box) return;
+  if (!d || !d.ok) {
+    box.innerHTML = `<div class="lm-empty bad">${escapeHtml((d && d.message) || "查询失败")}</div>`;
+    return;
+  }
+  const t = d.ticket || null;
+  if (!t) {
+    box.innerHTML = `<div class="lm-empty">${escapeHtml(d.message || "没有查到记录")}</div>`;
+    return;
+  }
+  const rows = Object.keys(t)
+    .map((k) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(String(t[k] === null || t[k] === undefined ? "" : t[k]))}</td></tr>`)
+    .join("");
+  const total = d.total === null || d.total === undefined ? d.count : d.total;
+  const engine = d.engine === "browser" ? "无头浏览器执行" : "HTTP 探测";
+  box.innerHTML = `<div class="lm-tk-head">查到 <b>${escapeHtml(String(total))}</b> 条，已返回第一条 · ${engine} · 页面 <code>${escapeHtml(d.queryUrl || d.frameUrl || "")}</code></div>
+    <table class="lm-tk">${rows}</table>`;
 }
 
 function lmRenderResult(r) {

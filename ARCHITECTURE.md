@@ -1138,6 +1138,29 @@ liman_login(url, account, password, org_code?, login_method?)   # login_method: 
 
 前端只需在 `frontend/js/square.js` 的 `SOLE_MODULES` 里加一行就多一个专属模块，样式类 `.m-card.sole` / `.badge.sole` 在 `frontend/css/square.css`。图标在 `frontend/js/config.js` 的 `ICONS` 里按名字加 SVG，后端 `meta.icon` 写这个名字即可。
 
+### 服务单查询：无头浏览器真实点击（v4.22，`src/modules/liman_browser.rs`）
+
+不猜接口，直接开一个 headless Chrome/Edge，用 CDP 在页面上点：
+
+1. `--headless=new --remote-debugging-port=0` 起浏览器，端口从 `user-data-dir/DevToolsActivePort` 读，profile 用完即删；
+2. `Page.navigate` 打开登录页，等 `readyState=complete`；
+3. `Runtime.evaluate` 填账号密码（`input[type=password]` + `name/id` 含 user/account 的框，组织编码选填），点「登录」按钮（找不到按钮才 `form.submit()`）；
+4. 轮询页面状态，等到「密码框消失 + 出现 IT服务支持/基础服务支持 或 BasicServiceSupports iframe」才算进系统；
+5. 点菜单：已有 `BasicServiceSupports` iframe 就跳过，否则点「基础服务支持」，没有就先点「IT服务支持」展开；
+6. `Page.getFrameTree` 找该 iframe，`Page.createIsolatedWorld` 拿独立执行上下文（跨域 iframe 也能操作）；
+7. 在 frame 里填「服务单号」（按标签文本 `服务单号/工单号/单号` 匹配最近的输入框），点「查询」；
+8. 轮询表格：EasyUI `.datagrid-btable tr.datagrid-row` 或普通 `table tbody tr`，出现「没有数据/共 0 条」也提前结束；
+9. 读第一条：EasyUI 用 `.datagrid-header .datagrid-cell` 当列名、`.datagrid-row` 首行当值；普通表格用 `thead th` + `tbody tr` 首行；
+10. 顺手 `Page.captureScreenshot` 存档到 `.platform_data/liman-shots/`（只留最近 30 张），路径放在结果的 `shot` 里。
+
+浏览器探测顺序：`LIMAN_BROWSER` 环境变量 → Windows 的 Chrome/Edge（Program Files、Program Files (x86)、LOCALAPPDATA）→ macOS 的 Chrome/Edge/Chromium → Linux 的 google-chrome/chromium/microsoft-edge。Windows 启动带 `CREATE_NO_WINDOW`，不弹黑框。
+
+没有浏览器时才退回 HTTP 探测（`ticket_http`：拉首页找 iframe → 找 datagrid 的 `url:` → 提交 `page/rows/单号`）。结果里的 `engine` 字段写明 `browser` 还是 `http`，页面会显示「无头浏览器执行 / HTTP 探测」。
+
+入口：MCP 工具 `liman_ticket(service_no, url, account, password, org_code?, login_method?)`、页面接口 `POST /api/modules/liman/ticket`、示例系统 `/api/modules/liman/demo/index.html`。
+
+实测（本机 Chrome headless + 示例系统）：命中 4–5 秒，查不到 4 秒（早期空等 25 秒的问题已修，`wait_for` 拿到非空结果立即返回）。
+
 ## 设备指令 GDGJ（群消息 → 播报）
 
 群里发一条 `GDGJ-曲目-次数`，机器人就往设备下发对应播报，例如 `GDGJ-1-3` = 第 1 首播 3 遍。
@@ -1170,3 +1193,38 @@ liman_login(url, account, password, org_code?, login_method?)   # login_method: 
 - 协议层没删：`ACTIONS` 里 37 条指令仍在，`/api/modules/light/cmd` 仍可直接发 `play / play_track / combo_play` 等，只是页面不再摆出来。
 
 实测：`GDGJ-1-3` → `7EFF0921010101010101FED1EF`、`GDGJ-1-1` → `7EFF0603000001FEF7EF`、`GDGJ-2-7-2` → `7EFF072102070207FEC7EF`；`GDGJ-0-5` 被拦下并提示「指令格式不对，写成 GDGJ-曲目-次数」。
+
+## 端口占用：旧实例接管（v4.23）
+
+双击 exe 时 8899 上常常还挂着上一次启动的实例。旧逻辑在端口被占时只会「把浏览器指向已有服务然后自己退出」，
+一旦那个旧实例是从别处（比如压缩包临时目录）跑起来的、旁边没有 `frontend/`，用户看到的就是
+`127.0.0.1:8899` 的 **HTTP ERROR 404**，而新解压目录里的 `frontend/` 明明在。
+
+现在的启动流程（`src/main.rs` bind 失败分支）：
+
+1. `GET /api/ping` 判活；新版本 `ping` 返回 `{ok, app:"platform", version, pid}`。
+2. 对面是本程序（`data.app == "platform"`，或退回进程名判断）→ 用 `taskkill /PID <pid> /F`（Windows）/ `kill -9`（macOS、Linux）结束它，
+   然后最多等 6 秒重新 bind，由当前这份代码接管 8899。
+3. 对面是别的程序 → 不再占用用户视线，直接往后退：8899 → 8900 → … → 8909 找可用端口，
+   窗口首行打印「✅ 本地服务已启动: http://127.0.0.1:<真实端口>」，浏览器打开真实端口。
+4. 跨平台定位进程：Windows 用 `netstat -ano -p tcp` 取 PID、`tasklist` / PowerShell 取进程名、`taskkill` 结束；
+   macOS / Linux 用 `lsof` 取 PID、`ps -o comm=` 取进程名。全部走 `resolve_cmd`（绝对路径优先），
+   因为双击启动时 PATH 可能很干净，直接 `Command::new("kill")` 会 `No such file or directory`。
+
+实测（macOS）：同端口起第二个实例 → 打印「端口 8899 上是本程序的旧实例（pid 19668），先结束它…」，旧进程被杀、新进程接管 8899；
+用 python 的 `http.server` 占住 8895 → 打印「端口 8895 被 Python 占用，换端口启动」，自动落到 8896，且没有误杀。
+
+## 发布产物：默认单文件 exe（v4.24）
+
+交付形态从「platform.exe + frontend\ 两件套」改为**默认单文件**：前端用 `rust-embed` 编进二进制，
+解压出来只有 `platform.exe`（+ 一份 README.txt），双击即开，不再依赖旁边有没有 `frontend\`。
+两件套（改前端不用重编）仍保留：把 `SINGLE_FILE` 改成 false / `pack.ps1 light` 不带 `-Single`。
+
+- `.github/workflows/build-windows.yml`：`SINGLE_FILE: true`（feature 追加 `embed-frontend`），
+  artifact 路径仍是 `dist/platform-<TAG>/*`，解压后没有 `dist\`、没有内层 zip。
+- `scripts/pack.ps1`：zip 用 `Compress-Archive -Path $Out\*`，压目录内容而不是目录本身，解压出来直接是 exe。
+- 注意 `rust-embed` 的 debug 行为：**debug 构建不把前端编进二进制，运行时读磁盘 `frontend/`**，
+  只有 release 才真正内嵌。所以验证单文件必须用 `--release`，debug 版把 `frontend/` 移走会 404（这是预期，不是 bug）。
+- 实测（release，light,liman,embed-frontend）：把 exe 单拷到空目录、同时移走源码 `frontend/`，启动日志打印
+  「📦 前端目录: 已编进二进制（内嵌）」，首页 4441 字节、`/css/base.css` 200 正常返回；macOS aarch64 体积 5.8 MB。
+
