@@ -67,6 +67,11 @@ function renderLiman(m) {
           <label class="lm-f"><span>组织编码</span>
             <input id="lm-org" placeholder="选填" value="${escapeHtml(saved.org || "")}"></label>
         </div>
+        <div class="lm-switch">
+          <label class="lm-chk"><input type="checkbox" id="lm-headed"
+            ${saved.headed === false ? "" : "checked"}> <span>显示浏览器窗口</span></label>
+          <div class="lm-chk-s">勾上就走有界面 Chrome，能看着它一路点；关掉就后台无头执行（MCP 走无头）</div>
+        </div>
         <div class="lm-hint">登录方式固定为 <b>LM 账号</b>（提交 <code>loginMethod=false</code>），域账号不支持。地址填登录页本身即可，提交地址从页面表单里读。</div>
       </div>
 
@@ -110,6 +115,11 @@ function renderLiman(m) {
   if (LM.last) lmRenderResult(LM.last);
 }
 
+function lmHeaded() {
+  const el = document.getElementById("lm-headed");
+  return !el || !!el.checked;
+}
+
 function lmVal(id) {
   const el = document.getElementById(id);
   return el ? String(el.value || "").trim() : "";
@@ -130,7 +140,7 @@ async function lmLogin() {
   const btn = document.getElementById("lm-go");
   if (btn) { btn.classList.add("disabled"); btn.innerText = "登录中…"; }
   const box = document.getElementById("lm-result");
-  if (box) box.innerHTML = `<div class="lm-empty">正在打开登录页、解析表单并提交…</div>`;
+  if (box) box.innerHTML = `<div class="lm-empty">${lmHeaded() ? "正在弹出 Chrome 窗口" : "正在后台打开"}登录页、解析表单并提交…</div>`;
 
   let res = null;
   try {
@@ -140,6 +150,7 @@ async function lmLogin() {
       password,
       org_code: org,
       login_method: "lm",
+      headless: !lmHeaded(),
     });
   } catch (e) {
     res = null;
@@ -156,7 +167,7 @@ async function lmLogin() {
   }
 
   LM.last = res.data || {};
-  lmRemember({ url, account, org });
+  lmRemember({ url, account, org, headed: lmHeaded() });
   lmRenderResult(LM.last);
   toast(LM.last.ok ? "登录成功，已拿到会话" : (LM.last.message || "登录失败"));
 }
@@ -189,6 +200,7 @@ async function lmTicket() {
       org_code: org,
       login_method: "lm",
       service_no: no,
+      headless: !lmHeaded(),
     });
   } catch (e) {
     res = null;
@@ -205,7 +217,7 @@ async function lmTicket() {
   }
 
   const d = res.data || {};
-  lmRemember({ url, account, org, ticket: no });
+  lmRemember({ url, account, org, ticket: no, headed: lmHeaded() });
   lmRenderTicket(d);
   toast(d.found ? "已返回第一条服务单" : (d.message || "没查到"));
 }

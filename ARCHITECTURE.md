@@ -1271,3 +1271,13 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
   「平台只持有其中 1 条」改成「飞书侧有 N 条长连接，本机没连」，避免误导。
 - 前端版本 4.27。截图：`shots/light-stop-mute-v427.png`。
 
+
+## 理文提单：可切有界面浏览器调试（v4.28）
+
+调试阶段不用无头：理文页「自动登录」卡片下多了 **显示浏览器窗口** 开关（默认勾选），勾上就走有界面 Chrome，能看着它一路点；关掉即后台无头执行。
+
+- 后端：`liman_browser::launch_with(headless)` → 有头时去掉 `--headless=new`、加 `--window-position=80,60 --new-window`；`login_probe(.., headless)` / `run(.., headless)` 透传。
+- 窗口停留：`Browser.hold`（有头 12 秒、无头 0）。`Drop` 里有头时把子进程丢给后台线程 `sleep(hold)` 再 kill + 删 profile，不阻塞 tokio 线程，也保证接口先回包、窗口还能看。
+- 接口：`POST /api/modules/liman/run`、`/api/modules/liman/ticket` 都认 `headless` 字段（`false`/`"false"`/`"0"` = 有头），缺省 `true`。
+- MCP（`liman_login` / `liman_ticket`）固定无头 —— AI 调用不需要弹窗。
+- 实测（demo）：有头登录 3.7 s、有头查单 5.2 s，均 `engine:"browser"`；`ticket.ticket` 返回第一条记录 `{服务单号, 标题, 状态, 申请人}`。

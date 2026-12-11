@@ -19,17 +19,36 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 
 /// 浏览器句柄：Drop 时杀掉进程并清掉临时 profile。
 pub struct Browser {
-    child: Child,
+    child: Option<Child>,
     port: u16,
     profile: PathBuf,
     exe: PathBuf,
+    /// 有头模式下窗口多留几秒再关，让用户看清结果；0 表示立刻关。
+    hold: u64,
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        let profile = self.profile.clone();
+        let hold = self.hold;
+        if hold > 0 {
+            // 别在 tokio 线程里 sleep：丢给一个后台线程，睡够再关窗清 profile
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(hold));
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(&profile);
+            });
+            return;
+        }
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&profile);
     }
 }
 
@@ -91,7 +110,13 @@ fn candidates() -> Vec<PathBuf> {
 }
 
 impl Browser {
+    /// 无头模式（后台跑，用户看不见）。
     pub fn launch() -> Result<Self, String> {
+        Self::launch_with(true)
+    }
+
+    /// `headless = false` 时开一个有界面的浏览器窗口，方便盯着看它到底点了什么。
+    pub fn launch_with(headless: bool) -> Result<Self, String> {
         let exe = candidates()
             .into_iter()
             .find(|p| p.is_file())
@@ -106,18 +131,24 @@ impl Browser {
         std::fs::create_dir_all(&profile).map_err(|e| format!("建临时目录失败：{e}"))?;
 
         let mut cmd = Command::new(&exe);
-        cmd.arg("--headless=new")
-            .arg("--disable-gpu")
+        if headless {
+            cmd.arg("--headless=new").arg("--hide-scrollbars");
+        }
+        cmd.arg("--disable-gpu")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-extensions")
             .arg("--disable-background-networking")
             .arg("--disable-sync")
-            .arg("--hide-scrollbars")
+            .arg("--disable-blink-features=AutomationControlled")
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("--window-size=1360,1000")
-            .arg("about:blank")
+            .arg("--window-size=1360,1000");
+        if !headless {
+            // 有头模式：窗口放左上角，别挡住任务栏
+            cmd.arg("--window-position=80,60").arg("--new-window");
+        }
+        cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -136,10 +167,11 @@ impl Browser {
             if let Ok(txt) = std::fs::read_to_string(&port_file) {
                 if let Some(port) = txt.lines().next().and_then(|l| l.trim().parse::<u16>().ok()) {
                     return Ok(Self {
-                        child,
+                        child: Some(child),
                         port,
                         profile,
                         exe,
+                        hold: if headless { 0 } else { 12 },
                     });
                 }
             }
@@ -363,16 +395,17 @@ pub async fn login_probe(
     account: &str,
     password: &str,
     org_code: &str,
+    headless: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let br = Browser::launch()?;
+    let br = Browser::launch_with(headless)?;
     let exe = br.exe_name();
     let mut cdp = Cdp::attach(br.port).await?;
     cdp.call("Page.enable", json!({})).await?;
     cdp.call("Runtime.enable", json!({})).await?;
 
     let mut steps: Vec<Value> = vec![json!({
-        "step": "启动无头浏览器",
+        "step": if headless { "启动无头浏览器" } else { "启动浏览器窗口" },
         "browser": exe,
         "ms": t0.elapsed().as_millis() as u64,
     })];
@@ -633,16 +666,17 @@ pub async fn run(
     password: &str,
     org_code: &str,
     service_no: &str,
+    headless: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
-    let br = Browser::launch()?;
+    let br = Browser::launch_with(headless)?;
     let exe = br.exe_name();
     let mut cdp = Cdp::attach(br.port).await?;
     cdp.call("Page.enable", json!({})).await?;
     cdp.call("Runtime.enable", json!({})).await?;
 
     let mut steps: Vec<Value> = vec![json!({
-        "step": "启动无头浏览器",
+        "step": if headless { "启动无头浏览器" } else { "启动浏览器窗口" },
         "browser": exe,
         "ms": t0.elapsed().as_millis() as u64,
     })];

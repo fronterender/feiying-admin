@@ -120,6 +120,18 @@ impl WorkModule for LimanModule {
 
 // ---------------------------------------------------------------- 登录流程
 
+/// 请求里的 `headless`：默认 true（后台跑）；显式传 false 就弹出浏览器窗口。
+fn read_headless(body: &Value) -> bool {
+    body.get("headless")
+        .and_then(|x| x.as_bool())
+        .or_else(|| {
+            body.get("headless")
+                .and_then(|x| x.as_str())
+                .map(|s| s != "false" && s != "0")
+        })
+        .unwrap_or(true)
+}
+
 pub struct LoginReq {
     pub url: String,
     pub account: String,
@@ -509,8 +521,15 @@ pub async fn run_api(
     }
 
     let login_url = normalize_url(&url);
-    match crate::modules::liman_browser::login_probe(&login_url, &account, &password, &org_code)
-        .await
+    let headless = read_headless(&body);
+    match crate::modules::liman_browser::login_probe(
+        &login_url,
+        &account,
+        &password,
+        &org_code,
+        headless,
+    )
+    .await
     {
         Ok(v) => ApiResponse::ok(v),
         Err(e) => {
@@ -544,6 +563,11 @@ pub async fn run_api(
 }
 
 pub async fn ticket(http: &reqwest::Client, req: TicketReq) -> Value {
+    ticket_opt(http, req, true).await
+}
+
+/// 与 `ticket` 相同，但可以指定浏览器是不是有头（`false` = 弹出窗口让人看着）。
+pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool) -> Value {
     if req.service_no.trim().is_empty() {
         return json!({
             "ok": false,
@@ -559,6 +583,7 @@ pub async fn ticket(http: &reqwest::Client, req: TicketReq) -> Value {
         &req.password,
         &req.org_code,
         req.service_no.trim(),
+        headless,
     )
     .await
     {
@@ -1398,7 +1423,8 @@ pub async fn ticket_api(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
             return ApiResponse::fail(format!("创建请求客户端失败：{e}"));
         }
     };
-    ApiResponse::ok(ticket(&client, req).await)
+    let headless = read_headless(&body);
+    ApiResponse::ok(ticket_opt(&client, req, headless).await)
 }
 
 async fn run_login(args: &Value) -> Result<Value, String> {
