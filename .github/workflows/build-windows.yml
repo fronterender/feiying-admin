@@ -1,8 +1,11 @@
-name: Build Rust Windows EXE
+name: Build Windows EXE
 
+# 产物形态：exe + frontend 目录（不内嵌前端），改界面直接改 frontend 里的文件，刷新即生效。
+# 需要单文件 exe 时，把构建命令的 features 加上 embed-frontend，并删掉拷 frontend 那一步。
 on:
   push:
-    branches: [ "master" ]
+    branches: [ master, main ]
+    tags: [ "v*" ]
   workflow_dispatch:
 
 jobs:
@@ -13,35 +16,53 @@ jobs:
       - name: 1. 检出代码
         uses: actions/checkout@v4
 
-      - name: 2. 安装 Rust 工具链 (指定 MSVC 目标)
+      - name: 2. 安装 Rust 工具链（MSVC 目标）
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: 3. 执行自定义打包脚本
-        run: |
-          .\scripts\pack.ps1 light -Single
+      - name: 3. 缓存 cargo 构建结果
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
 
-        env:
-          # 静态链接运行库，确保打出来的 exe 在任何 Win10 免安装直接跑
-          RUSTFLAGS: "-C target-feature=+crt-static"
-          # 防止脚本内部有阻塞（如 pause 或交互提示）
-          CI: true 
+      # 静态链接 C 运行时（+crt-static）由仓库里的 .cargo/config.toml 提供，
+      # 这里不要再设 RUSTFLAGS：环境变量的优先级高于 config，一旦设置会覆盖掉 config 里的配置，
+      # 而且会作用到所有 crate，出问题时很难定位。
+      - name: 4. 编译（release）
+        run: cargo build --release --no-default-features --features light
 
-      - name: 4. 准备上传目录
+      # 全量模块改成：cargo build --release          （默认 features = all-modules）
+      # 单文件 exe 改成：cargo build --release --no-default-features --features light,embed-frontend
+
+      - name: 5. 组装发布目录并压缩
+        shell: pwsh
         run: |
-          mkdir upload
-          
-          # 从你指定的路径复制整个文件夹的内容到 upload 目录
-          # -Recurse 表示递归复制文件夹，-Force 表示覆盖已有文件（防报错）
-          cp -r dist\platform-light\* upload\ -Force
-          
-          # 如果你不仅需要那一个文件夹，之前默认的 target 产物也怕漏，可以保留这两行作为兜底：
-          cp target/x86_64-pc-windows-msvc/release/*.exe upload/ -ErrorAction SilentlyContinue
-          cp target/release/*.exe upload/ -ErrorAction SilentlyContinue
-          
-      - name: 5. 上传生成的产物
+          $out = "dist/platform-light"
+          if (Test-Path $out) { Remove-Item $out -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          if (-not (Test-Path "target/release/platform.exe")) {
+            throw "没找到 target/release/platform.exe，编译可能失败了"
+          }
+          Copy-Item "target/release/platform.exe" "$out/platform.exe" -Force
+          # 前端整目录必须和 exe 同级：exe 是按自己所在目录找 frontend/ 的，缺了就是白屏
+          Copy-Item "frontend" "$out/frontend" -Recurse -Force
+
+          Compress-Archive -Path "$out/*" -DestinationPath "platform-light-windows-x64.zip" -Force
+
+          Write-Host "== 产物清单 =="
+          Get-ChildItem $out -Recurse -File |
+            Select-Object @{n='File';e={$_.FullName.Replace((Get-Location).Path + '\', '')}}, @{n='KB';e={[math]::Round($_.Length/1KB,1)}} |
+            Format-Table -AutoSize
+          Write-Host ("exe 大小: {0:N1} MB" -f ((Get-Item "$out/platform.exe").Length/1MB))
+          Write-Host ("zip 大小: {0:N1} MB" -f ((Get-Item "platform-light-windows-x64.zip").Length/1MB))
+
+      - name: 6. 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: feiyin-platform-windows
-          path: upload/
+          name: platform-light-windows-x64
+          path: |
+            dist/platform-light/**
+            platform-light-windows-x64.zip
+          if-no-files-found: error

@@ -18,8 +18,12 @@
 #   logs       日志检索
 #   stubs      占位卡片（数据报表/权限管理/消息通知/接口调试）
 
+# 注意：这里刻意不用 [Parameter(...)] 之类参数特性。
+# 一旦用了，PowerShell 会把脚本当成"高级脚本"，自动继承通用参数 -Debug / -Verbose 等，
+# 再声明 [switch]$Debug 就会报 “A parameter with the name 'Debug' was defined multiple times”。
+# 简单脚本模式按声明顺序绑定位置参数，`pack.ps1 light -Single` 照样可用。
 param(
-    [Parameter(Position = 0)][string]$Modules = "all",
+    [string]$Modules = "all",
     [switch]$Debug,
     [switch]$Single,
     [switch]$NoZip
