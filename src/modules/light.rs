@@ -747,15 +747,21 @@ async fn write_frame(
         let _ = g.write.flush().await;
 
         // 查询类指令等一帧回包；控制类设备不回，直接返回。
+        // 组合播放（0x21）也要**回头看一小会儿**：它本身不带反馈，但设备找不到文件时会回
+        // 一帧 0x40/06。以前完全不读，那帧就积在 socket 里，把后面的 0x70 查询糊掉，
+        // 于是「明明有这首」也只剩一句「设备报停止」。
         let mut reply: Option<String> = None;
         let mut reply_raw: Option<String> = None;
-        if spec.group == "query" {
+        let want_read = spec.group == "query" || matches!(spec.shape, ArgLayout::Pairs);
+        if want_read {
             // 设备会主动上报播放结束、应答等帧，缓冲区里可能有旧数据：
             // 先收集若干帧，优先取与本次命令字匹配的那一帧，没有再退回第一帧。
             let mut acc: Vec<u8> = Vec::new();
             let mut frames: Vec<Vec<u8>> = Vec::new();
             let mut buf = [0u8; 128];
-            let deadline = Instant::now() + Duration::from_millis(800);
+            // 查询等 800ms；组合播放只等 160ms（正常情况它一声不吭，别为它拖慢下发）
+            let wait_ms = if spec.group == "query" { 800 } else { 160 };
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
@@ -779,9 +785,12 @@ async fn write_frame(
                     }
                 }
             }
+            // 优先本次命令字的回包；其次错误码（0x40 常常是设备对「不带反馈」的指令
+            // （如 0x21）唯一的一句回答，正好说明文件没找到）；再退回第一帧。
             let chosen = frames
                 .iter()
                 .find(|f| f.get(3) == Some(&spec.cmd))
+                .or_else(|| frames.iter().find(|f| f.get(3) == Some(&0x40)))
                 .or_else(|| frames.first())
                 .cloned();
             if let Some(frame) = chosen {
@@ -1765,7 +1774,10 @@ fn extract_text(content: &str) -> String {
 /// - `0` = 循环播放（一直播到「停止」）
 /// - `1` = 播放一遍，播完自己停
 ///
-/// 例：`GDGJ-2-0` = 第 2 首循环；`GDGJ-2-1` = 第 2 首播一遍；`GDGJ-2-5-0` = 02 文件夹第 5 首循环。
+/// 两段式的文件夹默认 **1**（现场音频放文件夹 1），要指定别的就写三段。
+///
+/// 例：`GDGJ-2-0` = 文件夹 1 的第 2 首循环；`GDGJ-2-1` = 同一首播一遍；
+/// `GDGJ-0-2-1` = 根目录第 2 首播一遍；`GDGJ-2-5-0` = 02 文件夹第 5 首循环。
 /// 写 2、3 这类数字一律拒绝——现场只有「循环」和「播一遍」两种念法，留个中间值只会被念错。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GdgjCmd {
@@ -1823,9 +1835,11 @@ pub fn parse_gdgj_detail(text: &str) -> Result<GdgjCmd, String> {
         return Err("没找到 GDGJ 指令".to_string());
     };
     let nums = leading_numbers(&text[at + 4..]);
-    // 两段 = 曲目 + 模式（文件夹 0 根目录）；三段 = 文件夹 + 曲目 + 模式。
+    // 两段 = 曲目 + 模式；三段 = 文件夹 + 曲目 + 模式。
+    // 两段式的默认文件夹是 **1**：现场设备把音频放在文件夹 1 里，早先默认 1 时能播，
+    // v4.41 改成 0（根目录）后 GDGJ-2-1 这种就找不到文件、只剩「已停止」。
     let (folder, track, mode) = match nums.len() {
-        2 => (0, nums[0], nums[1]),
+        2 => (1, nums[0], nums[1]),
         3 => (nums[0], nums[1], nums[2]),
         _ => {
             return Err("格式不对，写成 GDGJ-曲目-0/1，例如 GDGJ-2-0（第 2 首循环）".to_string());
@@ -2119,20 +2133,20 @@ mod gdgj_tests {
         // GDGJ-曲目-模式：两段式，文件夹默认 0（根目录）
         assert_eq!(
             parse_gdgj("GDGJ-2-0"),
-            Some(GdgjCmd { folder: 0, track: 2, times: 0 })
+            Some(GdgjCmd { folder: 1, track: 2, times: 0 })
         );
         assert_eq!(
             parse_gdgj("GDGJ-2-1"),
-            Some(GdgjCmd { folder: 0, track: 2, times: 1 })
+            Some(GdgjCmd { folder: 1, track: 2, times: 1 })
         );
         // 大小写、全角横杠、空格、@ 前缀都能认
         assert_eq!(
             parse_gdgj("@_user_1 gdgj_3_0"),
-            Some(GdgjCmd { folder: 0, track: 3, times: 0 })
+            Some(GdgjCmd { folder: 1, track: 3, times: 0 })
         );
         assert_eq!(
             parse_gdgj("GDGJ 4－1"),
-            Some(GdgjCmd { folder: 0, track: 4, times: 1 })
+            Some(GdgjCmd { folder: 1, track: 4, times: 1 })
         );
         // 三段：GDGJ-文件夹-曲目-模式
         assert_eq!(
@@ -2142,15 +2156,15 @@ mod gdgj_tests {
         // 后面跟一句人话、还带数字，也不能把参数读歪
         assert_eq!(
             parse_gdgj("GDGJ-4-0 请循环第 4 首"),
-            Some(GdgjCmd { folder: 0, track: 4, times: 0 })
+            Some(GdgjCmd { folder: 1, track: 4, times: 0 })
         );
         assert_eq!(
             parse_gdgj("GDGJ-2-1 播 3 次"),
-            Some(GdgjCmd { folder: 0, track: 2, times: 1 })
+            Some(GdgjCmd { folder: 1, track: 2, times: 1 })
         );
         assert_eq!(
             parse_gdgj("GDGJ-2-0，谢谢"),
-            Some(GdgjCmd { folder: 0, track: 2, times: 0 })
+            Some(GdgjCmd { folder: 1, track: 2, times: 0 })
         );
     }
 
@@ -2184,15 +2198,15 @@ mod gdgj_tests {
     fn zero_means_loop_one_means_play_once() {
         // 0 = 循环：两步下发（开单曲循环 + 指定曲目）
         for t in [1u32, 2, 3, 4] {
-            let c = GdgjCmd { folder: 0, track: t, times: 0 };
+            let c = GdgjCmd { folder: 1, track: t, times: 0 };
             assert_eq!(gdgj_action(&c).unwrap(), ("loop_track", String::new()));
         }
         // 1 = 播一遍：组合播放单段，播完自停
         for t in [1u32, 2, 3, 4] {
-            let c = GdgjCmd { folder: 0, track: t, times: 1 };
+            let c = GdgjCmd { folder: 1, track: t, times: 1 };
             assert_eq!(
                 gdgj_action(&c).unwrap(),
-                ("combo_play", format!("00-{t:02}"))
+                ("combo_play", format!("01-{t:02}"))
             );
         }
         // 循环不能生成空参数（0 不是「播 0 遍」）

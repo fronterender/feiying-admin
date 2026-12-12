@@ -562,7 +562,7 @@ function ltRenderCmds() {
           </div>
           ${soundOps}
         </div>
-        <div class="lt-cmd-hint">第 2 段是曲目号；第 3 段<b>只能写 0 或 1</b>：<b>0 = 循环</b>（播到点停止），<b>1 = 播一遍</b>（播完自停）。要指定文件夹写 GDGJ-文件夹-曲目-0/1</div>
+        <div class="lt-cmd-hint">第 2 段是曲目号；第 3 段<b>只能写 0 或 1</b>：<b>0 = 循环</b>，<b>1 = 播一遍</b>。默认播<b>文件夹 1</b>；音频平铺在根目录就写成 GDGJ-0-曲目-0/1</div>
       </div>`;
     }
     // 波特率、机号属于现场施工设置，不在面板上暴露
@@ -781,6 +781,11 @@ async function ltGdgj(btn) {
   const vol = typeof r.device_volume === "number" ? r.device_volume : null;
   const volTip = vol !== null && vol <= 3 ? `；当前音量 ${vol} 偏小，听不清就调到 5 以上` : "";
   const track = typeof r.playing_track === "number" ? r.playing_track : 0;
+  if (r.fallback === "folder") {
+    toast(`${text} 已下发。这首不在原来的文件夹里，已自动换个文件夹重发`, 5000);
+    ltRefreshLogs();
+    return;
+  }
   if (r.fallback === "play_track") {
     // 设备一个回包都没给，说明它不认组合播放，才补发 0x03（指定曲目）
     toast(
@@ -793,10 +798,11 @@ async function ltGdgj(btn) {
   // 第 3 段写 0 = 循环：播就一直播，只有「停止」能结束
   if (r.want_loop === true) {
     if (r.playing === false) {
-      toast(
-        `${text} 已下发。设备回「停止」：可能刚播完一轮或这首不在根目录，没声音就把目录确认一下`,
-        6000
-      );
+      if (r.missed_file) {
+        toast(`${text} 已下发，但设备说找不到这首；平铺在根目录就写 GDGJ-0-${r.want_track}-0`, 6500);
+      } else {
+        toast(`${text} 已下发 · 循环已开`, 2200);
+      }
     } else if (r.playing === true) {
       toast(`${text} 已下发，第 ${r.want_track} 曲正在循环播，点「停止」才会停${volTip}`, 6000);
     } else {
@@ -811,11 +817,16 @@ async function ltGdgj(btn) {
     // 曲目号为 0 = 这台机型不回报曲目号，但 0x42 已经确认「正在播放」
     toast(`${text} 已下发，设备正在播放${track > 0 ? `第 ${r.want_track} 曲` : "（这台机型不回报曲目号）"}${volTip}`, 4200);
   } else if (r.playing === false) {
-    // 采到的是「已停止」：提示音短的话这会儿本来就该播完了，不能当成失败
-    toast(
-      `${text} 已下发，设备当前报「停止」——提示音短的到这会儿已经播完了，听到过就不用管；完全没声音就确认第 ${r.want_track} 首在不在根目录（在文件夹里写 GDGJ-文件夹-${r.want_track}-1）`,
-      6500
-    );
+    if (r.missed_file) {
+      // 设备明说「未找到指定文件」：这是真问题，得说清楚去哪找
+      toast(
+        `${text} 已下发，但设备说找不到这首。先确认设备里到底几首（解压后是不是平铺在根目录）；平铺在根目录就写 GDGJ-0-${r.want_track}-1`,
+        6500
+      );
+    } else {
+      // 只是采样时已经播完（提示音很短），不是失败，别弹红的
+      toast(`${text} 已下发 · 已播完`, 2200);
+    }
   } else {
     toast(`${text} 已下发。设备没回报播放状态（连接可能不稳），听到声音就是正常的${volTip}`, 6000);
   }

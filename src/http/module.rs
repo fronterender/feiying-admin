@@ -883,6 +883,39 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
             if let Ok(dev) = crate::modules::light::pick_device(&cfg, device_id.as_deref()) {
                 let (mut confirmed, mut track, vol, mut play, heard) = sample_playing(&dev).await;
                 let mut fallback = "";
+                // 设备明确回「未找到指定文件」：这首不在这个文件夹里。
+                // 现场两种都有——音频平铺在根目录的（文件夹 0）、放在文件夹 1 里的。
+                // 先把「回复里带未找到」当成文件夹写错，自动换另一个文件夹重发一次，
+                // 而不是让用户自己去猜 folder 到底该写几。
+                let miss = out
+                    .get("reply")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.contains("未找到") || s.contains("0x40"))
+                    .unwrap_or(false);
+                if !confirmed && action == "combo_play" && miss {
+                    let alt = if cmd.folder == 0 { 1 } else { 0 };
+                    let seg = format!("{:02}-{:02}", alt, cmd.track);
+                    if crate::modules::light::send_action(
+                        Some(&dev.id),
+                        "combo_play",
+                        &[],
+                        &seg,
+                        None,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        fallback = "folder";
+                        let r = sample_playing(&dev).await;
+                        confirmed = r.0;
+                        if r.1.is_some() {
+                            track = r.1;
+                        }
+                        if r.3.is_some() {
+                            play = r.3;
+                        }
+                    }
+                }
                 // 退回 0x03 的条件收得很紧：**一个回包都没收到**才算「这台设备不认组合播放」。
                 // 只要设备回过 0x42/0x43（哪怕报「已停止」），就说明指令它看到了——
                 // 提示音常常一两秒就播完，采样时已经是停止状态，这时候再补一帧 0x03
@@ -914,6 +947,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     o.insert("fallback".to_string(), json!(fallback));
                     // 设备有没有回过包：界面据此区分「播完了」和「根本没通」
                     o.insert("heard".to_string(), json!(heard));
+                    // 设备有没有说「未找到文件」：这是真问题，界面要提示；只是播完了就别吓人
+                    o.insert("missed_file".to_string(), json!(miss));
                     // true=确认在播（曲目号或 0x42 播放中）；false=问到回包但都显示没播；null=根本没问到
                     let known = track.is_some() || play.is_some();
                     o.insert("playing".to_string(), json!(if confirmed { Some(true) } else if known { Some(false) } else { None::<bool> }));
