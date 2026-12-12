@@ -445,6 +445,8 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
             v
         })
         .collect();
+    // 本机出口 IP 与它所在的 /24：设备检测默认扫这一段（新设备一般和电脑同网段）
+    let local_ip = crate::modules::light::local_ip().map(|ip| ip.to_string());
     ApiResponse::ok(json!({
         "config": {
             "devices": devices,
@@ -452,6 +454,9 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
             "allow_chats": cfg.allow_chats,
             "trigger_app_ids": cfg.trigger_app_ids,
         },
+        "local_ip": local_ip,
+        "local_subnet": local_ip.as_deref().and_then(crate::modules::light::subnet_of),
+        "default_subnet": crate::modules::light::default_subnet(&cfg),
         "connected": conns.len(),
         "actions": actions
     }))

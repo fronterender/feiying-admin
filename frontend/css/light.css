@@ -32,7 +32,7 @@
 /* 扫描设备 */
 .lt-scan { display: flex; flex-direction: column; gap: 12px; }
 /* 扫描弹窗比默认 460px 宽一点，免得网段/端口/按钮挤到关闭按钮上 */
-.lt-modal-scan { width: 520px; }
+.lt-modal-scan { width: 560px; }
 .lt-scan-bar { display: flex; align-items: center; gap: 8px; flex-wrap: nowrap; min-width: 0; }
 .lt-scan-bar .lt-f-label { width: auto; flex: none; }
 .lt-scan-bar .btn { flex: 0 0 auto; white-space: nowrap; padding-left: 14px; padding-right: 14px; }
@@ -49,10 +49,10 @@
 .lt-scan-row:last-child { border-bottom: none; }
 .lt-scan-dot { width: 7px; height: 7px; border-radius: 50%; background: #34c724; margin-top: 6px; }
 .lt-scan-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.lt-scan-line { display: grid; grid-template-columns: 1fr 56px 70px; align-items: center; gap: 8px; }
+.lt-scan-line { display: grid; grid-template-columns: 1fr 56px auto; align-items: center; gap: 8px; }
 .lt-scan-addr { color: #1f2329; font-size: 12.5px; }
 .lt-scan-ms { color: #8f959e; font-size: 12px; text-align: right; }
-.lt-scan-op { text-align: right; }
+.lt-scan-op { display: flex; align-items: center; justify-content: flex-end; gap: 6px; white-space: nowrap; }
 .lt-scan-sub { display: flex; align-items: center; gap: 8px; }
 .lt-scan-mac { font-size: 11.5px; color: #646a73; cursor: copy; }
 .lt-scan-mac:hover { color: #3370ff; }
@@ -304,3 +304,20 @@
 }
 .lt-mini:hover { border-color: #1A887D; color: #1A887D; }
 .lt-mini.disabled { opacity: .5; pointer-events: none; }
+
+/* 曲目行：停止 / 静音贴右，与输入框同高，视觉上是一条线 */
+.lt-grid-line { align-items: center; }
+.lt-sec-ops-inline { margin-left: auto; }
+.lt-sec-ops-inline .lt-mini { height: 30px; line-height: 28px; }
+
+/* 设备检测：设定目标设备 / 手填地址 */
+.lt-scan-set .lt-f-label { width: 52px; flex: none; }
+.lt-scan-set .lt-in-net { width: 168px; flex: 0 0 168px; }
+.lt-scan-set { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; background: #f7f8fa; border: 1px solid #eff0f1; border-radius: 6px; }
+.lt-scan-target { margin-top: 0; flex-wrap: wrap; gap: 6px 8px; }
+.lt-scan-target select.lt-in { width: 230px; flex: 0 0 230px; }
+.lt-scan-tip { font-size: 12px; color: #8f959e; }
+.lt-pgo.alt { background: transparent; border: 1px solid #3370ff; color: #3370ff; margin-right: 6px; }
+.lt-pgo.alt:hover { background: #eaf1ff; }
+
+.lt-scan-empty { font-size: 12px; line-height: 1.7; color: #8f959e; padding: 8px 2px; }

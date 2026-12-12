@@ -2,7 +2,7 @@
    飞书灯控：多台设备常连接管理 + 单发 / 批量下发
    ========================================================= */
 
-const LT = { devices: [], actions: [], sel: "", busy: false, batchSel: new Set(), stat: {}, trigger: { ids: [], draft: new Set(), enabled: false, items: [] }, logTimer: null, logSig: "" };
+const LT = { devices: [], actions: [], sel: "", localIp: "", localSubnet: "", busy: false, batchSel: new Set(), stat: {}, trigger: { ids: [], draft: new Set(), enabled: false, items: [] }, logTimer: null, logSig: "" };
 
 /** 进入模块时渲染整页。 */
 function renderLight(m) {
@@ -15,8 +15,8 @@ function renderLight(m) {
         <div class="lt-head">
           <div class="lt-title">设备列表<span class="lt-count" id="lt-count"></span></div>
           <div class="lt-head-ops">
-            <button class="lt-add ghost" onclick="ltOpenScan()">扫描设备</button>
-            <button class="lt-add" onclick="ltOpenDevice('')">添加设备</button>
+            <button class="lt-add" onclick="ltOpenScan()">扫描设备</button>
+            <button class="lt-add ghost" onclick="ltOpenDevice('')">添加设备</button>
           </div>
         </div>
         <div class="lt-dev-head">
@@ -73,7 +73,7 @@ function renderLight(m) {
             <button class="btn btn-primary" id="lt-trigger-btn" onclick="ltToggleTrigger()">启用</button>
           </div>
         </div>
-        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，机器人自动下发到设备。</div>
+        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，或 GDGJ-2-4（第 2 曲播 4 遍），机器人收到就自动下发到设备。</div>
       </div>
 
       <div class="lt-card">
@@ -121,6 +121,8 @@ async function ltLoad() {
   const cfg = (res.data && res.data.config) || {};
   LT.devices = cfg.devices || [];
   LT.actions = (res.data && res.data.actions) || [];
+  LT.localIp = (res.data && res.data.local_ip) || "";
+  LT.localSubnet = (res.data && res.data.local_subnet) || "";
   if (!LT.devices.some((d) => d.id === LT.sel)) LT.sel = LT.devices[0] ? LT.devices[0].id : "";
   LT.batchSel.forEach((id) => {
     if (!LT.devices.some((d) => d.id === id)) LT.batchSel.delete(id);
@@ -319,7 +321,7 @@ function ltRenderTrigger() {
   } else if (gone) {
     msg = `${gone} 个凭证已被删除，重新勾选`;
   } else if (!picked) {
-    msg = "勾选凭证后点启用；指令写 GDGJ-曲目-次数（如 GDGJ-1-3 表示第 1 曲播 3 遍）";
+    msg = "勾选凭证后点启用；指令写 GDGJ-曲目-次数（如 GDGJ-2-4 表示第 2 曲播 4 遍）";
   } else if (!ok) {
     msg = "勾的凭证都没有 App Secret（TAT / UAT 收不到消息），去「凭证管理」加应用凭证";
   } else if (!ids.some((id) => (LT.trigger.ws || {})[id] === "connected")) {
@@ -327,7 +329,7 @@ function ltRenderTrigger() {
   } else if (!LT.trigger.hasDevice) {
     msg = "还没有设备，先在上面添加报警灯，否则消息来了无处下发";
   } else if (LT.trigger.enabled) {
-    msg = "群里发「GDGJ-1-3」（曲目 1 播 3 遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
+    msg = "群里发「GDGJ-2-4」（第 2 曲播 4 遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
   } else {
     msg = "点「启用」后开始监听这些机器人的消息";
   }
@@ -386,7 +388,7 @@ function ltRenderDevices() {
   if (cnt) cnt.innerText = LT.devices.length ? ` · ${LT.devices.length} 台` : "";
   if (!box) return;
   if (!LT.devices.length) {
-    box.innerHTML = `<div class="lt-empty">还没有设备，点右上角「扫描设备」或「添加设备」</div>`;
+    box.innerHTML = `<div class="lt-empty">还没有设备：点右上角「扫描设备」扫出局域网里的灯，扫到的地址点「添加」就进清单；已知 IP 也可以直接「添加设备」</div>`;
     return;
   }
   box.innerHTML = LT.devices
@@ -533,15 +535,21 @@ function ltRenderCmds() {
     return;
   }
   box.innerHTML = LT_GROUPS.map(([group, title]) => {
+    // 停止 / 静音都是对"当前正在播的东西"下手，跟曲目同一条线更顺手，所以放在曲目下发右侧
+    const soundOps = `<span class="lt-sec-ops lt-sec-ops-inline">
+             <button class="lt-mini" onclick="ltStop(this)" title="0x16 停止播放（同时关灯）">停止</button>
+             <button class="lt-mini" onclick="ltMute(this)" title="0x06 音量 = 0">静音</button>
+           </span>`;
     if (group === "gdgj") {
       return `<div class="lt-sec">
         <div class="lt-sec-title">曲目</div>
-        <div class="lt-grid">
+        <div class="lt-grid lt-grid-line">
           <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目-次数，例如 GDGJ-1-3 表示第 1 曲播 3 遍">
             <span class="lt-pname">指令</span>
             <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-1-3" />
             <button class="lt-pgo" onclick="ltGdgj(this)">下发</button>
           </div>
+          ${soundOps}
         </div>
         <div class="lt-cmd-hint">第 2 段是曲目号，第 3 段是播报遍数（1-30）；要指定文件夹写 GDGJ-文件夹-曲目-次数</div>
       </div>`;
@@ -550,16 +558,8 @@ function ltRenderCmds() {
     const HIDDEN = ["set_baud", "set_addr"];
     const list = LT.actions.filter((a) => a.group === group && !HIDDEN.includes(a.key));
     if (!list.length) return "";
-    // 声音相关的两个一键操作：停止（取消当前播放）、静音（音量直接归 0）
-    const headOps =
-      group === "setting"
-        ? `<span class="lt-sec-ops">
-             <button class="lt-mini" onclick="ltStop(this)" title="0x16 停止播放（同时关灯）">停止</button>
-             <button class="lt-mini" onclick="ltMute(this)" title="0x06 音量 = 0">静音</button>
-           </span>`
-        : "";
     return `<div class="lt-sec">
-      <div class="lt-sec-title"><span>${title}</span>${headOps}</div>
+      <div class="lt-sec-title"><span>${title}</span></div>
       <div class="lt-grid">${list.map(ltCmdNode).join("")}</div>
     </div>`;
   }).join("");
@@ -1087,9 +1087,35 @@ async function ltDoDelete(id) {
 function ltOpenScan() {
   const d = LT.devices[0] || {};
   const guess = String(d.host || "").match(/^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/);
-  const subnet = guess ? guess[1] : "192.168.0";
+  const subnet = (guess && guess[1]) || LT.localSubnet || "192.168.0";
+  const selfIp = LT.localIp ? `本机 ${LT.localIp}` : "本机 IP 未取到";
   const port = d.port || 23;
-  openModal("扫描设备", `
+  const sel = LT.sel && LT.devices.some((x) => x.id === LT.sel) ? LT.sel : (LT.devices[0] || {}).id || "";
+  const cur = LT.devices.find((x) => x.id === sel) || {};
+  const target = LT.devices.length
+    ? `<div class="lt-scan-set">
+        <div class="lt-scan-bar lt-scan-target">
+          <span class="lt-f-label">设给设备</span>
+          <select class="lt-in lt-in-net" id="lts-target" onchange="ltScanTargetChange()">
+            ${LT.devices
+              .map(
+                (x) => `<option value="${escapeHtml(x.id)}" ${x.id === sel ? "selected" : ""}>${escapeHtml(
+                  x.name || x.id
+                )}（${escapeHtml(x.host)}:${x.port}）</option>`
+              )
+              .join("")}
+          </select>
+        </div>
+        <div class="lt-scan-bar lt-scan-target">
+          <span class="lt-f-label">地址</span>
+          <input class="lt-in lt-in-net lt-mono" id="lts-ip" value="${escapeHtml(cur.host || "")}" placeholder="例如 192.168.0.7" />
+          <span class="lt-f-label">端口</span>
+          <input class="lt-in lt-in-sm" id="lts-port2" value="${escapeHtml(String(cur.port || 23))}" />
+          <button class="btn btn-primary" id="lts-set" onclick="ltApplyAddr(this)">设置 IP</button>
+        </div>
+      </div>`
+    : `<div class="lt-scan-empty">清单还是空的：上面直接「开始扫描」，扫到的结果点行尾「添加」就会进清单（可以连续加）；已经知道 IP 就关掉本窗口用「添加设备」手填。</div>`;
+  openModal("设备检测", `
     <div class="lt-scan">
       <div class="lt-scan-bar">
         <span class="lt-f-label">网段</span>
@@ -1098,7 +1124,8 @@ function ltOpenScan() {
         <input class="lt-in lt-in-sm" id="lts-port" value="${escapeHtml(String(port))}" />
         <button class="btn btn-primary" id="lts-go" onclick="ltScan()">开始扫描</button>
       </div>
-      <div class="lt-scan-hint" id="lts-hint">扫描整个 /24 网段，能建立 TCP 连接的设备会列出来</div>
+      ${target}
+      <div class="lt-scan-hint" id="lts-hint">${selfIp} · 扫描整个 /24 网段，能建立 TCP 连接的设备会列出来</div>
       <div class="lt-scan-list" id="lts-list"></div>
     </div>`);
   const box = document.querySelector("#modal-root .modal");
@@ -1158,7 +1185,12 @@ async function ltScan() {
   const items = data.items || [];
   if (hint) hint.className = "lt-scan-hint";
   if (!items.length) {
-    if (hint) hint.innerText = `${data.subnet || subnet}.1-254 没有发现可连设备（${data.ms || 0}ms）`;
+    if (hint) {
+      hint.innerText = `${data.subnet || subnet}.1-254 没有发现可连设备（${data.ms || 0}ms）`;
+    }
+    if (list) {
+      list.innerHTML = `<div class="lt-scan-empty">同网段还是扫不到时，逐项确认：设备网口/串口服务器是否已上电联网、设备 TCP 端口（常见 23 / 4001）是否和你填的一致、电脑有没有开着代理或 VPN 的 TUN 模式（会改写内网流量）、Wi-Fi 是否开了客户端隔离。新设备出厂 IP 常见 192.168.0.7，如果它在别的网段，先把电脑改到同网段再扫。</div>`;
+    }
     return;
   }
   if (hint) hint.innerText = `发现 ${items.length} 台 · 用时 ${data.ms || 0}ms`;
@@ -1166,9 +1198,15 @@ async function ltScan() {
     list.innerHTML = items
       .map((it) => {
         const addr = `${it.host}:${it.port}`;
-        const op = it.known_id
-          ? `<span class="lt-scan-known">已在清单</span>`
+        const tgt = ltScanTargetId();
+        const isTarget = !!it.known_id && it.known_id === tgt;
+        const setBtn = tgt
+          ? `<button class="lt-pgo alt" onclick="ltFillAddr('${escapeHtml(it.host)}', ${it.port})">填入</button>`
+          : "";
+        const known = it.known_id
+          ? `<span class="lt-scan-known">${isTarget ? "就是这台" : "已在清单"}</span>`
           : `<button class="lt-pgo" onclick="ltScanAdd('${escapeHtml(it.host)}', ${it.port}, '${escapeHtml(it.mac || "")}', this)">添加</button>`;
+        const op = setBtn + known;
         const mac = it.mac
           ? `<span class="lt-scan-mac lt-mono" title="点击复制 MAC" onclick="ltCopyText('${escapeHtml(it.mac)}','MAC')">${escapeHtml(it.mac)}</span>
              <span class="lt-scan-copy" onclick="ltCopyText('${escapeHtml(it.mac)}','MAC')">复制</span>`
@@ -1187,6 +1225,89 @@ async function ltScan() {
       })
       .join("");
   }
+}
+
+function ltScanTargetId() {
+  const el = document.getElementById("lts-target");
+  return el ? String(el.value || "").trim() : "";
+}
+
+/// 把某一行扫到的地址填进上面的「地址/端口」输入框，用户确认后再点「设置 IP」。
+function ltFillAddr(host, port) {
+  const ipEl = document.getElementById("lts-ip");
+  const pEl = document.getElementById("lts-port2");
+  if (!ipEl) return;
+  ipEl.value = host;
+  if (pEl) pEl.value = String(port);
+  ipEl.focus();
+  toast(`已填入 ${host}:${port}，确认后点「设置 IP」`);
+}
+
+/// 切换「设给设备」时，把输入框回填成那台设备当前的地址。
+function ltScanTargetChange() {
+  const id = ltScanTargetId();
+  const dev = LT.devices.find((d) => d.id === id);
+  const ipEl = document.getElementById("lts-ip");
+  const pEl = document.getElementById("lts-port2");
+  if (!dev || !ipEl) return;
+  ipEl.value = dev.host || "";
+  if (pEl) pEl.value = String(dev.port || 23);
+}
+
+/// 校验手填地址后写回选中的设备（名称/超时/自动熄灭都不动）。
+async function ltApplyAddr(btn) {
+  const id = ltScanTargetId();
+  if (!id) {
+    toast("先在设备列表添加一台灯，再回来设 IP");
+    return;
+  }
+  const dev = LT.devices.find((d) => d.id === id) || {};
+  const host = lmVal2("lts-ip");
+  const portRaw = lmVal2("lts-port2");
+  if (!host) {
+    toast("先填设备地址");
+    return;
+  }
+  if (!/^[0-9A-Za-z._:-]+$/.test(host)) {
+    toast("地址只能是 IP 或主机名");
+    return;
+  }
+  const port = Number(portRaw || 23);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    toast("端口需在 1–65535 之间");
+    return;
+  }
+  if (dev.host === host && Number(dev.port) === port) {
+    toast("这台已经是该地址");
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = "设置中…";
+  }
+  let res = null;
+  try {
+    res = await apiPost("/api/modules/light/device", { id, host, port });
+  } catch (e) {
+    res = null;
+  }
+  if (btn) {
+    btn.disabled = false;
+    btn.innerText = "设置 IP";
+  }
+  if (!res || !res.success) {
+    toast((res && res.message) || "设置失败");
+    return;
+  }
+  toast(`已把「${dev.name || "设备"}」的地址改成 ${host}:${port}`);
+  LT.sel = id;
+  await ltLoad();
+  await ltScan();
+}
+
+function lmVal2(id) {
+  const el = document.getElementById(id);
+  return el ? String(el.value || "").trim() : "";
 }
 
 async function ltScanAdd(host, port, mac, btn) {
@@ -1220,9 +1341,11 @@ async function ltScanAdd(host, port, mac, btn) {
   const list = cfg.devices || [];
   const added = list[list.length - 1];
   if (added) LT.sel = added.id;
-  closeModal();
-  toast(`已添加 ${host}:${port}，点「连接」上线`);
-  ltLoad();
+  toast(`已添加 ${host}:${port}，回列表点「连接」上线`);
+  await ltLoad();
+  // 留在弹窗里，重建「设给设备」下拉并重扫一遍，方便接着加下一台
+  ltOpenScan();
+  ltScan();
 }
 
 /// 复制文本到剪贴板（localhost 下 clipboard API 可用，否则退回 execCommand）。

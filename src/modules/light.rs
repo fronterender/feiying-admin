@@ -1313,7 +1313,9 @@ pub fn gdgj_action(cmd: &GdgjCmd) -> Result<(&'static str, String), String> {
             cmd.track, cmd.times
         ));
     }
-    let seg = format!("{:02X}-{:02X}", cmd.folder, cmd.track);
+    // 注意：组合播放的参数是**十进制**两位（parse_pairs 用 parse::<u32>() 解析），
+    // 早先这里写成 {:02X}，曲目 ≥10 时会生成 "0A" 这种十六进制文本，被十进制解析丢掉，导致少播或错播。
+    let seg = format!("{:02}-{:02}", cmd.folder, cmd.track);
     Ok(("combo_play", vec![seg; cmd.times as usize].join(",")))
 }
 
@@ -1582,6 +1584,20 @@ mod gdgj_tests {
         // 多遍走组合播放，曲目号受 255 限制
         let big = GdgjCmd { folder: 1, track: 300, times: 2 };
         assert!(gdgj_action(&big).is_err());
+
+        // GDGJ-2-4：第 2 曲 4 遍
+        let four = GdgjCmd { folder: 1, track: 2, times: 4 };
+        assert_eq!(
+            gdgj_action(&four).unwrap(),
+            ("combo_play", "01-02,01-02,01-02,01-02".to_string())
+        );
+
+        // 两位数曲目必须是十进制：第 10 曲不能写成 0A
+        let ten = GdgjCmd { folder: 1, track: 10, times: 2 };
+        assert_eq!(
+            gdgj_action(&ten).unwrap(),
+            ("combo_play", "01-10,01-10".to_string())
+        );
     }
 }
 

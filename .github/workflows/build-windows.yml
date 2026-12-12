@@ -36,7 +36,7 @@ on:
 
 env:
   # ★★★ 改这一行就行 ★★★
-  MODULE: liman
+  MODULE: light
   # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用（默认）
   #   改成 false 则出「platform.exe + frontend\」两件套，改前端不用重编
   SINGLE_FILE: true

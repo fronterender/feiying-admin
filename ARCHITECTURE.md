@@ -1281,3 +1281,45 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
 - 接口：`POST /api/modules/liman/run`、`/api/modules/liman/ticket` 都认 `headless` 字段（`false`/`"false"`/`"0"` = 有头），缺省 `true`。
 - MCP（`liman_login` / `liman_ticket`）固定无头 —— AI 调用不需要弹窗。
 - 实测（demo）：有头登录 3.7 s、有头查单 5.2 s，均 `engine:"browser"`；`ticket.ticket` 返回第一条记录 `{服务单号, 标题, 状态, 申请人}`。
+
+## 灯控：设备检测 + 手填 IP（v4.29 → v4.30）
+
+原来的「扫描设备」只能把扫到的地址**新增**成一台灯；同一台灯换了 IP 只能删了再加。现在扫描弹窗升级为 **设备检测**，并且 IP 由用户自己填：
+
+- 弹窗标题「设备检测」，上面是网段/端口/开始扫描，下面一块「设给设备 + 地址 + 端口 + 设置 IP」。
+- `设给设备` 下拉列出所有灯及当前地址；切换下拉时「地址/端口」输入框自动回填成那台灯现在的值。
+- 地址栏**手填**：可以直接敲 `192.168.8.166`，也可以点检测结果行尾的「填入」把扫到的地址带进来，确认后再点「设置 IP」。
+- 写回走既有 `POST /api/modules/light/device`（只传 `id`/`host`/`port`，后端 `read_device` 用旧值兜底，名称/超时/自动熄灭/其它字段都不动）。前端校验地址字符集（IP 或主机名）与端口 1–65535，与当前地址相同则提示「这台已经是该地址」。
+- 设备清单为空时弹窗直接提示「先在列表里添加设备，再回来检测和设 IP」——没有目标设备时设 IP 没有意义。
+- 前端函数：`ltOpenScan`（弹窗 + 下拉）、`ltScanTargetId`、`ltScanTargetChange`、`ltFillAddr`、`ltApplyAddr`；CSS：`.lt-scan-set`（灰底块）、`.lt-scan-set .lt-f-label`（52px 对齐）、`.lt-modal-scan` 560px。
+- 实测（v4.30）：报警灯 1 = 192.168.0.7:23 → 扫本机网段出现 `10.233.107.17:8899` → 点「填入」输入框变成该地址、toast「已填入…确认后点设置 IP」→ 手改成 `192.168.8.166:4001` → 点「设置 IP」→ 设备表变 `192.168.8.166:4001`。测试设备已删除。
+- 截图脚本：`scripts/shot_light_scan.py`（复用 `shot_liman_login.py` 的极简 CDP，端口 9334）。
+
+## 设备检测的网段与可达性（v4.31）
+
+- 扫描实现：对 `网段.1`–`网段.254` **并发 TCP connect**（单个超时默认 300ms，可调 80–3000），能建连就记为发现，连上立刻断开不占设备的单连接名额。本机实测 /24 全扫约 0.35–0.9 s。
+- 能不能扫到只看三件事：**同一 /24 段**、**设备 TCP 端口与填的一致**（串口服务器常见 23，也有 4001 等）、**路径上没有劫持**（代理/VPN 的 TUN 会重写内网流量，Wi-Fi 客户端隔离会挡二层互通）。
+- 默认网段：`/api/modules/light/config` 现在多返回 `local_ip` / `local_subnet` / `default_subnet`（`light::local_ip()` 用 UDP connect 取出口 IP，`subnet_of()` 取前三段，`default_subnet()` = 已有设备网段 → 本机网段 → `192.168.0`）。前端 `ltOpenScan` 按 设备首台网段 → `LT.localSubnet` → `192.168.0` 取值，并在提示里显示「本机 x.x.x.x」。
+- 扫不到时的前端提示（`.lt-scan-empty`）：设备是否上电联网、端口是否一致、有无代理/VPN 的 TUN、Wi-Fi 客户端隔离、新设备出厂 IP 常见 `192.168.0.7` 需先把电脑改到同段。
+- 注意：扫到只代表「这台机器该端口开着 TCP」，同一网段里的打印机、路由管理口也会命中；确认是不是灯要在设备列表点「测试」（会发一条查询帧看回应）。
+
+## 灯控：停止 / 静音挪到曲目行（v4.32）
+
+- 位置：从「音量」标题右侧移到「曲目」下发同一行的最右端（`lt-grid-line` + `margin-left:auto`），与输入框同高（30px）成一条线。
+- 原因：停止（0x16）和静音（0x06 + 0）都是对「当前正在播的东西」动手，跟曲目下发同一条线更顺手；音量区只留音量本身的操作。
+- 前端：`light.js` 的 `ltRenderCmds()` 把这两个按钮做成 `soundOps` 常量放进 gdgj 分支，setting 组不再有 `headOps`；`light.css` 新增 `.lt-grid-line` / `.lt-sec-ops-inline`。`ltStop` / `ltMute` 只依赖 `ltCur()`，换位置不用改逻辑。
+
+### 同版修正：设备按「扫描 → 添加」走
+- 问题：清单为空时扫描弹窗写着「先在列表里添加设备，再回来检测」，而视觉上「添加设备」是主按钮，等于把用户赶去手填 IP，跳过扫描。
+- 现在：`扫描设备` 为主按钮、`添加设备` 降为次要；空态文案与扫描弹窗提示都改成「先扫，扫到的点行尾『添加』进清单」。
+- `ltScanAdd()` 成功后不再 `closeModal()`，改为重建弹窗 + 重扫，扫过的行变成「已在清单」，可以接着加下一台。
+- 流程截图脚本：`scripts/shot_light_flow.py`（CDP 9335），产出 `light-empty-v432.png` / `light-scan-empty-v432.png` / `light-scan-add-v432.png`。
+
+## 灯控：GDGJ 曲目指令与消息触发（v4.32 修正）
+
+- 指令语义：`GDGJ-曲目-次数`（`GDGJ-2-4` = 第 2 曲播 4 遍）；要指定文件夹写 `GDGJ-文件夹-曲目-次数`。
+- 映射：1 遍 → `play_track(0x03)` 带曲目号；多遍 → `combo_play(0x21)`，把 `01-02` 重复 times 次（如 `01-02,01-02,01-02,01-02`），播完自动停。
+- **已修 bug**：`gdgj_action` 早先用 `{:02X}` 生成段号，曲目/文件夹 ≥10 会变成 `0A` 这类十六进制文本，而 `parse_pairs` 按十进制 `parse::<u32>()` 解析，导致该段被丢弃——`GDGJ-10-2` 实际只播 1 遍甚至报参数错。现改为 `{:02}`，并加单测锁住 `01-10,01-10`。
+- 两条入口共用同一套解析：界面「曲目」下发走 `POST /api/modules/light/gdgj`；群里消息走 `ws_relay` 的 `message.receive` → `light::on_message`。两者都经 `parse_gdgj` + `gdgj_action` + `send_action`。
+- 消息触发不要求先手动「连接」：`send_dev` 里的 `ensure_connected` 会按需建立短连接。但要求 `feishu_enabled=true`、凭证 `trigger_app_ids` 非空且长连接在 `connected`、且至少有一台设备；未命中会写一条 `log_recv` 记录说明原因。
+- 截图：`scripts/shot_light_trigger.py`（CDP 9336，把视口拉到 2400 高整页截）→ `shots/light-trigger-v432.png`。
