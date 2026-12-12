@@ -953,6 +953,58 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                         }
                     }
                 }
+
+                // 循环没响：`0x08` 是固件原生循环，但有的批次不认。再试组合播放单段，
+                // 最后试 `0x03 指定曲目`。三条都发过还没声，就不是指令的问题了。
+                if !confirmed && !ever && action == "loop_track" {
+                    if cmd.track <= 255 && cmd.folder <= 255 {
+                        let seg = format!("{:02}-{:02}", cmd.folder, cmd.track);
+                        if crate::modules::light::send_action(
+                            Some(&dev.id),
+                            "combo_play",
+                            &[],
+                            &seg,
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            fallback = "combo";
+                            let r = sample_playing(&dev).await;
+                            confirmed = r.0;
+                            ever = r.5;
+                            if r.1.is_some() {
+                                track = r.1;
+                            }
+                            if r.3.is_some() {
+                                play = r.3;
+                            }
+                        }
+                    }
+                    if !confirmed && !ever {
+                        if crate::modules::light::send_action(
+                            Some(&dev.id),
+                            "play_track",
+                            &[cmd.track],
+                            "",
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            fallback = "play_track";
+                            let r = sample_playing(&dev).await;
+                            confirmed = r.0;
+                            ever = r.5;
+                            if r.1.is_some() {
+                                track = r.1;
+                            }
+                            if r.3.is_some() {
+                                play = r.3;
+                            }
+                        }
+                    }
+                }
                 if let Some(o) = out.as_object_mut() {
                     o.insert("fallback".to_string(), json!(fallback));
                     // 设备有没有回过包：界面据此区分「播完了」和「根本没通」

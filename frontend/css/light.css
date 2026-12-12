@@ -145,6 +145,8 @@
 }
 .lt-pgo:hover { background: #e0ebff; }
 .lt-pin-cmd { width: 190px; text-align: left; letter-spacing: .02em; }
+.lt-pin-track { width: 86px; }
+.lt-pin-mode { width: 74px; }
 .lt-cmd-hint { margin-top: 8px; font-size: 11.5px; color: #a0a6ae; }
 
 .lt-btn.disabled, .lt-pgo.disabled { opacity: .5; pointer-events: none; }

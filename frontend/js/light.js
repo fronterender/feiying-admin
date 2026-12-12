@@ -552,17 +552,28 @@ function ltRenderCmds() {
              <button class="lt-mini" onclick="ltMute(this)" title="0x06 音量 = 0">静音</button>
            </span>`;
     if (group === "gdgj") {
+      const sel = LT.gdgjSel || (LT.gdgjSel = { track: 1, mode: "0" });
+      const tracks = Array.from({ length: 60 }, (_, i) => {
+        const n = i + 1;
+        return `<option value="${n}"${n === sel.track ? " selected" : ""}>第 ${n} 首</option>`;
+      }).join("");
       return `<div class="lt-sec">
         <div class="lt-sec-title">曲目</div>
         <div class="lt-grid lt-grid-line">
-          <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目 表示循环，例如 GDGJ-1 = 第 1 曲循环；要播一遍写 GDGJ-2-1">
-            <span class="lt-pname">指令</span>
-            <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-1" />
+          <div class="lt-pitem lt-pitem-gdgj" title="选第几首、选循环还是播一遍，点「下发」">
+            <span class="lt-pname">曲目</span>
+            <select class="lt-pin lt-pin-sel lt-pin-track" id="ltp-track"
+              onchange="ltGdgjRemember()">${tracks}</select>
+            <select class="lt-pin lt-pin-sel lt-pin-mode" id="ltp-mode"
+              onchange="ltGdgjRemember()">
+              <option value="0"${sel.mode === "0" ? " selected" : ""}>循环</option>
+              <option value="1"${sel.mode === "1" ? " selected" : ""}>播一遍</option>
+            </select>
             <button class="lt-pgo" onclick="ltGdgj(this)">下发</button>
           </div>
           ${soundOps}
         </div>
-        <div class="lt-cmd-hint"><b>GDGJ-曲目</b> = 循环（GDGJ-1 第 1 曲循环）；要播一遍写 <b>GDGJ-曲目-1</b>（GDGJ-2-1 第 2 曲播一遍）。音频平铺在根目录、又找不到时就写 GDGJ-0-曲目-0/1</div>
+        <div class="lt-cmd-hint">选好曲目和模式点「下发」：<b>循环</b> = 一直播，点「停止」才停；<b>播一遍</b> = 播完自己停。群里发 <b>GDGJ-1</b>（第 1 首循环）/ <b>GDGJ-2-1</b>（第 2 首播一遍）也一样生效。</div>
       </div>`;
     }
     // 波特率、机号属于现场施工设置，不在面板上暴露
@@ -726,7 +737,14 @@ async function ltVolCheck() {
   }
 }
 
-/** 「曲目」区：把 GDGJ-曲目-次数 直接下发到当前设备。 */
+/** 记住曲目区选的是第几首、什么模式（界面重绘后不跳回第 1 首）。 */
+function ltGdgjRemember() {
+  const t = document.getElementById("ltp-track");
+  const m = document.getElementById("ltp-mode");
+  LT.gdgjSel = { track: t ? Number(t.value) || 1 : 1, mode: m ? String(m.value) : "0" };
+}
+
+/** 「曲目」区：把选中的曲目按选中的模式下发到当前设备。 */
 async function ltGdgj(btn) {
   const d = ltCur();
   if (!d) {
@@ -737,12 +755,13 @@ async function ltGdgj(btn) {
     toast(`${d.name} 还没连接，先在设备列表点「连接」`, 3500);
     return;
   }
-  const el = document.getElementById("ltp-gdgj");
-  const text = el ? String(el.value || "").trim() : "";
-  if (!text) {
-    toast("先写指令，例如 GDGJ-1（第 1 曲循环）");
-    return;
-  }
+  const selEl = document.getElementById("ltp-track");
+  const modeEl = document.getElementById("ltp-mode");
+  const wantTrack = selEl ? Number(selEl.value) || 1 : 1;
+  const idx = modeEl ? Number(modeEl.value) : 0;
+  // 一段 = 循环，两段 = 曲目 + 1（播一遍）
+  const text = idx === 1 ? `GDGJ-${wantTrack}-1` : `GDGJ-${wantTrack}`;
+  ltGdgjRemember();
   if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
   if (LT.busy) {
     toast("上一条指令还在下发，稍等", 1500);
@@ -786,10 +805,11 @@ async function ltGdgj(btn) {
     ltRefreshLogs();
     return;
   }
-  if (r.fallback === "play_track") {
-    // 组合播放这一发从头到尾没响过，才补发 0x03（指定曲目）
+  if (r.fallback === "combo" || r.fallback === "play_track") {
+    // 第一条指令这一发从头到尾没响过，后端已经换了另一种方式重发
+    const how = r.fallback === "combo" ? "组合播放" : "指定曲目";
     toast(
-      `${text} 已下发。「组合播放」这条它没播，已改用「指定曲目」重发；要是它一直循环，点「停止」即可`,
+      `${text} 已下发。这条指令它没播，已改用「${how}」重发；要是它一直循环，点「停止」即可`,
       5200
     );
     ltRefreshLogs();

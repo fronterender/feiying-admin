@@ -954,14 +954,26 @@ pub async fn send_action(
     pairs: &str,
     ctx: Option<TriggerCtx>,
 ) -> Result<Value, String> {
-    // 「循环播放」要发两帧（先开单曲循环，再指定曲目），ACTIONS 里一帧装不下，单独走一条路。
-    // GDGJ 第 3 段写 0 就走这里。
+    // 「指定曲目循环」优先用芯片自带的 0x08（`08 00 曲目`，一条指令就让设备自己循环）。
+    // 早先是自己拼「0x19 00 开单曲循环 + 0x03 指定曲目」两帧，现场两版都播不出来——
+    // 能用固件原生指令就别自己造。
+    // 只有曲目号 > 255（0x08 参数只有 1 字节）才退回两帧走 0x03。
     if action == "loop_track" {
         let cfg = load_config();
         let dev = pick_device(&cfg, device_id)?;
         let track = values.first().copied().unwrap_or(1);
         if !(1..=3000).contains(&track) {
             return Err("曲目要在 1-3000 之间".to_string());
+        }
+        if track <= 255 {
+            let spec = action_spec("loop_track").ok_or_else(|| "缺少 0x08 定义".to_string())?;
+            let params = resolve_params(spec, &[track], "")?;
+            let mut rec = send_dev(&dev, spec, &params, ctx).await?;
+            if let Some(o) = rec.as_object_mut() {
+                o.insert("loop".to_string(), json!(true));
+                o.insert("track".to_string(), json!(track));
+            }
+            return Ok(rec);
         }
         set_single_loop(&dev, true).await;
         let spec = action_spec("play_track").ok_or_else(|| "缺少 0x03 定义".to_string())?;
