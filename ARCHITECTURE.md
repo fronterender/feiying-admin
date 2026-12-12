@@ -1661,3 +1661,24 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
 - **自动换文件夹重发**：`light_gdgj` 若发现回包含「未找到」/`0x40`，用另一个 folder（0↔1）再发一次 `combo_play`，响应 `fallback="folder"`，`missed_file` 透传。
 - **前端只报真问题**：`fallback==="folder"` → 「这首不在原来的文件夹里，已自动换个文件夹重发」；只有 `playing===false && missed_file` 才提示「设备说找不到这首，平铺在根目录就写 GDGJ-0-N-1」；其余只弹 2.2 秒「已下发 · 已播完 / 循环已开」。
 - mock 三场景验证：文件在文件夹 1 → 一次 `01-02` 成功 `playing=true`；文件在根目录 → `01-02` 被 `0x40` 拒后自动 `00-02` 成功、`fallback=folder`；两种都没有 → 两次被拒、`playing=false`、`missed_file=true`。29 passed。
+
+### v4.48（"发了没反应"：按「真没响过」判定补发）
+
+- 现场 `GDGJ-2-1` 完全没动静。解析没问题：`GDGJ-2-1` → 数字 `[2,1]` → 两段式 → `folder=1, track=2, times=1` → `combo_play "01-02"` → 帧 `7EFF0619000001FEE1EF`（关循环）+ `7EFF05210102FED8EF`（0x21 文件夹1 第2首）。
+- 真正的问题是**判定**：设备收下了 `0x21`、却一路把 `0x42` 回 `0`（听见了不播）。v4.46 用 `!confirmed && !heard` 决定要不要补 `0x03`，这里 `heard=true`，于是既不补发、也不报错，前端只弹 2.2 秒「已下发 · 已播完」——看起来就是"没有任何反应"。
+- 改判据：`sample_playing` 新增第 6 项 `ever_playing`（采到过 `0x70` 曲目号 > 0 或 `0x42 = 1` 才算真响过）。回退条件改为 `!confirmed && !ever`：
+  - 真播过再停 → 是播完了，绝不补发（避免"又响一遍"）。
+  - 从头到尾都是 0 → 补 `0x19 01` + `0x03 曲目`（全局曲目号，跨文件夹都能找到），`fallback="play_track"`，前端提示「这条它没播，已改用指定曲目重发」。
+- 响应新增 `ever_playing`。mock 验证：正常播 → 只发 0x19+0x21、`ever=true` 不补发；收下不出声 → 补 `0x03 2`、`fallback=play_track`。29 passed。
+
+### v4.49（指令简化：GDGJ-曲目 = 循环）
+
+- **新主格式**：`GDGJ-1` = 第 1 首**循环**。少写一位，群里手打不容易错。
+- 解析（`parse_gdgj_detail`）按数字个数分流：
+  - 1 段 → `(folder=1, track=N, mode=0)` 循环 —— **新增**
+  - 2 段 → `(1, track, mode)`，mode 只能 0/1
+  - 3 段 → `(folder, track, mode)`
+- `GDGJ-1` 的帧：`7E FF 06 19 00 00 00 FE E2 EF`（开单曲循环）+ `7E FF 06 03 00 00 01 FE F7 EF`（0x03 第 1 曲）。**走 `0x03` 全局曲目号，不看文件夹**——这正是最早"一按就响"的那条路，所以循环模式下文件夹写错也不会没声。
+- **修了一个只在群消息里出现的 bug**：`on_message` 拼 `values` 时只给 `play_track` 传曲目号，`loop_track` 传空 → 后端 `unwrap_or(1)` 兜到第 1 首。群里发 `GDGJ-3` 其实在播第 1 首。现在两种 action 都传。
+- 前端：placeholder 改 `GDGJ-1`，曲目区说明改「GDGJ-曲目 = 循环 / GDGJ-曲目-1 = 播一遍」，触发说明与提示条同步。
+- 验证：`GDGJ-1` → `19 00` + `03 00 01`，`want_loop=true, playing=true`；`GDGJ-3` → `03 00 03`；`GDGJ-2-1` → `19 01` + `21 01-02`（不播则补 `03 00 02`）；`GDGJ-2-2` 仍被拒。29 passed。

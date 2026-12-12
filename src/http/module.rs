@@ -814,11 +814,14 @@ pub async fn light_cmd(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
 /// 第一站放在 250ms：提示音常常只有一两秒，等到 700ms 才看就只剩「已停止」了。
 async fn sample_playing(
     dev: &crate::modules::light::LightDevice,
-) -> (bool, Option<u8>, Option<u8>, Option<u8>, bool) {
+) -> (bool, Option<u8>, Option<u8>, Option<u8>, bool, bool) {
     let mut track: Option<u8> = None;
     let mut vol: Option<u8> = None;
     let mut play: Option<u8> = None;
     let mut heard = false;
+    // 有没有**真的响过**：见过 0x70 曲目号 > 0 或 0x42 = 1 才算。
+    // 光有回包（一路 0x42=0）说明设备听见了指令却没播——那才是「发了没反应」。
+    let mut ever_playing = false;
     for step in [250u64, 700, 1200] {
         tokio::time::sleep(std::time::Duration::from_millis(step)).await;
         let (t, v) = crate::modules::light::playing_state(dev).await;
@@ -836,12 +839,18 @@ async fn sample_playing(
         if let Some(x) = t {
             track = Some(x);
         }
+        if t.unwrap_or(0) > 0 || ps == Some(1) {
+            ever_playing = true;
+        }
         if track.unwrap_or(0) > 0 || ps == Some(1) {
             break;
         }
     }
     let confirmed = track.unwrap_or(0) > 0 || play == Some(1);
-    (confirmed, track, vol, play, heard)
+    if confirmed {
+        ever_playing = true;
+    }
+    (confirmed, track, vol, play, heard, ever_playing)
 }
 
 pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
@@ -881,7 +890,7 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
             // 这里分三次采样（约 0.7s / 1.5s / 2.6s），任一时刻报了曲目就算确认在播。
             let cfg = crate::modules::light::load_config();
             if let Ok(dev) = crate::modules::light::pick_device(&cfg, device_id.as_deref()) {
-                let (mut confirmed, mut track, vol, mut play, heard) = sample_playing(&dev).await;
+                let (mut confirmed, mut track, vol, mut play, heard, mut ever) = sample_playing(&dev).await;
                 let mut fallback = "";
                 // 设备明确回「未找到指定文件」：这首不在这个文件夹里。
                 // 现场两种都有——音频平铺在根目录的（文件夹 0）、放在文件夹 1 里的。
@@ -908,6 +917,7 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                         fallback = "folder";
                         let r = sample_playing(&dev).await;
                         confirmed = r.0;
+                        ever = r.5;
                         if r.1.is_some() {
                             track = r.1;
                         }
@@ -916,11 +926,11 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                         }
                     }
                 }
-                // 退回 0x03 的条件收得很紧：**一个回包都没收到**才算「这台设备不认组合播放」。
-                // 只要设备回过 0x42/0x43（哪怕报「已停止」），就说明指令它看到了——
-                // 提示音常常一两秒就播完，采样时已经是停止状态，这时候再补一帧 0x03
-                // 等于让它从头再播一遍，还会因为 0x03 是循环而停不下来。
-                if !confirmed && !heard && action == "combo_play" {
+                // 退回 0x03 的判据：**这一发从头到尾没响过**（没采到过曲目号、也没采到过「播放中」）。
+                // 只看「有没有回包」是不够的：设备会把 0x42 一路回 0，说明它听见了指令却没播，
+                // 现场就是「GDGJ-2-1 没有任何反应」。而如果真响过再变停止，那就是播完了，
+                // 补一帧 0x03 会从头再播一遍（还会因为 0x03 是循环停不下来）。
+                if !confirmed && !ever && action == "combo_play" {
                     if crate::modules::light::send_action(
                         Some(&dev.id),
                         "play_track",
@@ -933,8 +943,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     {
                         fallback = "play_track";
                         let r = sample_playing(&dev).await;
-                        let _ = r.4;
                         confirmed = r.0;
+                        ever = r.5;
                         if r.1.is_some() {
                             track = r.1;
                         }
@@ -947,6 +957,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     o.insert("fallback".to_string(), json!(fallback));
                     // 设备有没有回过包：界面据此区分「播完了」和「根本没通」
                     o.insert("heard".to_string(), json!(heard));
+                    // 有没有真的响过：界面靠它区分「播完了」和「压根没播」
+                    o.insert("ever_playing".to_string(), json!(ever));
                     // 设备有没有说「未找到文件」：这是真问题，界面要提示；只是播完了就别吓人
                     o.insert("missed_file".to_string(), json!(miss));
                     // true=确认在播（曲目号或 0x42 播放中）；false=问到回包但都显示没播；null=根本没问到

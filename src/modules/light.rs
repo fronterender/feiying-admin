@@ -1835,14 +1835,19 @@ pub fn parse_gdgj_detail(text: &str) -> Result<GdgjCmd, String> {
         return Err("没找到 GDGJ 指令".to_string());
     };
     let nums = leading_numbers(&text[at + 4..]);
-    // 两段 = 曲目 + 模式；三段 = 文件夹 + 曲目 + 模式。
+    // 一段 = 曲目（默认循环）；两段 = 曲目 + 模式；三段 = 文件夹 + 曲目 + 模式。
+    // 一段式是现在的主用法：`GDGJ-1` = 第 1 首循环，少写一位就少错一处。
     // 两段式的默认文件夹是 **1**：现场设备把音频放在文件夹 1 里，早先默认 1 时能播，
     // v4.41 改成 0（根目录）后 GDGJ-2-1 这种就找不到文件、只剩「已停止」。
     let (folder, track, mode) = match nums.len() {
+        1 => (1, nums[0], 0),
         2 => (1, nums[0], nums[1]),
         3 => (nums[0], nums[1], nums[2]),
         _ => {
-            return Err("格式不对，写成 GDGJ-曲目-0/1，例如 GDGJ-2-0（第 2 首循环）".to_string());
+            return Err(
+                "格式不对：写 GDGJ-曲目（如 GDGJ-1 = 第 1 首循环），或 GDGJ-曲目-0/1（0 循环 / 1 播一遍）"
+                    .to_string(),
+            );
         }
     };
     if folder > 255 {
@@ -2007,7 +2012,12 @@ pub fn on_message(app_id: &str, payload: &Value) {
             }
         };
         let device_id = dev.id.clone();
-        let values: Vec<u32> = if action == "play_track" { vec![cmd.track] } else { Vec::new() };
+        // loop_track 也要带曲目号：漏了会一律播第 1 首（`GDGJ-3` 在群里发出来变成播第 1 首）
+        let values: Vec<u32> = if matches!(action, "play_track" | "loop_track") {
+            vec![cmd.track]
+        } else {
+            Vec::new()
+        };
         let ctx = TriggerCtx {
             text: text.clone(),
             hit: match cmd.times {
@@ -2172,7 +2182,11 @@ mod gdgj_tests {
     fn rejects_bad_input() {
         assert_eq!(parse_gdgj("没有指令"), None);
         assert_eq!(parse_gdgj("GDGJ"), None);            // 缺参数
-        assert_eq!(parse_gdgj("GDGJ-1"), None);          // 只有曲目
+        // 一段式现在是合法的：GDGJ-1 = 第 1 首循环
+        assert_eq!(
+            parse_gdgj("GDGJ-1"),
+            Some(GdgjCmd { folder: 1, track: 1, times: 0 })
+        );
         assert_eq!(parse_gdgj("GDGJ-0-1"), None);        // 曲目从 1 开始
         assert_eq!(parse_gdgj("GDGJ-3001-1"), None);     // 曲目上限 3000
         assert_eq!(parse_gdgj("GDGJ-1-0-1"), None);      // 四段以上不认
@@ -2222,6 +2236,15 @@ mod gdgj_tests {
             gdgj_action(&GdgjCmd { folder: 2, track: 7, times: 1 }).unwrap(),
             ("combo_play", "02-07".to_string())
         );
+        // 一段式：GDGJ-1 = 第 1 首循环（默认文件夹 1，走 0x19 00 + 0x03）
+        assert_eq!(
+            gdgj_action(&parse_gdgj_detail("GDGJ-1").unwrap()).unwrap(),
+            ("loop_track", String::new())
+        );
+        let c = parse_gdgj_detail("GDGJ-12").unwrap();
+        assert_eq!((c.folder, c.track, c.times), (1, 12, 0));
+        // 带人话也认：GDGJ-3 播放第 3 首
+        assert_eq!(parse_gdgj_detail("GDGJ-3 循环第 3 首").unwrap().track, 3);
         // 两位数曲目必须是十进制：第 10 曲不能写成 0A
         assert_eq!(
             gdgj_action(&GdgjCmd { folder: 1, track: 10, times: 1 }).unwrap(),

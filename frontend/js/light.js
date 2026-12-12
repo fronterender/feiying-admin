@@ -74,7 +74,7 @@ function renderLight(m) {
             <button class="btn btn-primary" id="lt-trigger-btn" onclick="ltToggleTrigger()">启用</button>
           </div>
         </div>
-        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，或 GDGJ-2-0（第 2 曲循环）/ GDGJ-2-1（第 2 曲播一遍），机器人收到就自动下发到设备。</div>
+        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，或 GDGJ-1（第 1 曲循环）/ GDGJ-2-1（第 2 曲播一遍），机器人收到就自动下发到设备。</div>
       </div>
 
       <div class="lt-card">
@@ -323,7 +323,7 @@ function ltRenderTrigger() {
   } else if (gone) {
     msg = `${gone} 个凭证已被删除，重新勾选`;
   } else if (!picked) {
-    msg = "勾选凭证后点启用；指令写 GDGJ-曲目-0/1（0 循环、1 播一遍），写其它数字会被拒";
+    msg = "勾选凭证后点启用；指令写 GDGJ-曲目（如 GDGJ-1 = 第 1 曲循环），或 GDGJ-曲目-0/1";
   } else if (!ok) {
     msg = "勾的凭证都没有 App Secret（TAT / UAT 收不到消息），去「凭证管理」加应用凭证";
   } else if (!ids.some((id) => (LT.trigger.ws || {})[id] === "connected")) {
@@ -331,7 +331,7 @@ function ltRenderTrigger() {
   } else if (!LT.trigger.hasDevice) {
     msg = "还没有设备，先在上面添加报警灯，否则消息来了无处下发";
   } else if (LT.trigger.enabled) {
-    msg = "群里发「GDGJ-2-0」（第 2 曲循环）或「GDGJ-2-1」（第 2 曲播一遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
+    msg = "群里发「GDGJ-1」（第 1 曲循环）或「GDGJ-2-1」（第 2 曲播一遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
   } else {
     msg = "点「启用」后开始监听这些机器人的消息";
   }
@@ -555,14 +555,14 @@ function ltRenderCmds() {
       return `<div class="lt-sec">
         <div class="lt-sec-title">曲目</div>
         <div class="lt-grid lt-grid-line">
-          <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目-模式，例如 GDGJ-2-0 表示第 2 曲循环，GDGJ-2-1 表示播一遍">
+          <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目 表示循环，例如 GDGJ-1 = 第 1 曲循环；要播一遍写 GDGJ-2-1">
             <span class="lt-pname">指令</span>
-            <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-2-0" />
+            <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-1" />
             <button class="lt-pgo" onclick="ltGdgj(this)">下发</button>
           </div>
           ${soundOps}
         </div>
-        <div class="lt-cmd-hint">第 2 段是曲目号；第 3 段<b>只能写 0 或 1</b>：<b>0 = 循环</b>，<b>1 = 播一遍</b>。默认播<b>文件夹 1</b>；音频平铺在根目录就写成 GDGJ-0-曲目-0/1</div>
+        <div class="lt-cmd-hint"><b>GDGJ-曲目</b> = 循环（GDGJ-1 第 1 曲循环）；要播一遍写 <b>GDGJ-曲目-1</b>（GDGJ-2-1 第 2 曲播一遍）。音频平铺在根目录、又找不到时就写 GDGJ-0-曲目-0/1</div>
       </div>`;
     }
     // 波特率、机号属于现场施工设置，不在面板上暴露
@@ -740,7 +740,7 @@ async function ltGdgj(btn) {
   const el = document.getElementById("ltp-gdgj");
   const text = el ? String(el.value || "").trim() : "";
   if (!text) {
-    toast("先写指令，例如 GDGJ-2-0（第 2 曲循环）");
+    toast("先写指令，例如 GDGJ-1（第 1 曲循环）");
     return;
   }
   if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
@@ -787,9 +787,9 @@ async function ltGdgj(btn) {
     return;
   }
   if (r.fallback === "play_track") {
-    // 设备一个回包都没给，说明它不认组合播放，才补发 0x03（指定曲目）
+    // 组合播放这一发从头到尾没响过，才补发 0x03（指定曲目）
     toast(
-      `${text} 已下发。设备没回应「组合播放」，已改用「指定曲目」发出；要是它一直循环，点「停止」即可`,
+      `${text} 已下发。「组合播放」这条它没播，已改用「指定曲目」重发；要是它一直循环，点「停止」即可`,
       5200
     );
     ltRefreshLogs();
