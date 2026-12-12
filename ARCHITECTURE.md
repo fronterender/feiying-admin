@@ -1509,3 +1509,120 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
 | 设备不认组合播放 | 先 `…21 00 04…`，再补 `7EFF0603000004FEF4EF`（0x03 曲目 4） | `playing=true, fallback="play_track"` |
 
 `cargo test` 25 passed。
+
+---
+
+## 设备档案：MAC / 音量跨「删了再加」保留 (v4.43)
+
+**问题**：音量、音量锁定是存在 `light_config.json` 的 `devices[]` 里的，跟着**条目**走。
+把设备删掉再加回来（或换目录重装、换数据根），这些都归零；设备那边断电重启 / 恢复出厂
+把音量重置了，程序也不会主动写回。用户要的是「这份设置跟着**设备**走」。
+
+**做法**：加一层与设备清单解耦的档案 `.platform_data/light_profiles.json`。
+
+```json
+{"profiles":[{"key":"mac:F4700C7622F6","mac":"F4700C7622F6","name":"报警灯",
+  "hosts":["192.168.0.7:23","10.0.0.8:23"],"volume":25,"volume_lock":true,
+  "first_seen":1797043148,"last_seen":1797043148}]}
+```
+
+- **指纹**：`norm_mac()` 归一化（`f4:70:0c:76:22:f6` / `F4-70-…` / `f4700c7622f6` 都是
+  `F4700C7622F6`）→ `mac:…`；没有 MAC 就 `ip:host:port`，并保留 `hosts[]` 历史地址。
+  **先按 MAC 找，再退回地址**：换 IP 能认出来；换了 IP 又没有 MAC 就当新设备，
+  绝不把别人的档案套上去（IP 是 DHCP 租的，会易主）。
+  ⚠️ 23 端口协议里**没有「读 MAC」指令**：MAC 只能来自扫描时的 ARP 表（同网段才有）
+  或用户手填，跨网段设备这里天生为空，此时靠地址兜底。
+- **写**：连上设备（`bind_mac_if_missing` 补 MAC）、设音量 / 切锁定、读音量校验
+  （`check_volume` 把实测值记进档案）都会 upsert 一次；按 `last_seen` 排序，最多 200 条。
+- **读**：`load_config()` 末尾 `adopt_profiles()`，**只补空缺不覆盖**（MAC 空才补、
+  `volume` 为 None 才补、`volume_lock` 为 false 才补 true），补了就回写配置。
+  新建设备时 `adopt_device()` 同样处理，响应带 `adopted: {fields:[...], volume, ...}`。
+- **回写设备**：`restore_saved_volume()` —— 读 `0x43` 拿当前音量，跟档案不一致就发
+  `0x06 设音量`（帧 `7E FF 06 06 00 00 19 …`）。挂在**连接**上（`light_device_connect`），
+  连接响应带 `restored: "已按档案恢复音量 25（设备原来是 5）"`，前端 toast 里显示。
+
+**验证**（本地 TCP mock）：
+
+| 场景 | 结果 |
+|---|---|
+| 新加设备（无档案） | `volume=None`，不下发任何帧 |
+| 设 25 + 锁定 → 连接（设备实际 5） | 发 `7EFF0606000019FEDCEF`，设备变 25，`restored` 有值，`vol_check` 报 `match=true` |
+| 删掉再加同一地址 | `volume=25, volume_lock=true, adopted.fields=["音量","锁定"]` |
+| 删掉再加，档案有 MAC | `fields=["MAC","音量","锁定"]`，MAC 自动填回 |
+| 换 IP、带同一 MAC 新增 | `volume=25, lock=true`，认出来了 |
+
+`cargo test` **27 passed**（新增 `normalizes_mac_written_in_any_way`、
+`matches_by_mac_even_when_ip_changed`）。
+
+---
+
+## GDGJ 指令重新定义：第 3 段 = 模式（0 循环 / 1 播一遍） (v4.44)
+
+**新语义**（现场语音/群里发的写法）：
+
+| 写法 | 含义 | 实际下发 |
+|---|---|---|
+| `GDGJ-2-0` | 第 2 曲**循环**（一直播到「停止」） | `0x19` 参数 `00`（开单曲循环）→ `0x03` 曲目 2 |
+| `GDGJ-2-1` | 第 2 曲**播一遍**，播完自己停 | `0x19` 参数 `01`（关循环）→ `0x21` 单段 `00-02` |
+| `GDGJ-2-3` | 第 2 曲播 3 遍（兼容旧写法） | `0x19 01` → `0x21` 三段 `00-02` |
+| `GDGJ-2-5-0` | 02 文件夹第 5 首循环 | `0x19 00` → `0x03` 曲目 5 |
+
+- `parse_gdgj`：第 3 段范围 `0..=30`（原来 `1..=30`，`GDGJ-1-0` 会被拒）。
+- `gdgj_action`：`times == 0` 返回 `("loop_track", "")`；`times >= 1` 仍是组合播放。
+- `send_action` 新增 `loop_track` 分支（两帧，ACTIONS 里一帧装不下）：
+  先 `set_single_loop(dev, true)`（`0x19` 参数 00）再 `play_track`。
+- **播 N 遍前先关循环**：`combo_play` / `play_track` 之前发 `0x19` 参数 `01`。
+  这一步顺带治了「让它播一遍它一直循环」——上一轮循环留下的开关会把 0x03 变成死循环。
+- **停止同时关循环**：`stop`（单发 `send_action` 与批量 `send_batch`）之后补发 `0x19 01`，
+  否则设备还挂在循环模式上，下次一播又停不下来。
+- 响应新增 `want_loop`；前端按它显示「第 N 曲正在循环播，点「停止」才会停」。
+- 消息触发（`on_message`）走的是同一个 `parse_gdgj`/`gdgj_action`，日志 `hit` 文案改为
+  「GDGJ 第 N 曲 循环 / 播一遍 / 播 N 遍」。
+
+**验证**（本地 TCP mock，逐帧核对）：
+
+| 指令 | 帧序列 | 设备状态 |
+|---|---|---|
+| `GDGJ-2-0` | `7EFF0619000000FEE2EF` → `7EFF0603000002FEF6EF` | loop=1 play=1，`want_loop=true` |
+| `GDGJ-2-1` | `7EFF0619000001FEE1EF` → `7EFF05210002FED9EF` | loop=0 play=1，`fallback=""` |
+| `GDGJ-2-3` | `7EFF0619000001FEE1EF` → `7EFF0921000200020002F…` | 三段组合播放 |
+| `GDGJ-4-0` | `7EFF0619000000FEE2EF` → `7EFF0603000004FEF4EF` | loop=1 play=1 |
+| 停止 | `7EFF0616000000FEE5EF` → `7EFF0619000001FEE1EF` | loop=0 play=0 |
+| `GDGJ-2-31` | 不下发 | 报「模式 0-30」 |
+
+`cargo test` **28 passed**（新增 `zero_means_loop_and_one_means_play_once`）。
+
+### 收严：第 3 段只允许 0 / 1 (v4.45)
+
+上一版为了兼容旧写法保留了 `2–30 = 播几遍`，现场反馈「只要两种」。现在**严格执行**：
+
+- `parse_gdgj_detail(text) -> Result<GdgjCmd, String>`：第 3 段 `>1` 直接报错，并把正确写法回给用户：
+  `第 3 段只能写 0（循环）或 1（播一遍），收到的是 2；想循环写 GDGJ-2-0，想播一遍写 GDGJ-2-1`。
+- `parse_gdgj()` 变成 `parse_gdgj_detail().ok()`，内部/单测仍能用。
+- `gdgj_action()` 删掉多段展开：`times==0` → `loop_track`；`times==1` → `combo_play` 单段（曲目 >255 退回 `0x03`）；其它值报错兜底。
+- 消息触发（`on_message`）与界面接口（`light_gdgj`）都用 detail 版，**报错进下发记录**，
+  现场能自己看出是格式写错还是设备问题。
+
+### 只取紧挨着 GDGJ 的数字 (v4.45)
+
+原来的解析是「把 GDGJ 后面所有数字都收进来取前 3 个」。现场消息常带一句人话，会把参数读歪：
+
+| 消息 | 旧解析 | 现在 |
+|---|---|---|
+| `GDGJ-4-0 请循环第 4 首` | `[4,0,4]` → 文件夹 4、曲目 0 → 判非法 | `[4,0]` → 第 4 曲循环 |
+| `GDGJ-2-1 播 3 次` | `[2,1,3]` → 模式 3 → 判非法 | `[2,1]` → 第 2 曲播一遍 |
+
+`leading_numbers()`：跳过开头的分隔符，然后循环「数字块 → 分隔符 → 数字块」，最多 3 个；
+**分隔符后面不是数字就停**（说明指令已经结束）。分隔符含 `- _ － — / ／ 空格 制表 , ，、 : ：`。
+
+**验证**（本地 mock）：
+
+| 指令 | 结果 |
+|---|---|
+| `GDGJ-2-0` | `0x19 00` → `0x03 02`，loop=1 |
+| `GDGJ-2-1` | `0x19 01` → `0x21 00-02`，loop=0 |
+| `GDGJ-2-2` / `GDGJ-3-30` | **拒绝，一帧都不发**，报错说明只能写 0/1 |
+| `GDGJ-2-7-1` | `0x21` 段 `02-07`（文件夹 2） |
+| `GDGJ-4-0 请循环第 4 首` | 第 4 曲循环，参数没被后面的数字带歪 |
+
+`cargo test` **29 passed**（新增 `only_zero_and_one_are_accepted`、`maps_folder_and_big_track`）。

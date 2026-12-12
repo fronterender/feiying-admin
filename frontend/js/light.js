@@ -74,7 +74,7 @@ function renderLight(m) {
             <button class="btn btn-primary" id="lt-trigger-btn" onclick="ltToggleTrigger()">启用</button>
           </div>
         </div>
-        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，或 GDGJ-2-4（第 2 曲播 4 遍），机器人收到就自动下发到设备。</div>
+        <div class="lt-trigger-tip" id="lt-trigger-tip">群里发「爆闪」「慢闪」「常亮」「熄灭」，或 GDGJ-2-0（第 2 曲循环）/ GDGJ-2-1（第 2 曲播一遍），机器人收到就自动下发到设备。</div>
       </div>
 
       <div class="lt-card">
@@ -323,7 +323,7 @@ function ltRenderTrigger() {
   } else if (gone) {
     msg = `${gone} 个凭证已被删除，重新勾选`;
   } else if (!picked) {
-    msg = "勾选凭证后点启用；指令写 GDGJ-曲目-次数（如 GDGJ-2-4 表示第 2 曲播 4 遍）";
+    msg = "勾选凭证后点启用；指令写 GDGJ-曲目-0/1（0 循环、1 播一遍），写其它数字会被拒";
   } else if (!ok) {
     msg = "勾的凭证都没有 App Secret（TAT / UAT 收不到消息），去「凭证管理」加应用凭证";
   } else if (!ids.some((id) => (LT.trigger.ws || {})[id] === "connected")) {
@@ -331,7 +331,7 @@ function ltRenderTrigger() {
   } else if (!LT.trigger.hasDevice) {
     msg = "还没有设备，先在上面添加报警灯，否则消息来了无处下发";
   } else if (LT.trigger.enabled) {
-    msg = "群里发「GDGJ-2-4」（第 2 曲播 4 遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
+    msg = "群里发「GDGJ-2-0」（第 2 曲循环）或「GDGJ-2-1」（第 2 曲播一遍）即下发；「爆闪」「慢闪」「常亮」「熄灭」同样可用";
   } else {
     msg = "点「启用」后开始监听这些机器人的消息";
   }
@@ -518,7 +518,14 @@ async function ltToggleConn(id) {
     return;
   }
   delete LT.stat[id];
-  toast(d.connected ? "已断开" : `已连接 ${d.host}:${d.port}`);
+  // 连上的同时，后端会按这台设备的档案把音量设回去，这里如实说出来
+  const restored = res.data && res.data.restored;
+  toast(
+    d.connected
+      ? "已断开"
+      : `已连接 ${d.host}:${d.port}${restored ? " · " + restored : ""}`,
+    restored ? 5200 : 2400
+  );
   await ltLoad();
 }
 
@@ -548,14 +555,14 @@ function ltRenderCmds() {
       return `<div class="lt-sec">
         <div class="lt-sec-title">曲目</div>
         <div class="lt-grid lt-grid-line">
-          <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目-次数，例如 GDGJ-1-3 表示第 1 曲播 3 遍">
+          <div class="lt-pitem lt-pitem-gdgj" title="GDGJ-曲目-模式，例如 GDGJ-2-0 表示第 2 曲循环，GDGJ-2-1 表示播一遍">
             <span class="lt-pname">指令</span>
-            <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-1-3" />
+            <input class="lt-pin lt-pin-cmd" id="ltp-gdgj" placeholder="GDGJ-2-0" />
             <button class="lt-pgo" onclick="ltGdgj(this)">下发</button>
           </div>
           ${soundOps}
         </div>
-        <div class="lt-cmd-hint">第 2 段是曲目号，第 3 段是播报遍数（1-30）；要指定文件夹写 GDGJ-文件夹-曲目-次数</div>
+        <div class="lt-cmd-hint">第 2 段是曲目号；第 3 段<b>只能写 0 或 1</b>：<b>0 = 循环</b>（播到点停止），<b>1 = 播一遍</b>（播完自停）。要指定文件夹写 GDGJ-文件夹-曲目-0/1</div>
       </div>`;
     }
     // 波特率、机号属于现场施工设置，不在面板上暴露
@@ -733,7 +740,7 @@ async function ltGdgj(btn) {
   const el = document.getElementById("ltp-gdgj");
   const text = el ? String(el.value || "").trim() : "";
   if (!text) {
-    toast("先写指令，例如 GDGJ-1-3");
+    toast("先写指令，例如 GDGJ-2-0（第 2 曲循环）");
     return;
   }
   if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
@@ -783,6 +790,21 @@ async function ltGdgj(btn) {
     ltRefreshLogs();
     return;
   }
+  // 第 3 段写 0 = 循环：播就一直播，只有「停止」能结束
+  if (r.want_loop === true) {
+    if (r.playing === false) {
+      toast(
+        `${text} 已下发（第 ${r.want_track} 曲循环），但设备回报「停止播放」：确认这首平铺在根目录；想先验证能不能播，就发 ${text.replace(/-0$/, "-1")} 试播一遍`,
+        7500
+      );
+    } else if (r.playing === true) {
+      toast(`${text} 已下发，第 ${r.want_track} 曲正在循环播，点「停止」才会停${volTip}`, 6000);
+    } else {
+      toast(`${text} 已下发循环指令；设备没回报播放状态，听到声音就是循环起来了${volTip}`, 6000);
+    }
+    ltRefreshLogs();
+    return;
+  }
   if (r.playing === true && track > 0 && track !== r.want_track) {
     toast(`${text} 已下发，但设备当前播报第 ${track} 曲，不是第 ${r.want_track} 曲，检查曲目号`, 6000);
   } else if (r.playing === true) {
@@ -790,7 +812,7 @@ async function ltGdgj(btn) {
     toast(`${text} 已下发，设备正在播放${track > 0 ? `第 ${r.want_track} 曲` : "（这台机型不回报曲目号）"}${volTip}`, 4200);
   } else if (r.playing === false) {
     toast(
-      `${text} 已下发，但设备回报「停止播放」。先确认第 ${r.want_track} 首在设备里的位置：平铺在根目录用现在的写法；在文件夹里就写成 GDGJ-文件夹-${r.want_track}-${r.want_times}`,
+      `${text} 已下发，但设备回报「停止播放」。先确认第 ${r.want_track} 首在设备里的位置：平铺在根目录用现在的写法；在文件夹里就写成 GDGJ-文件夹-${r.want_track}-${r.want_loop ? 0 : 1}`,
       7000
     );
   } else {
@@ -1170,6 +1192,18 @@ function ltFormValues() {
   };
 }
 
+/** 新加的设备如果命中旧档案（删了再加 / 重装后再加），如实说恢复了哪几项。 */
+function ltAdoptToast(cfg) {
+  const ad = cfg && cfg.adopted;
+  if (!ad || !Array.isArray(ad.fields) || !ad.fields.length) return false;
+  const vol = typeof ad.volume === "number" ? `（音量 ${ad.volume}）` : "";
+  toast(
+    `已按这台设备的旧档案恢复：${ad.fields.join("、")}${vol}。点「连接」后会把音量写回设备`,
+    6000
+  );
+  return true;
+}
+
 function ltFormMsg(text, kind) {
   const el = document.getElementById("ltf-msg");
   if (!el) return;
@@ -1234,7 +1268,8 @@ async function ltSaveDevice(id) {
   const saved = id ? list.find((x) => x.id === id) : list[list.length - 1];
   if (saved) LT.sel = saved.id;
   closeModal();
-  toast(id ? "已保存" : "已添加，点「连接」上线");
+  // 这台设备以前加过：后端已把档案里的 MAC / 音量 / 锁定捡回来，说清楚是哪几个
+  if (!(!id && ltAdoptToast(cfg))) toast(id ? "已保存" : "已添加，点「连接」上线");
   ltLoad();
 }
 
@@ -1536,7 +1571,7 @@ async function ltScanAdd(host, port, mac, btn) {
   const list = cfg.devices || [];
   const added = list[list.length - 1];
   if (added) LT.sel = added.id;
-  toast(`已添加 ${host}:${port}，回列表点「连接」上线`);
+  if (!ltAdoptToast(cfg)) toast(`已添加 ${host}:${port}，回列表点「连接」上线`);
   await ltLoad();
   // 留在弹窗里，重建「设给设备」下拉并重扫一遍，方便接着加下一台
   ltOpenScan();

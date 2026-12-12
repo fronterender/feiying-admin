@@ -513,16 +513,19 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
         .to_string();
 
     let mut cfg = cfg_now.clone();
+    let mut adopted: Option<Value> = None;
     if id.is_empty() {
         let base = crate::modules::light::LightDevice {
             id: crate::modules::light::new_id(),
             name: format!("报警灯 {}", cfg_now.devices.len() + 1),
             ..Default::default()
         };
-        let dev = match read_device(&input, base) {
+        let mut dev = match read_device(&input, base) {
             Ok(d) => d,
             Err(e) => return ApiResponse::fail(e),
         };
+        // 这台设备以前加过（删了再加 / 换目录重装）：把档案里的 MAC、音量、锁定捡回来
+        adopted = crate::modules::light::adopt_device(&mut dev);
         cfg.devices.push(dev);
     } else {
         let base = match cfg_now.devices.iter().find(|d| d.id == id) {
@@ -539,7 +542,23 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
     }
 
     match crate::modules::light::save_config(&cfg) {
-        Ok(_) => ApiResponse::ok(json!(cfg)),
+        Ok(_) => {
+            // 新设备是同一台老设备：把套用结果带回去，前端好提示「已恢复档案」
+            if let Some(a) = adopted.as_ref() {
+                if let Some(d) = a.get("device_id").and_then(|x| x.as_str()) {
+                    if let Some(saved) = cfg.devices.iter().find(|x| x.id == d) {
+                        crate::modules::light::remember_profile(saved, saved.volume);
+                    }
+                }
+            }
+            let mut body = json!(cfg);
+            if let Some(o) = body.as_object_mut() {
+                if let Some(a) = adopted {
+                    o.insert("adopted".to_string(), a);
+                }
+            }
+            ApiResponse::ok(body)
+        }
         Err(e) => ApiResponse::fail(e),
     }
 }
@@ -574,8 +593,13 @@ pub async fn light_device_volume(Json(input): Json<Value>) -> Json<ApiResponse<V
     if let Some(b) = input.get("lock").and_then(|x| x.as_bool()) {
         cfg.devices[idx].volume_lock = b;
     }
+    let dev_now = cfg.devices[idx].clone();
     match crate::modules::light::save_config(&cfg) {
-        Ok(_) => ApiResponse::ok(json!(cfg)),
+        Ok(_) => {
+            // 音量 / 锁定是跟着设备走的：立刻写进档案，删了再加也能恢复
+            crate::modules::light::remember_profile(&dev_now, dev_now.volume);
+            ApiResponse::ok(json!(cfg))
+        }
         Err(e) => ApiResponse::fail(e),
     }
 }
@@ -652,7 +676,21 @@ pub async fn light_device_connect(Json(input): Json<Value>) -> Json<ApiResponse<
         Err(e) => return ApiResponse::fail(e),
     };
     match crate::modules::light::connect_device(&dev).await {
-        Ok(v) => ApiResponse::ok(v),
+        Ok(mut v) => {
+            // 连上就补 MAC（同网段能从 ARP 拿到；拿不到不影响用），放后台别拖慢「连接」
+            let for_mac = dev.clone();
+            tokio::spawn(async move {
+                crate::modules::light::bind_mac_if_missing(&for_mac).await;
+            });
+            // 档案里存过音量，就按档案把设备音量设回去：设备断电重启 / 恢复出厂后不会被重置
+            let restored = crate::modules::light::restore_saved_volume(&dev).await;
+            if let Some(o) = v.as_object_mut() {
+                if let Some(t) = restored {
+                    o.insert("restored".to_string(), json!(t));
+                }
+            }
+            ApiResponse::ok(v)
+        }
         Err(e) => ApiResponse::fail(e),
     }
 }
@@ -811,16 +849,21 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
         .trim()
         .to_string();
     if text.is_empty() {
-        return ApiResponse::fail("缺少指令，例如 GDGJ-1-3");
+        return ApiResponse::fail("缺少指令，例如 GDGJ-2-0（第 2 首循环）");
     }
-    let Some(cmd) = crate::modules::light::parse_gdgj(&text) else {
-        return ApiResponse::fail("指令格式不对，写成 GDGJ-曲目-次数，例如 GDGJ-1-3（曲目 1-3000、次数 1-30）");
+    let cmd = match crate::modules::light::parse_gdgj_detail(&text) {
+        Ok(c) => c,
+        Err(e) => return ApiResponse::fail(e),
     };
     let (action, pairs) = match crate::modules::light::gdgj_action(&cmd) {
         Ok(v) => v,
         Err(e) => return ApiResponse::fail(e),
     };
-    let values: Vec<u32> = if action == "play_track" { vec![cmd.track] } else { Vec::new() };
+    let values: Vec<u32> = if matches!(action, "play_track" | "loop_track") {
+        vec![cmd.track]
+    } else {
+        Vec::new()
+    };
     match crate::modules::light::send_action(device_id.as_deref(), action, &values, &pairs, None).await {
         Ok(rec) => {
             let mut out = rec;
@@ -867,6 +910,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     o.insert("device_volume".to_string(), json!(vol));
                     o.insert("want_track".to_string(), json!(cmd.track));
                     o.insert("want_times".to_string(), json!(cmd.times));
+                    // 第 3 段 0 = 循环，1 = 播一遍，2-30 = 播几遍；前端按 loop 优先显示
+                    o.insert("want_loop".to_string(), json!(cmd.times == 0));
                 }
             }
             ApiResponse::ok(out)

@@ -249,7 +249,7 @@ pub fn load_config() -> LightConfig {
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
         return first_run_config();
     };
-    let cfg = migrate(&v);
+    let mut cfg = migrate(&v);
     // 旧结构或缺 id 时立刻回写，避免每次读取都重新生成设备 id。
     let needs_write = match v.get("devices").and_then(|x| x.as_array()) {
         None => true,
@@ -262,6 +262,11 @@ pub fn load_config() -> LightConfig {
         }),
     };
     if needs_write {
+        let _ = save_config(&cfg);
+    }
+    // 档案里有这台设备、而清单里音量/MAC 是空的（删了再加、换目录重装），按档案补回来
+    let (adopted, _) = adopt_profiles(&mut cfg.devices);
+    if adopted {
         let _ = save_config(&cfg);
     }
     cfg
@@ -940,10 +945,36 @@ pub async fn send_action(
     pairs: &str,
     ctx: Option<TriggerCtx>,
 ) -> Result<Value, String> {
+    // 「循环播放」要发两帧（先开单曲循环，再指定曲目），ACTIONS 里一帧装不下，单独走一条路。
+    // GDGJ 第 3 段写 0 就走这里。
+    if action == "loop_track" {
+        let cfg = load_config();
+        let dev = pick_device(&cfg, device_id)?;
+        let track = values.first().copied().unwrap_or(1);
+        if !(1..=3000).contains(&track) {
+            return Err("曲目要在 1-3000 之间".to_string());
+        }
+        set_single_loop(&dev, true).await;
+        let spec = action_spec("play_track").ok_or_else(|| "缺少 0x03 定义".to_string())?;
+        let params = resolve_params(spec, &[track], "")?;
+        let mut rec = send_dev(&dev, spec, &params, ctx).await?;
+        if let Some(o) = rec.as_object_mut() {
+            o.insert("loop".to_string(), json!(true));
+            o.insert("track".to_string(), json!(track));
+        }
+        return Ok(rec);
+    }
+
     let spec = action_spec(action).ok_or_else(|| format!("未知指令：{action}"))?;
     let params = resolve_params(spec, values, pairs)?;
     let cfg = load_config();
     let dev = pick_device(&cfg, device_id)?;
+
+    // 播一遍 / 播 N 遍之前先关掉「单曲循环」：上一轮循环留下的开关会让
+    // 0x03 播完又从头来，看起来就是「让它停它不停」。GDGJ-4-1 一直循环就有这个原因。
+    if matches!(action, "combo_play" | "play_track") {
+        set_single_loop(&dev, false).await;
+    }
 
     // 音量锁定：真正要出声/亮灯的指令下发前，先把设备音量拉回保存值。
     // 查询、以及音量本身的操作不做（否则「音量 +」会被自己拽回去）。
@@ -956,6 +987,11 @@ pub async fn send_action(
     }
 
     let mut rec = send_dev(&dev, spec, &params, ctx).await?;
+
+    // 停止就顺手把单曲循环关掉，否则再发一次「播放」又从头循环，等于没停干净
+    if action == "stop" {
+        set_single_loop(&dev, false).await;
+    }
 
     if let Some(note) = fix_note {
         if let Some(o) = rec.as_object_mut() {
@@ -1025,6 +1061,252 @@ pub async fn fix_volume(dev: &LightDevice) -> Option<String> {
 }
 
 /// 把「设定音量 / 音量加减」的结果写回配置，返回落盘后的值。
+// ---------------- 设备档案：MAC / 音量跨「删了再加」保留 ----------------
+
+fn profiles_path() -> PathBuf {
+    data_dir().join("light_profiles.json")
+}
+
+/// 一份跟「设备清单」解耦的设备档案：清单里删掉这台设备、或者换了目录重装程序，
+/// 再加回来时靠它把 **跟着设备走** 的设置（MAC、设定音量、音量锁定）捡回来。
+///
+/// 指纹优先 MAC（`mac:F4700C7622F6`）；没有 MAC 就退回地址（`ip:192.168.0.7:23`）。
+/// 注意：23 端口的灯控协议里**没有「读 MAC」这条指令**，MAC 只能来自扫描时的 ARP 表
+/// （同网段才有）或用户手填，所以它天生可能为空，必须留地址兜底。
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct DevProfile {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub mac: String,
+    #[serde(default)]
+    pub name: String,
+    /// 这台设备用过的所有 `host:port`（换 IP 也能认出是同一台）
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub volume: Option<u8>,
+    #[serde(default)]
+    pub volume_lock: bool,
+    #[serde(default)]
+    pub first_seen: i64,
+    #[serde(default)]
+    pub last_seen: i64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct ProfilesFile {
+    #[serde(default)]
+    profiles: Vec<DevProfile>,
+}
+
+/// `f4:70:0c:76:22:f6` / `F4-70-0C-76-22-F6` / `f4700c7622f6` 统一成 `F4700C7622F6`。
+pub fn norm_mac(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_uppercase()
+}
+
+fn load_profiles() -> Vec<DevProfile> {
+    let Ok(text) = std::fs::read_to_string(profiles_path()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<ProfilesFile>(&text)
+        .map(|f| f.profiles)
+        .unwrap_or_default()
+}
+
+fn save_profiles(list: &[DevProfile]) -> Result<(), String> {
+    let body = ProfilesFile {
+        profiles: list.to_vec(),
+    };
+    let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
+    std::fs::write(profiles_path(), text).map_err(|e| format!("写入设备档案失败：{e}"))?;
+    Ok(())
+}
+
+/// 一条档案是不是这台设备：MAC 命中就算；没有 MAC 就比历史地址。
+fn profile_matches(p: &DevProfile, mac: &str, addr: &str) -> bool {
+    (!mac.is_empty() && norm_mac(&p.mac) == mac) || p.hosts.iter().any(|h| h == addr)
+}
+
+/// 按 MAC → 地址 的顺序认这台设备。
+pub fn find_profile(dev: &LightDevice) -> Option<DevProfile> {
+    let list = load_profiles();
+    let mac = norm_mac(&dev.mac);
+    let addr = dev.addr();
+    // 先按 MAC 找一遍（换 IP 也能认出同一台），再退回地址
+    if !mac.is_empty() {
+        if let Some(p) = list.iter().find(|p| profile_matches(p, &mac, "")) {
+            return Some(p.clone());
+        }
+    }
+    list.into_iter().find(|p| profile_matches(p, "", &addr))
+}
+
+/// 把当前状态写进档案（有就更新，没有就新建）。`vol` 给了就以它为准，
+/// 没给就用配置里的值——配置里是 None 说明用户清空了，档案也跟着清。
+pub fn remember_profile(dev: &LightDevice, vol: Option<u8>) {
+    if dev.host.trim().is_empty() {
+        return;
+    }
+    let mut list = load_profiles();
+    let m = norm_mac(&dev.mac);
+    let addr = dev.addr();
+    let now = chrono::Utc::now().timestamp();
+    let vol = vol.or(dev.volume);
+
+    let pos = list.iter().position(|p| profile_matches(p, &m, &addr));
+    match pos {
+        Some(i) => {
+            let p = &mut list[i];
+            if !m.is_empty() && norm_mac(&p.mac) != m {
+                p.mac = m.clone();
+                p.key = format!("mac:{m}");
+            }
+            if !p.hosts.iter().any(|h| h == &addr) {
+                p.hosts.push(addr);
+            }
+            p.volume = vol;
+            p.volume_lock = dev.volume_lock;
+            p.name = dev.name.clone();
+            p.last_seen = now;
+        }
+        None => {
+            let key = if m.is_empty() {
+                format!("ip:{addr}")
+            } else {
+                format!("mac:{m}")
+            };
+            list.push(DevProfile {
+                key,
+                mac: m,
+                name: dev.name.clone(),
+                hosts: vec![addr],
+                volume: vol,
+                volume_lock: dev.volume_lock,
+                first_seen: now,
+                last_seen: now,
+            });
+        }
+    }
+    list.sort_by_key(|p| -p.last_seen);
+    list.truncate(200); // 兜底，别让档案无限长
+    let _ = save_profiles(&list);
+}
+
+/// 单台设备套档案：**只补空缺，不覆盖用户已有设置**。返回补了哪些字段。
+pub fn adopt_device(dev: &mut LightDevice) -> Option<Value> {
+    let p = find_profile(dev)?;
+    let mut fields: Vec<&str> = Vec::new();
+    if dev.mac.trim().is_empty() && !p.mac.is_empty() {
+        dev.mac = p.mac.clone();
+        fields.push("MAC");
+    }
+    if dev.volume.is_none() {
+        if let Some(v) = p.volume {
+            dev.volume = Some(v);
+            fields.push("音量");
+        }
+    }
+    if !dev.volume_lock && p.volume_lock {
+        dev.volume_lock = true;
+        fields.push("锁定");
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(json!({
+            "device_id": dev.id,
+            "name": dev.name,
+            "fields": fields,
+            "volume": dev.volume,
+            "volume_lock": dev.volume_lock,
+            "mac": dev.mac,
+        }))
+    }
+}
+
+/// 给整个清单套档案，返回 (是否改动过配置, 逐台补回说明)。
+pub fn adopt_profiles(devices: &mut [LightDevice]) -> (bool, Vec<Value>) {
+    let mut touched = false;
+    let mut notes = Vec::new();
+    for dev in devices.iter_mut() {
+        if let Some(n) = adopt_device(dev) {
+            touched = true;
+            notes.push(n);
+        }
+    }
+    (touched, notes)
+}
+
+/// 连上设备后按档案把音量设回去；设备值已经一致就什么都不做。
+/// 这是「避免设置被重置」的落点：设备断电重启、恢复出厂、换台重加，都会走这里。
+pub async fn restore_saved_volume(dev: &LightDevice) -> Option<String> {
+    let want = dev
+        .volume
+        .or_else(|| find_profile(dev).and_then(|p| p.volume))?;
+    let cur = query_volume(dev).await.ok().flatten();
+    if cur == Some(want) {
+        return None;
+    }
+    let spec = action_spec("set_vol")?;
+    let params = resolve_params(spec, &[want as u32], "").ok()?;
+    send_dev(dev, spec, &params, None).await.ok()?;
+    remember_profile(dev, Some(want));
+    Some(match cur {
+        Some(c) => format!("已按档案恢复音量 {want}（设备原来是 {c}）"),
+        None => format!("已按档案恢复音量 {want}（设备没回音量，已重下一遍）"),
+    })
+}
+
+/// 单曲循环开关（`0x19`）：`on` 参数 00 = 播完这首再来一遍，`off` 参数 01 = 播完就停。
+/// 忽略失败：有的固件不认这条，认不认不影响主指令发出去。
+async fn set_single_loop(dev: &LightDevice, on: bool) {
+    let key = if on { "single_loop_on" } else { "single_loop_off" };
+    if let Some(spec) = action_spec(key) {
+        let _ = send_dev(dev, spec, &spec.fixed, None).await;
+    }
+}
+
+/// 连上就补 MAC：同网段能从系统 ARP 表查到，跨网段查不到就算了（留空不影响用）。
+pub async fn bind_mac_if_missing(dev: &LightDevice) {
+    if !dev.mac.trim().is_empty() {
+        return;
+    }
+    let host = dev.host.clone();
+    let mac = tokio::time::timeout(
+        Duration::from_millis(900),
+        tokio::task::spawn_blocking(move || arp_mac(&host)),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
+    let Some(mac) = mac else { return };
+    let mut cfg = load_config();
+    let Some(d) = cfg.devices.iter_mut().find(|d| d.id == dev.id) else {
+        return;
+    };
+    if !d.mac.trim().is_empty() {
+        return;
+    }
+    d.mac = mac;
+    let _ = save_config(&cfg);
+    if let Some(d) = cfg.devices.iter().find(|d| d.id == dev.id) {
+        remember_profile(d, None);
+    }
+}
+
+/// 设备档案一览（给界面/排查用）。
+pub fn profiles_json() -> Value {
+    json!({
+        "path": profiles_path().to_string_lossy(),
+        "profiles": load_profiles(),
+    })
+}
+
 /// `set_vol` 的参数是 `[0x00, 音量]`；加减以已保存值为基准，没有基准就只动设备不动配置。
 pub fn remember_volume(device_id: &str, key: &str, params: &[u8]) -> Option<u8> {
     if !matches!(key, "set_vol" | "vol_up" | "vol_down") {
@@ -1050,6 +1332,10 @@ pub fn remember_volume(device_id: &str, key: &str, params: &[u8]) -> Option<u8> 
 /// 校验：读设备当前音量，跟保存值比。返回 (当前值, 保存值)。
 pub async fn check_volume(dev: &LightDevice) -> Result<(Option<u8>, Option<u8>), String> {
     let cur = query_volume(dev).await?;
+    // 读到的真实值顺手记进档案：以后设备被删掉再加回来、或换目录重装，都按这个值恢复
+    if let Some(c) = cur {
+        remember_profile(dev, Some(c));
+    }
     Ok((cur, dev.volume))
 }
 
@@ -1113,10 +1399,15 @@ pub async fn send_batch(device_ids: Vec<String>, action: &str) -> Value {
     }
 
     let mut set = tokio::task::JoinSet::new();
+    // 批量「停止」顺手关掉单曲循环，否则设备还挂在循环模式上，下次一播又停不下来
+    let also_unloop = spec.key == "stop";
     for dev in targets.clone() {
         let params = params.clone();
         set.spawn(async move {
             let r = send_dev(&dev, spec, &params, None).await;
+            if also_unloop {
+                set_single_loop(&dev, false).await;
+            }
             (dev, r)
         });
     }
@@ -1328,6 +1619,50 @@ fn wake_arp(ip: &str) {
 }
 
 #[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn prof(mac: &str, hosts: &[&str]) -> DevProfile {
+        DevProfile {
+            key: String::new(),
+            mac: mac.to_string(),
+            name: String::new(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            volume: None,
+            volume_lock: false,
+            first_seen: 0,
+            last_seen: 0,
+        }
+    }
+
+    #[test]
+    fn normalizes_mac_written_in_any_way() {
+        for s in [
+            "f4:70:0c:76:22:f6",
+            "F4-70-0C-76-22-F6",
+            "f4700c7622f6",
+            " f4:70:0c:76:22:f6 ",
+        ] {
+            assert_eq!(norm_mac(s), "F4700C7622F6", "写法 {s} 没归一化");
+        }
+        assert_eq!(norm_mac(""), "");
+    }
+
+    #[test]
+    fn matches_by_mac_even_when_ip_changed() {
+        let p = prof("F4700C7622F6", &["192.168.0.7:23"]);
+        // 换了 IP：MAC 还能命中
+        assert!(profile_matches(&p, "F4700C7622F6", "10.0.0.9:23"));
+        // 同一台、按旧地址
+        assert!(profile_matches(&p, "", "192.168.0.7:23"));
+        // 换了 IP 又没有 MAC：认不出来，宁可当新设备，也别把别人的档案套上去
+        assert!(!profile_matches(&p, "", "10.0.0.9:23"));
+        // MAC 不同就是另一台（IP 是租来的，会被 DHCP 分给别人）
+        assert!(!profile_matches(&prof("AABBCCDDEEFF", &["1.1.1.1:23"]), "112233445566", "9.9.9.9:23"));
+    }
+}
+
+#[cfg(test)]
 mod mac_tests {
     use super::pick_mac;
 
@@ -1424,60 +1759,118 @@ fn extract_text(content: &str) -> String {
     out
 }
 
-/// 群消息里的设备指令：`GDGJ-曲目-次数`，也可写 `GDGJ-文件夹-曲目-次数`。
+/// 群消息里的设备指令：`GDGJ-曲目-模式`，也可写 `GDGJ-文件夹-曲目-模式`。
 ///
-/// `GDGJ-1-3` = 第 1 首播 3 遍；`GDGJ-2-1-3` = 02 文件夹第 1 首播 3 遍。
+/// 第 2 段是曲目号；第 3 段**只能是 0 或 1**：
+/// - `0` = 循环播放（一直播到「停止」）
+/// - `1` = 播放一遍，播完自己停
+///
+/// 例：`GDGJ-2-0` = 第 2 首循环；`GDGJ-2-1` = 第 2 首播一遍；`GDGJ-2-5-0` = 02 文件夹第 5 首循环。
+/// 写 2、3 这类数字一律拒绝——现场只有「循环」和「播一遍」两种念法，留个中间值只会被念错。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GdgjCmd {
     pub folder: u32,
     pub track: u32,
+    /// 模式：0 = 循环，1 = 播一遍。字段名沿用旧名，语义已改。
     pub times: u32,
 }
 
-/// 从消息文本里抠出 GDGJ 指令；字母大小写不敏感，分隔符可以是 - _ ／ 空格或中文标点。
-pub fn parse_gdgj(text: &str) -> Option<GdgjCmd> {
+/// 从 `GDGJ` 后面取紧跟的数字块，最多 3 个，遇到第一个「不是数字也不是分隔符」的字就停。
+///
+/// 早先是「把后面所有数字都收进来」，于是 `GDGJ-4-0 请循环第 4 首` 会被读成 `4-0-4`
+/// （文件夹 4、曲目 0）直接判非法；`GDGJ-2-1 播 3 次` 会被读成模式 3 而拒掉。
+/// 现场消息后面常带一句人话，必须只认紧挨着指令的那几个数字。
+fn leading_numbers(rest: &str) -> Vec<u32> {
+    let chars: Vec<char> = rest.chars().collect();
+    let is_sep = |c: char| {
+        matches!(
+            c,
+            '-' | '_' | '－' | '—' | '/' | '／' | ' ' | '\t' | ',' | '，' | '、' | ':' | '：'
+        )
+    };
+    let mut nums = Vec::new();
+    let mut i = 0;
+    while i < chars.len() && is_sep(chars[i]) {
+        i += 1;
+    }
+    while nums.len() < 3 {
+        let st = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == st {
+            break;
+        }
+        let digit: String = chars[st..i].iter().collect();
+        let Ok(n) = digit.parse::<u32>() else { break };
+        nums.push(n);
+        let sep_start = i;
+        while i < chars.len() && is_sep(chars[i]) {
+            i += 1;
+        }
+        // 中间没有分隔符，或分隔符后面不是数字（说明指令已经结束），就到此为止
+        if i == sep_start || i >= chars.len() || !chars[i].is_ascii_digit() {
+            break;
+        }
+    }
+    nums
+}
+
+/// 严格版解析：失败时给出人话原因，供消息触发和界面直接显示。
+pub fn parse_gdgj_detail(text: &str) -> Result<GdgjCmd, String> {
     let up = text.to_ascii_uppercase();
-    let at = up.find("GDGJ")?;
-    let rest = &text[at + 4..];
-    let nums: Vec<u32> = rest
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<u32>().ok())
-        .take(3)
-        .collect();
-    // 只写「曲目-次数」时，组合播放的段用文件夹 0（根目录）：
-    // 现场设备大多把音频放在根目录，写 1 会去找「文件夹1里的第 N 首」，找不到就不播、也不报错。
-    // 明确要按文件夹播就写三段 GDGJ-文件夹-曲目-次数。
-    let (folder, track, times) = match nums.len() {
+    let Some(at) = up.find("GDGJ") else {
+        return Err("没找到 GDGJ 指令".to_string());
+    };
+    let nums = leading_numbers(&text[at + 4..]);
+    // 两段 = 曲目 + 模式（文件夹 0 根目录）；三段 = 文件夹 + 曲目 + 模式。
+    let (folder, track, mode) = match nums.len() {
         2 => (0, nums[0], nums[1]),
         3 => (nums[0], nums[1], nums[2]),
-        _ => return None,
+        _ => {
+            return Err("格式不对，写成 GDGJ-曲目-0/1，例如 GDGJ-2-0（第 2 首循环）".to_string());
+        }
     };
-    if folder > 255 || !(1..=3000).contains(&track) || !(1..=30).contains(&times) {
-        return None;
+    if folder > 255 {
+        return Err(format!("文件夹 {folder} 超出 0-255"));
     }
-    Some(GdgjCmd { folder, track, times })
+    if !(1..=3000).contains(&track) {
+        return Err(format!("曲目 {track} 超出 1-3000"));
+    }
+    if mode > 1 {
+        return Err(format!(
+            "第 3 段只能写 0（循环）或 1（播一遍），收到的是 {mode}；想循环写 GDGJ-{track}-0，想播一遍写 GDGJ-{track}-1"
+        ));
+    }
+    Ok(GdgjCmd {
+        folder,
+        track,
+        times: mode,
+    })
+}
+
+/// 宽松版：只判能不能用（内部与单测用），需要原因就用 `parse_gdgj_detail`。
+pub fn parse_gdgj(text: &str) -> Option<GdgjCmd> {
+    parse_gdgj_detail(text).ok()
 }
 
 /// GDGJ 指令 → (指令 key, 组合播放参数)。
-/// 1 遍走「指定曲目」（按物理顺序，不受文件夹限制）；多遍展开成「组合播放」的重复段，播完自动停。
+/// `0` = 循环（`loop_track`：先开单曲循环再指定曲目）；
+/// `1` = 播一遍（组合播放单段，播完自停；曲目 >255 只能退回 0x03）。
 pub fn gdgj_action(cmd: &GdgjCmd) -> Result<(&'static str, String), String> {
-    // 1 遍也走组合播放：`0x03 指定曲目` 在不少固件上是**循环播放**（要手动停），
-    // 只有组合播放 `0x21` 是「播完这几段就停」。要让「播 N 遍」真的只播 N 遍，统一用 0x21。
-    // 曲目号 >255 时组合播放装不下（段里曲目是 1 字节），只能退回 0x03。
-    if cmd.times == 1 && cmd.track > 255 {
+    // 0 = 循环播放，不是「播 0 遍」。
+    if cmd.times == 0 {
+        return Ok(("loop_track", String::new()));
+    }
+    if cmd.times != 1 {
+        return Err("第 3 段只能写 0（循环）或 1（播一遍）".to_string());
+    }
+    // 播一遍走组合播放：`0x03 指定曲目` 在不少固件上是循环播放、不会自己停，
+    // 只有组合播放 `0x21` 是「播完就停」。曲目号 >255 时段里装不下（1 字节），才退回 0x03。
+    if cmd.track > 255 {
         return Ok(("play_track", String::new()));
     }
-    if cmd.track > 255 {
-        return Err(format!(
-            "组合播放的曲目号最大 255，第 {} 首播不了 {} 遍",
-            cmd.track, cmd.times
-        ));
-    }
-    // 注意：组合播放的参数是**十进制**两位（parse_pairs 用 parse::<u32>() 解析），
-    // 早先这里写成 {:02X}，曲目 ≥10 时会生成 "0A" 这种十六进制文本，被十进制解析丢掉，导致少播或错播。
-    let seg = format!("{:02}-{:02}", cmd.folder, cmd.track);
-    Ok(("combo_play", vec![seg; cmd.times as usize].join(",")))
+    Ok(("combo_play", format!("{:02}-{:02}", cmd.folder, cmd.track)))
 }
 
 fn match_action(text: &str) -> Option<&'static str> {
@@ -1580,9 +1973,13 @@ pub fn on_message(app_id: &str, payload: &Value) {
     }
     // GDGJ-曲目-次数：设备指令优先，命中就按曲目 + 次数下发。
     if text.to_ascii_uppercase().contains("GDGJ") {
-        let Some(cmd) = parse_gdgj(&text) else {
-            log_recv(&text, "GDGJ", "格式不对", "GDGJ-曲目-次数（如 GDGJ-1-3），曲目 1-3000、次数 1-30");
-            return;
+        let cmd = match parse_gdgj_detail(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                // 报错写进下发记录，现场能自己看出是格式写错了还是设备问题
+                log_recv(&text, "GDGJ", "格式不对", &e);
+                return;
+            }
         };
         let Some(dev) = pick_by_text(&cfg, &text) else {
             log_recv(&text, "GDGJ", "无设备", "灯控里没有可下发的设备，先添加报警灯");
@@ -1599,10 +1996,10 @@ pub fn on_message(app_id: &str, payload: &Value) {
         let values: Vec<u32> = if action == "play_track" { vec![cmd.track] } else { Vec::new() };
         let ctx = TriggerCtx {
             text: text.clone(),
-            hit: if cmd.times == 1 {
-                format!("GDGJ 第 {} 曲 1 遍", cmd.track)
-            } else {
-                format!("GDGJ 第 {} 曲 {} 遍", cmd.track, cmd.times)
+            hit: match cmd.times {
+                0 => format!("GDGJ 第 {} 曲 循环", cmd.track),
+                1 => format!("GDGJ 第 {} 曲 播一遍", cmd.track),
+                n => format!("GDGJ 第 {} 曲 播 {n} 遍", cmd.track),
             },
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1715,29 +2112,45 @@ impl WorkModule for LightModule {
 
 #[cfg(test)]
 mod gdgj_tests {
-    use super::{gdgj_action, parse_gdgj, GdgjCmd};
+    use super::{gdgj_action, parse_gdgj, parse_gdgj_detail, GdgjCmd};
 
     #[test]
     fn parses_the_documented_form() {
-        // GDGJ-曲目-次数
-        // 两段式：文件夹默认 0（根目录），组合播放按全局曲目找
+        // GDGJ-曲目-模式：两段式，文件夹默认 0（根目录）
         assert_eq!(
-            parse_gdgj("GDGJ-1-3"),
-            Some(GdgjCmd { folder: 0, track: 1, times: 3 })
+            parse_gdgj("GDGJ-2-0"),
+            Some(GdgjCmd { folder: 0, track: 2, times: 0 })
+        );
+        assert_eq!(
+            parse_gdgj("GDGJ-2-1"),
+            Some(GdgjCmd { folder: 0, track: 2, times: 1 })
         );
         // 大小写、全角横杠、空格、@ 前缀都能认
         assert_eq!(
-            parse_gdgj("@_user_1 gdgj_1_3"),
-            Some(GdgjCmd { folder: 0, track: 1, times: 3 })
+            parse_gdgj("@_user_1 gdgj_3_0"),
+            Some(GdgjCmd { folder: 0, track: 3, times: 0 })
         );
         assert_eq!(
-            parse_gdgj("GDGJ 12－5"),
-            Some(GdgjCmd { folder: 0, track: 12, times: 5 })
+            parse_gdgj("GDGJ 4－1"),
+            Some(GdgjCmd { folder: 0, track: 4, times: 1 })
         );
-        // 三段：GDGJ-文件夹-曲目-次数
+        // 三段：GDGJ-文件夹-曲目-模式
         assert_eq!(
-            parse_gdgj("GDGJ-2-7-2"),
-            Some(GdgjCmd { folder: 2, track: 7, times: 2 })
+            parse_gdgj("GDGJ-2-7-0"),
+            Some(GdgjCmd { folder: 2, track: 7, times: 0 })
+        );
+        // 后面跟一句人话、还带数字，也不能把参数读歪
+        assert_eq!(
+            parse_gdgj("GDGJ-4-0 请循环第 4 首"),
+            Some(GdgjCmd { folder: 0, track: 4, times: 0 })
+        );
+        assert_eq!(
+            parse_gdgj("GDGJ-2-1 播 3 次"),
+            Some(GdgjCmd { folder: 0, track: 2, times: 1 })
+        );
+        assert_eq!(
+            parse_gdgj("GDGJ-2-0，谢谢"),
+            Some(GdgjCmd { folder: 0, track: 2, times: 0 })
         );
     }
 
@@ -1746,54 +2159,72 @@ mod gdgj_tests {
         assert_eq!(parse_gdgj("没有指令"), None);
         assert_eq!(parse_gdgj("GDGJ"), None);            // 缺参数
         assert_eq!(parse_gdgj("GDGJ-1"), None);          // 只有曲目
-        assert_eq!(parse_gdgj("GDGJ-0-3"), None);        // 曲目从 1 开始
-        assert_eq!(parse_gdgj("GDGJ-1-0"), None);        // 次数至少 1
-        assert_eq!(parse_gdgj("GDGJ-1-31"), None);       // 次数上限 30
+        assert_eq!(parse_gdgj("GDGJ-0-1"), None);        // 曲目从 1 开始
         assert_eq!(parse_gdgj("GDGJ-3001-1"), None);     // 曲目上限 3000
+        assert_eq!(parse_gdgj("GDGJ-1-0-1"), None);      // 四段以上不认
     }
 
     #[test]
-    fn maps_to_device_commands() {
-        // 1 遍也走组合播放：0x03 在部分固件上是循环播放，不会自己停
-        let one = GdgjCmd { folder: 1, track: 1, times: 1 };
+    fn only_zero_and_one_are_accepted() {
+        // 严格执行新规则：第 3 段写 2、3、30 一律拒绝
+        for mode in [2u32, 3, 4, 30] {
+            let text = format!("GDGJ-2-{mode}");
+            assert_eq!(parse_gdgj(&text), None, "{text} 应该被拒");
+            let err = parse_gdgj_detail(&text).unwrap_err();
+            assert!(
+                err.contains("只能写 0") && err.contains("1"),
+                "{text} 的报错要说清只能写 0 或 1，实际：{err}"
+            );
+        }
+        // 三段式同样严格
+        assert_eq!(parse_gdgj("GDGJ-2-5-2"), None);
+    }
+
+    #[test]
+    fn zero_means_loop_one_means_play_once() {
+        // 0 = 循环：两步下发（开单曲循环 + 指定曲目）
+        for t in [1u32, 2, 3, 4] {
+            let c = GdgjCmd { folder: 0, track: t, times: 0 };
+            assert_eq!(gdgj_action(&c).unwrap(), ("loop_track", String::new()));
+        }
+        // 1 = 播一遍：组合播放单段，播完自停
+        for t in [1u32, 2, 3, 4] {
+            let c = GdgjCmd { folder: 0, track: t, times: 1 };
+            assert_eq!(
+                gdgj_action(&c).unwrap(),
+                ("combo_play", format!("00-{t:02}"))
+            );
+        }
+        // 循环不能生成空参数（0 不是「播 0 遍」）
+        let (act, pairs) = gdgj_action(&GdgjCmd { folder: 0, track: 7, times: 0 }).unwrap();
+        assert_eq!(act, "loop_track");
+        assert!(pairs.is_empty());
+    }
+
+    #[test]
+    fn maps_folder_and_big_track() {
+        // 指定文件夹：02 文件夹第 7 首，播一遍
         assert_eq!(
-            gdgj_action(&one).unwrap(),
-            ("combo_play", "01-01".to_string())
+            gdgj_action(&GdgjCmd { folder: 2, track: 7, times: 1 }).unwrap(),
+            ("combo_play", "02-07".to_string())
         );
-
-        // 曲目号超过 255 时组合播放装不下，才退回 0x03
-        let big1 = GdgjCmd { folder: 0, track: 300, times: 1 };
-        assert_eq!(gdgj_action(&big1).unwrap(), ("play_track", String::new()));
-
-        let three = GdgjCmd { folder: 1, track: 1, times: 3 };
-        assert_eq!(
-            gdgj_action(&three).unwrap(),
-            ("combo_play", "01-01,01-01,01-01".to_string())
-        );
-
-        let folder = GdgjCmd { folder: 2, track: 7, times: 2 };
-        assert_eq!(
-            gdgj_action(&folder).unwrap(),
-            ("combo_play", "02-07,02-07".to_string())
-        );
-
-        // 多遍走组合播放，曲目号受 255 限制
-        let big = GdgjCmd { folder: 1, track: 300, times: 2 };
-        assert!(gdgj_action(&big).is_err());
-
-        // GDGJ-2-4：第 2 曲 4 遍
-        let four = GdgjCmd { folder: 1, track: 2, times: 4 };
-        assert_eq!(
-            gdgj_action(&four).unwrap(),
-            ("combo_play", "01-02,01-02,01-02,01-02".to_string())
-        );
-
         // 两位数曲目必须是十进制：第 10 曲不能写成 0A
-        let ten = GdgjCmd { folder: 1, track: 10, times: 2 };
         assert_eq!(
-            gdgj_action(&ten).unwrap(),
-            ("combo_play", "01-10,01-10".to_string())
+            gdgj_action(&GdgjCmd { folder: 1, track: 10, times: 1 }).unwrap(),
+            ("combo_play", "01-10".to_string())
         );
+        // 曲目号超过 255，组合播放装不下，退回 0x03
+        assert_eq!(
+            gdgj_action(&GdgjCmd { folder: 0, track: 300, times: 1 }).unwrap(),
+            ("play_track", String::new())
+        );
+        // 但还是可以循环（0x03 本来就能循环）
+        assert_eq!(
+            gdgj_action(&GdgjCmd { folder: 0, track: 300, times: 0 }).unwrap(),
+            ("loop_track", String::new())
+        );
+        // 防御：任何非 0/1 的模式直接报错，绝不猜成「播 N 遍」
+        assert!(gdgj_action(&GdgjCmd { folder: 0, track: 2, times: 3 }).is_err());
     }
 }
 
