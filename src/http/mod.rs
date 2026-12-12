@@ -78,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/push/rules/:id", delete(crate::push::remove_rule))
         .route("/api/push/rules/:id/toggle", post(crate::push::toggle_rule))
         .route("/api/shutdown", post(health::shutdown))
+        .route("/api/system/paths", get(health::paths))
         .route("/api/ai/chat", post(ai::chat));
 
     // 各功能模块的专属路由：按 cargo feature 裁剪，模块不参与打包时这些地址直接 404。
@@ -221,6 +222,11 @@ fn light_routes(r: Router<AppState>) -> Router<AppState> {
     .route("/api/modules/light/logs", get(module::light_logs))
     .route("/api/modules/light/probe", post(module::light_device_probe))
     .route("/api/modules/light/device", post(module::light_device_save))
+    .route(
+        "/api/modules/light/device/volume",
+        post(module::light_device_volume),
+    )
+    .route("/api/modules/light/vol_check", post(module::light_vol_check))
     .route(
         "/api/modules/light/device/delete",
         post(module::light_device_delete),

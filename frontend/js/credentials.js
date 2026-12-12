@@ -400,6 +400,16 @@ function credWsCellHtml(c) {
 
 function credWsBtnHtml(c) {
   const s = credWsFor(c);
+  // 同一个 App ID 下存了多条凭证时，飞书侧只有一条长连接：
+  // 只让「持有连接的那条」显示连接/断开，其余行显示「共用连接」，避免点第二条却动了第一条。
+  const twins = credAll().filter((x) => x.appId === c.appId);
+  if (twins.length > 1) {
+    const holder = s && s.credId ? s.credId : "";
+    const owner = twins.find((x) => x.id === holder) || twins[0];
+    if (owner && owner.id !== c.id) {
+      return `<button class="tool-btn" disabled title="同一个 App ID 只允许一条长连接，请到第一条同名凭证上连接/断开">共用连接</button>`;
+    }
+  }
   const active = s && (s.state === "connected" || s.state === "connecting" || s.state === "reconnecting");
   return active
     ? `<button class="tool-btn cred-ws-off" onclick="credWsDisconnect('${c.id}')">断开</button>`
@@ -532,7 +542,14 @@ function credWsStartPoll() {
 
 async function credWsConnect(id, force) {
   const c = credAll().find((x) => x.id === id);
-  if (!c) return;
+  if (!c) {
+    // 以前这里直接 return，点按钮完全没有反应；现在提示并重新拉一次列表
+    toast("没找到这条凭证（列表可能已更新），正在刷新…");
+    await credSync();
+    credRenderList();
+    credNotifyChanged();
+    return;
+  }
   if (!credHasSecret(id)) { toast("这条凭证还没保存密钥，请先填写密钥再连接"); return; }
   const r = await apiPost("/api/ws/connect", {
     appId: c.appId, name: c.name || "", credId: c.id, force: !!force,

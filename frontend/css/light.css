@@ -321,3 +321,18 @@
 .lt-pgo.alt:hover { background: #eaf1ff; }
 
 .lt-scan-empty { font-size: 12px; line-height: 1.7; color: #8f959e; padding: 8px 2px; }
+
+/* 音量行：保存状态 + 锁定开关（保存值回显、下发前校验） */
+.lt-pitem-vol { flex-wrap: nowrap; }
+.lt-vol-lock {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 11.5px; color: #646a73; white-space: nowrap; cursor: pointer;
+  margin-left: 2px;
+}
+.lt-vol-lock input { width: 13px; height: 13px; margin: 0; cursor: pointer; accent-color: #1A887D; }
+.lt-vol-tip {
+  font-size: 11.5px; color: #8f959e; white-space: nowrap;
+  margin-left: 6px; padding-left: 8px; border-left: 1px solid #f0f1f2;
+}
+.lt-vol-tip.ok { color: #2ea121; }
+.lt-vol-tip.warn { color: #c88400; }

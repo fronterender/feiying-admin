@@ -1323,3 +1323,77 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
 - 两条入口共用同一套解析：界面「曲目」下发走 `POST /api/modules/light/gdgj`；群里消息走 `ws_relay` 的 `message.receive` → `light::on_message`。两者都经 `parse_gdgj` + `gdgj_action` + `send_action`。
 - 消息触发不要求先手动「连接」：`send_dev` 里的 `ensure_connected` 会按需建立短连接。但要求 `feishu_enabled=true`、凭证 `trigger_app_ids` 非空且长连接在 `connected`、且至少有一台设备；未命中会写一条 `log_recv` 记录说明原因。
 - 截图：`scripts/shot_light_trigger.py`（CDP 9336，把视口拉到 2400 高整页截）→ `shots/light-trigger-v432.png`。
+
+## 数据目录：换了 exe 读不到旧数据（v4.33）
+
+- 现象：只把新 exe 拷进旧项目目录，启动后「凭证管理」显示 0 条、灯控设备 0 台。
+- 定位口径：数据根 = `PLATFORM_DATA` → exe 同级 `data-path.txt` → exe 同级目录（开发态 exe 在 `target/debug|release` 时回退项目根）。凭证在 `<root>/.data/credentials.json`，灯控在 `<root>/.platform_data/light_config.json`。**exe 本身不含任何数据**，只拷 exe 等于换了个空壳。
+- 修复 1（真 bug）：`migrate_legacy_dirs()` 原来只在「新隐藏目录不存在」时把 `data/` → `.data/` 改名；一旦隐藏目录已存在（上一版建过空的），旧目录里的凭证就被永久挡住、界面一直 0 条。现改为先试改名，失败或新目录已存在时走 `copy_missing()` 逐个补缺（含子目录，已有文件不覆盖）。
+- 修复 2：`data_root()` 增加第二优先级「exe 同级 `data-path.txt`」，里面写一行目录路径（`#` 开头为注释），用于 exe 换位置后仍沿用旧数据；解析结果用 `OnceLock` 缓存，进程内只算一次。
+- 新增接口 `GET /api/system/paths`：返回 `exe` / `exe_dir` / `data_root` / `data_root_source` / `writable`（真实试写一次）/ `credentials` 与 `light_config` 是否存在 / `legacy_dirs`（exe 旁残留的旧命名目录）。
+- 新增界面：左下角「设置 → 数据目录」弹窗，把上述路径摊开显示并可一键复制；不可写或发现旧命名目录时直接给红/黄提示与处理办法。
+- 版本：前端 4.32 → 4.33；截图脚本 `scripts/shot_data_dir.py`（CDP 9337）→ `shots/settings-data-dir-v433.png`。
+
+## 灯控：音量保存与校验（v4.34）
+
+- 需求：设定音量下发成功后就该记住，重开界面还是这个值，并且后续要能校验设备是否仍按这个值在工作。
+- 存放：`LightDevice` 新增 `volume: Option<u8>`（0-30，未设过为 null）与 `volume_lock: bool`，落在 `.platform_data/light_config.json` 的设备条目里，跟设备走。
+- 写入：`set_vol` / `vol_up` / `vol_down` 下发成功后由 `remember_volume()` 回写配置（加减以已保存值为基准；无基准只动设备不动配置），响应里带 `volume` 便于前端回显。
+- 校验：`query_volume()` 发 `0x43` 读回包索引 6 的真实音量；`POST /api/modules/light/vol_check` 返回 `{current, saved, match, lock}`。
+- 锁定：`volume_lock=true` 时，`send_action()` 在下发播放/灯光类指令前调 `fix_volume()`，读到的音量与保存值不同就先按保存值重下一次，结果挂在该条记录的 `vol_fix` 字段上（不额外插一条「设定音量」记录）。
+- 静默查询：`write_frame()` 增加 `silent` 参数，自动校验/自动纠正的帧不写下发记录，避免日志被刷屏；用户手点「当前音量」仍会记录。
+- 界面：音量行 `ltCmdNode()` 特判 `set_vol`——输入框回显该设备保存值、右侧「锁定」勾选、状态文字（`已保存 30 · 锁定` / `设备当前 25，保存 30 · 不一致`）。`ltSyncVol()` 在 `ltLoad` / `ltSelect` / 音量命令成功后回填，并触发一次校验。
+- 新接口：`POST /api/modules/light/device/volume`（`{device_id, volume?, lock?}`，部分更新）。
+- 版本：前端 4.33 → 4.34；截图脚本 `scripts/shot_light_volume.py`（CDP 9338）→ `shots/light-volume-v434.png`。
+
+## 灯控：批量「全部停止」（v4.36）
+
+- 需求：增加一个停止命令的下发入口。
+- 单台：曲目行右侧原就有「停止」（`0x16`，停止播放并顺手关灯）。
+- 批量：新增「全部停止」按钮（`ltStopAll()`），对所有设备一次性发 `0x16`，不看勾选；结果写到「批量下发」结果行（`已停止 N 台` / `成功 x/y，n 台失败`）。
+- 批量下拉原来把 `play`/`media` 组整体挡掉，导致「停止」选不到；现改为播放/曲目类只保留 `stop`，其余仍挡（带参数与 `combo_play` 依旧不进批量）。
+- 后端无改动：`send_batch()` 本来就支持任意无参数指令，`stop` 的 `fixed` 是 `[0x00,0x00]`。
+- 版本：前端 4.35 → 4.36；截图脚本 `scripts/shot_light_batch_stop.py`（CDP 9339）→ `shots/light-batch-stop-v436.png`。
+
+## 灯控：停止要真的停下来（v4.37）
+
+- 现象：点「停止」没反应；群里发「停止」也不下发。
+- 原因 1（界面）：`ltCmd()` 开头有「未连接就直接 return」，而停止是应急动作——设备没连上时按钮等于失效。现加 `AUTO_CONNECT` 白名单（`stop`/`off`/`pause`/`set_vol`/`vol_up`/`vol_down`）放行，由后端 `send_dev()` 的 `ensure_connected` 按需建连；`ltMute()` 同样去掉连接前置拦截。
+- 原因 2（消息）：`match_action()` 只认「停止播放 / 停播 / 停止播报」，现场发「停止」两个字匹配不到，落到「未匹配」只记一条日志。关键词扩为 `停止播放 / 停播 / 停止播报 / 停止声音 / 停止播报声音 / 停止 / 停一下 / 先停 / 别响 / 别播了`；`关灯/熄灭/取消报警` 仍走 `off`，`开灯/报警` 仍走 `on`（顺序不变，不会被「停止」抢走）。
+- 顺带修正：`stop`/`off`/`pause` 这类收场指令，消息里没点名设备时改为**全场下发**（点名了只发那台），每台各自建连、各自写一条下发记录，`hit` 标成 `stop（2 台）`。
+- 单测：`trigger_tests::stop_words_are_recognized` 锁住关键词与优先级。
+- 验证：本地模拟设备，设备未手动连接时直接 `POST /cmd {action:"stop"}` → 成功且实际收到 `7E FF 06 16 00 00 00 FE E5 EF`（0x16 停止帧）。
+- 版本：前端 4.37。
+
+---
+
+## 凭证互相串台：点第二条却连了第一条 (v4.38)
+
+**现象**：新建凭证后，点第二条的「连接」，起来的是第一条的长连接；或者点了完全没反应。
+
+**根因**：`credentials::random_bytes()` 只读 `/dev/urandom`。Windows 上没有这个文件，函数一律返回
+`None`，`create()` 里的 `format!("cred-{}", hex_enc(&random_bytes(6).unwrap_or_default()))`
+就退化成 `"cred-"`——**所有凭证的 id 完全相同**。前端 `credAll().find(x => x.id === id)` 永远命中
+第一条，于是点第二条实际发出的是第一条的 AppID；`.credkey` 也生成不了，凭证连存都存不下（这正是
+之前"换了 exe 读不到以前数据 / 凭证 0 条"的另一半原因）。
+
+**改法**：
+
+1. `random_bytes()` 改成跨平台：unix 读 `/dev/urandom`，Windows 直接调系统 `BCryptGenRandom`
+   （`#[link(name = "bcrypt")]`，不加新依赖），都没有时用「时间 + 进程号 + 原子计数器」混合兜底，
+   不再返回空。
+2. `load_from_disk()` 加载后扫一遍 id：空串、`"cred-"`、重复的，全部重新分配并立即写回磁盘——
+   老数据里已经撞车的凭证，升级后第一次启动就自动修好。
+3. `/api/ws/connect` 取密钥改成「前端点的是哪条就只用哪条」：新增
+   `credentials::secret_for_cred(cred_id, app_id)`（同时校验该凭证确实属于这个 AppID），
+   `credId` 为空才回退到按 AppID 找。以前只按 AppID 取第一条，同一个 App 下两条凭证会串用密钥。
+4. 前端 `credWsBtnHtml()`：同一个 App ID 下有多条凭证时，只让「持有连接的那条」显示连接/断开，
+   其余显示灰色「共用连接」并禁用——飞书一个应用只允许一条长连接，从界面上就不给点错的机会。
+5. 前端 `credWsConnect()` 找不到凭证时不再静默 return，改为提示并重新拉列表。
+6. `tools.rs` / `push.rs` / `test_mcp.rs` 里各自的 `hex_id()` / `rand_hex()` 同样改走统一随机源
+   （旧写法在 Windows 上会让推送规则、测试令牌的 id 全是 `000000000000`，同样会串台）。
+
+**验证**：临时数据目录起两个实例——新建两条凭证 id 不同（`cred-6995a3332cb5` / `cred-8d922a76fce7`）；
+把 `credentials.json` 里两条 id 都改成 `cred-` 后重启，变成 `cred-e1631b88b48d` / `cred-68afdd667cc6`；
+同 App ID 两条凭证的界面里，第二条显示「共用连接」（截图 `shots/cred-isolation-v438.png`）。
+`cargo test` 24 passed。

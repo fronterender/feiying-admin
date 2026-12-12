@@ -119,11 +119,7 @@ fn persist(items: &[TestMcp]) {
 }
 
 fn rand_hex(n: usize) -> String {
-    use std::io::Read;
-    let mut buf = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
+    let buf = crate::credentials::random_bytes(n).unwrap_or_default();
     buf.iter().map(|b| format!("{:02x}", b)).collect()
 }
 

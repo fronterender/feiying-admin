@@ -544,6 +544,74 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
     }
 }
 
+/// 保存某台设备的「音量设定值 / 锁定开关」（不动其它字段）。
+pub async fn light_device_volume(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
+    let id = input
+        .get("device_id")
+        .or_else(|| input.get("id"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut cfg = crate::modules::light::load_config();
+    let Some(idx) = cfg.devices.iter().position(|d| d.id == id) else {
+        return ApiResponse::fail("设备不存在，可能已被删除");
+    };
+    if let Some(v) = input.get("volume") {
+        if v.is_null() {
+            cfg.devices[idx].volume = None;
+        } else {
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+            match n {
+                Some(n) if n <= 30 => cfg.devices[idx].volume = Some(n as u8),
+                Some(_) => return ApiResponse::fail("音量要在 0–30 之间"),
+                None => return ApiResponse::fail("音量格式不正确"),
+            }
+        }
+    }
+    if let Some(b) = input.get("lock").and_then(|x| x.as_bool()) {
+        cfg.devices[idx].volume_lock = b;
+    }
+    match crate::modules::light::save_config(&cfg) {
+        Ok(_) => ApiResponse::ok(json!(cfg)),
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
+/// 校验设备当前音量与保存值是否一致（0x43 实读，不是猜的）。
+pub async fn light_vol_check(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
+    let id = input
+        .get("device_id")
+        .or_else(|| input.get("id"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let cfg = crate::modules::light::load_config();
+    let dev = match crate::modules::light::pick_device(&cfg, Some(&id)) {
+        Ok(d) => d,
+        Err(e) => return ApiResponse::fail(e),
+    };
+    match crate::modules::light::check_volume(&dev).await {
+        Ok((current, saved)) => {
+            let same = match (current, saved) {
+                (Some(a), Some(b)) => Some(a == b),
+                _ => None,
+            };
+            ApiResponse::ok(json!({
+                "device_id": dev.id,
+                "current": current,
+                "saved": saved,
+                "match": same,
+                "lock": dev.volume_lock,
+            }))
+        }
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
 /// 删除一台设备：必须先断开连接（指令记录保留）。
 pub async fn light_device_delete(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     let id = input
@@ -725,7 +793,30 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     };
     let values: Vec<u32> = if action == "play_track" { vec![cmd.track] } else { Vec::new() };
     match crate::modules::light::send_action(device_id.as_deref(), action, &values, &pairs, None).await {
-        Ok(rec) => ApiResponse::ok(rec),
+        Ok(rec) => {
+            let mut out = rec;
+            // 组合播放（0x21）没有应答字节，发出去不等于播出来：
+            // 回头问一次「在播第几曲」，没开播就如实告诉前端，别让"下发成功"冒充"响了"。
+            let cfg = crate::modules::light::load_config();
+            if let Ok(dev) = crate::modules::light::pick_device(&cfg, device_id.as_deref()) {
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                let mut st = crate::modules::light::playing_state(&dev).await;
+                if st.0.unwrap_or(0) == 0 {
+                    // 组合播放的段间可能有间隙，再等一拍确认，避免误判成没播
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                    let again = crate::modules::light::playing_state(&dev).await;
+                    st = (again.0.or(st.0), again.1.or(st.1));
+                }
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("playing".to_string(), json!(st.0.unwrap_or(0) > 0));
+                    o.insert("playing_track".to_string(), json!(st.0));
+                    o.insert("device_volume".to_string(), json!(st.1));
+                    o.insert("want_track".to_string(), json!(cmd.track));
+                    o.insert("want_times".to_string(), json!(cmd.times));
+                }
+            }
+            ApiResponse::ok(out)
+        }
         Err(e) => ApiResponse::fail(e),
     }
 }

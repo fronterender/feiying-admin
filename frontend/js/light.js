@@ -45,6 +45,7 @@ function renderLight(m) {
             <select class="lt-select" id="lt-batch-act"></select>
             <span class="lt-link" onclick="ltBatchAll()">全选</span>
             <span class="lt-link" onclick="ltBatchNone()">清空</span>
+            <button class="btn btn-light lt-stop-all" onclick="ltStopAll(this)" title="0x16：所有设备停止播放并关灯">全部停止</button>
             <button class="btn btn-primary" onclick="ltBatch()">批量下发</button>
           </div>
         </div>
@@ -135,6 +136,7 @@ async function ltLoad() {
   ltRenderConn();
   await ltLoadTrigger(cfg);
   ltRefreshLogs();
+  ltSyncVol(true);
 }
 
 /* ---------------- 消息触发（绑定一个凭证，收消息即下发） ---------------- */
@@ -434,10 +436,12 @@ function ltRenderTargets() {
 
 function ltSelect(id) {
   LT.sel = id || "";
+  LT.volFor = ""; // 换了设备，输入框重新跟随它的保存值
   ltRenderDevices();
   const sel = document.getElementById("lt-target");
   if (sel && LT.sel) sel.value = LT.sel;
   ltRenderConn();
+  ltSyncVol(true);
 }
 
 function ltRenderConn() {
@@ -578,6 +582,23 @@ function ltCmdNode(a) {
     </div>`;
   }
 
+  // 音量：输入框回显该设备保存过的值，成功下发后落盘；锁定后下发播放指令前会自动校验并纠正
+  if (a.key === "set_vol") {
+    const p = a.params[0];
+    const d = ltCur();
+    const saved = d && typeof d.volume === "number" ? d.volume : p.default;
+    return `<div class="lt-pitem lt-pitem-vol" title="${escapeHtml(a.desc)}">
+      <span class="lt-pname">${name}</span>
+      <span class="lt-plabel">音量</span>
+      <input class="lt-pin" id="ltp-set_vol-vol" value="${saved}" title="${p.min}-${p.max}" />
+      ${go}
+      <label class="lt-vol-lock" title="锁定后：每次下发播放指令前先读设备音量，跟保存值不一致就按保存值重下">
+        <input type="checkbox" id="lt-vol-lock" ${d && d.volume_lock ? "checked" : ""} onchange="ltVolLock(this)" />锁定
+      </label>
+      <span class="lt-vol-tip" id="lt-vol-tip"></span>
+    </div>`;
+  }
+
   if (a.params && a.params.length) {
     const pins = a.params
       .map((p) => {
@@ -604,6 +625,98 @@ function ltCmdNode(a) {
   }
 
   return `<button class="lt-btn" title="${escapeHtml(a.desc)}" onclick="ltCmd('${key}', this)">${name}</button>`;
+}
+
+// ---------------- 音量：保存 / 校验 / 锁定 ----------------
+
+/** 锁定开关：写进设备配置，之后每次下发播放指令前都会自动校验。 */
+async function ltVolLock(el) {
+  const d = ltCur();
+  if (!d) {
+    el.checked = false;
+    return;
+  }
+  const on = !!el.checked;
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/device/volume", { device_id: d.id, lock: on });
+  } catch (e) {
+    el.checked = !on;
+    toast("保存失败：本地服务未响应");
+    return;
+  }
+  if (!res || !res.success) {
+    el.checked = !on;
+    toast((res && res.message) || "保存失败");
+    return;
+  }
+  await ltSyncDevices();
+  ltVolState();
+  toast(on ? "已锁定：下发播放指令前会校验音量" : "已取消音量锁定", 2400);
+  if (on) ltVolCheck();
+}
+
+/** 把保存值填回输入框（同一台设备且非强制时不覆盖用户正在改的数字）。 */
+function ltSyncVol(force) {
+  const d = ltCur();
+  const el = document.getElementById("ltp-set_vol-vol");
+  const lock = document.getElementById("lt-vol-lock");
+  if (!d) return;
+  if (el && (force || LT.volFor !== d.id)) {
+    el.value = String(typeof d.volume === "number" ? d.volume : Number(el.value || 30));
+    LT.volFor = d.id;
+  }
+  if (lock) lock.checked = !!d.volume_lock;
+  ltVolState();
+  if (d.connected) ltVolCheck();
+}
+
+/** 只更新状态文字，不发查询。 */
+function ltVolState() {
+  const d = ltCur();
+  const tip = document.getElementById("lt-vol-tip");
+  if (!tip) return;
+  if (!d || typeof d.volume !== "number") {
+    tip.className = "lt-vol-tip";
+    tip.innerText = d ? "未保存" : "";
+    return;
+  }
+  tip.className = "lt-vol-tip";
+  tip.innerText = `已保存 ${d.volume}${d.volume_lock ? " · 锁定" : ""}`;
+}
+
+/** 校验：真读一次设备音量（0x43），跟保存值比对。 */
+async function ltVolCheck() {
+  const d = ltCur();
+  const tip = document.getElementById("lt-vol-tip");
+  if (!d || !tip || typeof d.volume !== "number" || !d.connected) return;
+  const want = d.id;
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/vol_check", { device_id: d.id });
+  } catch (e) {
+    return;
+  }
+  const now = ltCur();
+  if (!now || now.id !== want) return; // 期间换了设备，别把结果显示到别人身上
+  if (!res || !res.success) {
+    tip.className = "lt-vol-tip warn";
+    tip.innerText = `已保存 ${d.volume} · 没连上，未校验`;
+    return;
+  }
+  const v = res.data || {};
+  if (typeof v.current !== "number") {
+    tip.className = "lt-vol-tip warn";
+    tip.innerText = `已保存 ${v.saved} · 设备没回音量`;
+    return;
+  }
+  if (v.current === v.saved) {
+    tip.className = "lt-vol-tip ok";
+    tip.innerText = `已保存 ${v.saved} · 设备一致`;
+  } else {
+    tip.className = "lt-vol-tip warn";
+    tip.innerText = `设备当前 ${v.current}，保存 ${v.saved} · 不一致`;
+  }
 }
 
 /** 「曲目」区：把 GDGJ-曲目-次数 直接下发到当前设备。 */
@@ -656,7 +769,18 @@ async function ltGdgj(btn) {
     return;
   }
   const name = r.name || "曲目";
-  toast(`${text} → ${name}${r.frame ? " " + r.frame : ""}`, 2600);
+  // 组合播放没有应答，后端下发后会回头确认一次设备有没有真的开播
+  if (r.playing === false) {
+    const vol = typeof r.device_volume === "number" ? `设备音量 ${r.device_volume}` : "音量没读到";
+    toast(
+      `${text} 已下发，但设备没在播报（${vol}）。先点「文件总数」「当前曲目」确认第 ${r.want_track} 曲在设备里，再把音量调到 5 以上试`,
+      6000
+    );
+  } else if (typeof r.device_volume === "number" && r.device_volume <= 3) {
+    toast(`${text} 已在播，但音量只有 ${r.device_volume}，基本听不见——调到 20 以上`, 5200);
+  } else {
+    toast(`${text} → ${name}${r.frame ? " " + r.frame : ""}`, 2600);
+  }
   ltRefreshLogs();
 }
 
@@ -669,10 +793,7 @@ async function ltStop(btn) {
 async function ltMute(btn) {
   const d = ltCur();
   if (!d) { toast("先添加一台设备"); return; }
-  if (!d.connected) {
-    toast(`${d.name} 还没连接，先在设备列表点「连接」`, 3500);
-    return;
-  }
+  // 静音同样是应急动作：没连上也让后端自动建连
   if (LT.busy && LT.busyAt && Date.now() - LT.busyAt > 6000) LT.busy = false;
   if (LT.busy) { toast("上一条指令还在下发，稍等", 1500); return; }
 
@@ -696,10 +817,10 @@ async function ltMute(btn) {
     ltRefreshLogs();
     return;
   }
-  const el = document.getElementById("ltp-set_vol-vol");
-  if (el) el.value = "0";
   toast("已静音：音量 0（要恢复就把音量调回去）", 2600);
   ltRefreshLogs();
+  await ltSyncDevices();
+  ltSyncVol(true);
 }
 
 async function ltCmd(key, btn) {
@@ -708,8 +829,10 @@ async function ltCmd(key, btn) {
     toast("先添加一台设备");
     return;
   }
-  // 设备没连上就别干等 3 秒超时了，直接说清楚
-  if (!d.connected) {
+  // 停止/熄灭/暂停/音量这类「收尾」指令允许自动建连：报警要停的时候不该再拦一道
+  // （后端 send_dev 会按需 ensure_connected，真连不上才报错）
+  const AUTO_CONNECT = ["stop", "off", "pause", "set_vol", "vol_up", "vol_down"];
+  if (!d.connected && !AUTO_CONNECT.includes(key)) {
     toast(`${d.name} 还没连接，先在设备列表点「连接」`, 3500);
     return;
   }
@@ -793,7 +916,11 @@ async function ltCmd(key, btn) {
   if (volTip) bits.push(volTip);
   toast(bits.join(" · "));
   ltRefreshLogs();
-  ltSyncDevices();
+  await ltSyncDevices();
+  if (key === "set_vol" || key === "vol_up" || key === "vol_down") {
+    ltSyncVol(true);
+    if (key === "set_vol") toast(`音量 ${r.volume !== undefined ? r.volume : ""} 已设定并保存`, 2400);
+  }
 }
 
 /** 只刷新设备连接态，不重渲染指令区（避免清掉用户填的参数）。 */
@@ -819,13 +946,12 @@ function ltRenderBatch() {
   const sel = document.getElementById("lt-batch-act");
   if (sel) {
     const keep = sel.value;
-    const list = LT.actions.filter(
-      (a) =>
-        (!a.params || !a.params.length) &&
-        a.key !== "combo_play" &&
-        a.group !== "play" &&
-        a.group !== "media"
-    );
+    // 带参数的不进批量；播放/曲目类只留「停止」，方便一键停全场
+    const list = LT.actions.filter((a) => {
+      if ((a.params && a.params.length) || a.key === "combo_play") return false;
+      if (a.group === "play" || a.group === "media") return a.key === "stop";
+      return true;
+    });
     sel.innerHTML = list.map((a) => `<option value="${escapeHtml(a.key)}">${escapeHtml(a.name)}</option>`).join("");
     if (keep && list.some((a) => a.key === keep)) sel.value = keep;
   }
@@ -859,6 +985,60 @@ function ltBatchAll() {
 function ltBatchNone() {
   LT.batchSel.clear();
   ltRenderBatch();
+}
+
+/** 一键停止：对所有设备发 0x16（停止播放并关掉警灯），不看勾选。 */
+async function ltStopAll(btn) {
+  if (!LT.devices.length) {
+    toast("还没有设备");
+    return;
+  }
+  if (LT.busy) {
+    toast("上一条指令还在下发，稍等", 1500);
+    return;
+  }
+  const out = document.getElementById("lt-batch-res");
+  const ids = LT.devices.map((d) => d.id);
+  LT.busy = true;
+  if (btn) btn.classList.add("disabled");
+  if (out) {
+    out.className = "lt-batch-res";
+    out.innerText = "停止中…";
+  }
+  let res;
+  try {
+    res = await apiPost("/api/modules/light/batch", { action: "stop", device_ids: ids });
+  } catch (e) {
+    LT.busy = false;
+    if (btn) btn.classList.remove("disabled");
+    if (out) {
+      out.className = "lt-batch-res bad";
+      out.innerText = "停止失败：本地服务未响应";
+    }
+    return;
+  }
+  LT.busy = false;
+  if (btn) btn.classList.remove("disabled");
+  if (!res || !res.success) {
+    if (out) {
+      out.className = "lt-batch-res bad";
+      out.innerText = (res && res.message) || "停止失败";
+    }
+    toast((res && res.message) || "停止失败", 4000);
+    return;
+  }
+  const r = res.data || {};
+  const fails = (r.items || []).filter((x) => !x.ok);
+  const okCount = r.ok_count || 0;
+  const total = r.total || 0;
+  if (out) {
+    out.className = "lt-batch-res " + (fails.length ? "warn" : "ok");
+    out.innerText = fails.length
+      ? `停止：成功 ${okCount}/${total}，${fails.length} 台失败`
+      : `已停止 ${okCount} 台`;
+  }
+  toast(fails.length ? `已下发停止，${fails.length} 台失败` : "已全部停止", 2600);
+  ltRefreshLogs();
 }
 
 async function ltBatch() {

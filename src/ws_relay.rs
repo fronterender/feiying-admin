@@ -179,6 +179,15 @@ fn header_of<'a>(f: &'a Frame, key: &str) -> Option<&'a str> {
 /// 落到项目根，避免 `cargo clean` / 删 `target/` 把凭证、规则、台账一起删掉；
 /// 发行版仍是 exe 同级目录。
 pub fn data_root() -> PathBuf {
+    static CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    CACHE.get_or_init(resolve_data_root).clone()
+}
+
+/// 数据根目录的解析顺序：
+/// 1. `PLATFORM_DATA` 环境变量；
+/// 2. exe 同级的 `data-path.txt`（里面写一行目录，程序照它找数据，方便把 exe 换到别处仍沿用旧数据）；
+/// 3. exe 同级目录（开发态回退项目根，见上）。
+fn resolve_data_root() -> PathBuf {
     if let Ok(p) = std::env::var("PLATFORM_DATA") {
         let t = p.trim();
         if !t.is_empty() {
@@ -187,6 +196,16 @@ pub fn data_root() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            // 指路文件：一行绝对路径，忽略空行和 # 注释
+            if let Ok(txt) = std::fs::read_to_string(dir.join("data-path.txt")) {
+                if let Some(line) = txt
+                    .lines()
+                    .map(|l| l.trim())
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                {
+                    return PathBuf::from(line);
+                }
+            }
             let profile = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let under_target = (profile == "debug" || profile == "release")
                 && dir
@@ -609,7 +628,15 @@ pub async fn connect(Json(req): Json<ConnectReq>) -> Json<ApiResponse<Value>> {
     }
     // 密钥优先用请求里带的；没带就从本机加密存储里按 AppID 取（内存解密，不落明文）
     let secret = if secret.is_empty() {
-        match crate::credentials::secret_for(&app_id) {
+        // 前端点的是哪条凭证，就只认哪条凭证的密钥：
+        // 以前只按 AppID 取第一条匹配，同一个 App 下存了两条凭证就会互相串用密钥。
+        let cred_id = req.cred_id.trim();
+        let found = if cred_id.is_empty() {
+            crate::credentials::secret_for(&app_id)
+        } else {
+            crate::credentials::secret_for_cred(cred_id, &app_id)
+        };
+        match found {
             Some(s) => s,
             None => return ApiResponse::fail("这条凭证还没有保存 App Secret，请先在凭证管理里填写密钥"),
         }

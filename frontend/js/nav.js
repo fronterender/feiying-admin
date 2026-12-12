@@ -13,6 +13,7 @@ const SI_PATHS = {
   sparkle: '<path d="M11 3.4l1.7 4.4 4.4 1.7-4.4 1.7L11 15.6l-1.7-4.4L4.9 9.5l4.4-1.7L11 3.4z"/><path d="M18.4 14.6l.9 2.2 2.2.9-2.2.9-.9 2.2-.9-2.2-2.2-.9 2.2-.9z"/>',
   power: '<path d="M12 3.5v8.5"/><path d="M6.6 6.9a7.4 7.4 0 1 0 10.8 0"/>',
   terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2.4"/><path d="M7.4 9.6l2.8 2.4-2.8 2.4"/><path d="M12.4 14.6h4.2"/>',
+  folder: '<path d="M3.5 7.2A1.7 1.7 0 0 1 5.2 5.5h3.9l1.9 2.1h7.8a1.7 1.7 0 0 1 1.7 1.7v7.5a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7V7.2z"/>',
 };
 
 function siSvg(name) {
@@ -36,6 +37,7 @@ function siFillStatic() {
   put("si-gear2", "gear");
   put("si-book", "book");
   put("si-power", "power");
+  put("si-folder", "folder");
 }
 siFillStatic();
 

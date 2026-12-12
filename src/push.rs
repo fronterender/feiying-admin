@@ -243,11 +243,8 @@ pub async fn toggle_rule(
 }
 
 fn hex_id() -> String {
-    use std::io::Read;
-    let mut buf = [0u8; 6];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
+    // 走统一的跨平台随机源：Windows 上没有 /dev/urandom，旧写法会让所有 id 都是 000000000000。
+    let buf = crate::credentials::random_bytes(6).unwrap_or_default();
     buf.iter().map(|b| format!("{:02x}", b)).collect()
 }
 

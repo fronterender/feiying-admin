@@ -47,12 +47,76 @@ fn store_path() -> PathBuf {
     data_dir().join("credentials.json")
 }
 
+/// 系统随机数。
+///
+/// 早先只读 `/dev/urandom`：Windows 上没有这个文件，`random_bytes` 一律返回 None，
+/// 于是所有凭证的 id 都变成空串（`cred-` + 空），`find(id === ...)` 永远命中第一条——
+/// 表现就是「点第二条凭证的连接，启动的是第一条」；`.credkey` 也生成不了，凭证还存不下。
 pub(crate) fn random_bytes(n: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
     let mut buf = vec![0u8; n];
-    let mut f = std::fs::File::open("/dev/urandom").ok()?;
-    f.read_exact(&mut buf).ok()?;
+    let mut ok = false;
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            ok = f.read_exact(&mut buf).is_ok();
+        }
+    }
+    #[cfg(windows)]
+    {
+        ok = win_random(&mut buf);
+    }
+
+    if !ok {
+        // 最后兜底：时间 + 进程号 + 计数器混合。不追求密码学强度，
+        // 但绝不会像以前那样整段返回 0 / 空。
+        fallback_random(&mut buf);
+    }
     Some(buf)
+}
+
+/// Windows：直接调系统 BCryptGenRandom（不引新依赖，链接系统 bcrypt.dll）。
+#[cfg(windows)]
+fn win_random(buf: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h: *mut core::ffi::c_void,
+            buf: *mut u8,
+            len: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+    const FLAG: u32 = 0x0000_0002;
+    if buf.is_empty() {
+        return true;
+    }
+    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, FLAG) == 0 }
+}
+
+fn fallback_random(buf: &mut [u8]) {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(now);
+    h.write_u64(seq);
+    h.write_u64(std::process::id() as u64);
+    let base = h.finish();
+    for (i, b) in buf.iter_mut().enumerate() {
+        let mixed = base
+            .rotate_left((i % 63) as u32)
+            ^ (now >> ((i % 8) * 8))
+            ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64);
+        *b = (mixed ^ (mixed >> 32)) as u8;
+    }
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
@@ -178,6 +242,26 @@ fn load_from_disk() -> Vec<Item> {
             });
         }
     }
+    // 老版本在 Windows 上取不到系统随机数，凭证 id 全是 "cred-"（hex 为空）。
+    // 前端按 id 找凭证时会永远命中第一条——「点第二条的连接，启动的是第一条」就是这么来的。
+    // 这里把空 id / 重复 id 换掉，并立刻写回磁盘。
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut fixed = false;
+    for it in out.iter_mut() {
+        let cur = it.id.clone();
+        let usable = cur != "cred-" && !cur.trim().is_empty() && !seen.contains(&cur);
+        if usable {
+            seen.insert(cur);
+        } else {
+            let fresh = format!("cred-{}", hex_enc(&random_bytes(6).unwrap_or_default()));
+            it.id = fresh.clone();
+            seen.insert(fresh);
+            fixed = true;
+        }
+    }
+    if fixed {
+        save_to_disk(&out);
+    }
     out
 }
 
@@ -229,6 +313,20 @@ pub fn secret_for(app_id: &str) -> Option<String> {
     let t = table().lock().ok()?;
     t.iter()
         .find(|it| it.app_id == app_id && !it.secret.is_empty())
+        .map(|it| it.secret.clone())
+}
+
+/// 按凭证 id 精确取密钥：同一个 AppID 下有多条凭证时，各用各的密钥，不串台。
+/// 顺带校验这条凭证确实属于该 AppID，防止前端传错 id 拿到别的应用的密钥。
+pub fn secret_for_cred(cred_id: &str, app_id: &str) -> Option<String> {
+    let id = cred_id.trim();
+    let a = app_id.trim();
+    if id.is_empty() || a.is_empty() {
+        return None;
+    }
+    let t = table().lock().ok()?;
+    t.iter()
+        .find(|it| it.id == id && it.app_id == a && !it.secret.is_empty())
         .map(|it| it.secret.clone())
 }
 

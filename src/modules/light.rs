@@ -54,6 +54,13 @@ pub struct LightDevice {
     /// 设备 MAC（扫描时从系统 ARP 表取，跨网段取不到就留空）
     #[serde(default)]
     pub mac: String,
+    /// 已保存的设定音量（0-30）：`set_vol`/`vol_up`/`vol_down` 成功后写入配置，
+    /// 进页面回显、并作为「校验」的基准值。None = 还没设过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
+    /// 音量锁定：开启后，播放类指令下发前先读设备当前音量，跟保存值不一致就按保存值重下。
+    #[serde(default)]
+    pub volume_lock: bool,
 }
 
 impl Default for LightDevice {
@@ -66,6 +73,8 @@ impl Default for LightDevice {
             timeout_ms: 3000,
             auto_off_secs: 0,
             mac: String::new(),
+            volume: None,
+            volume_lock: false,
         }
     }
 }
@@ -221,6 +230,8 @@ fn migrate(v: &Value) -> LightConfig {
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0),
                 mac: String::new(),
+                volume: None,
+                volume_lock: false,
             }],
             feishu_enabled,
             allow_chats,
@@ -701,6 +712,7 @@ async fn write_frame(
     spec: &'static ActionSpec,
     params: &[u8],
     ctx: Option<TriggerCtx>,
+    silent: bool,
 ) -> Result<Value, String> {
     let frame = build_frame(spec.cmd, spec.feedback, params);
     let name = spec.name;
@@ -794,7 +806,9 @@ async fn write_frame(
             rec["text"] = json!(c.text);
             rec["hit"] = json!(c.hit);
         }
-        log_entry(&rec);
+        if !silent {
+            log_entry(&rec);
+        }
         return Ok(rec);
     }
     Err("连接已断开".to_string())
@@ -886,14 +900,14 @@ async fn send_dev(
     ctx: Option<TriggerCtx>,
 ) -> Result<Value, String> {
     ensure_connected(dev).await?;
-    let rec = write_frame(dev, spec, params, ctx).await?;
+    let rec = write_frame(dev, spec, params, ctx, false).await?;
     if dev.auto_off_secs > 0 && spec.key != "off" && spec.group != "query" {
         let secs = dev.auto_off_secs.min(3600);
         let target = dev.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(secs)).await;
             if let Some(off) = action_spec("off") {
-                let _ = write_frame(&target, off, &off.fixed, None).await;
+                let _ = write_frame(&target, off, &off.fixed, None, false).await;
             }
         });
     }
@@ -930,7 +944,134 @@ pub async fn send_action(
     let params = resolve_params(spec, values, pairs)?;
     let cfg = load_config();
     let dev = pick_device(&cfg, device_id)?;
-    send_dev(&dev, spec, &params, ctx).await
+
+    // 音量锁定：真正要出声/亮灯的指令下发前，先把设备音量拉回保存值。
+    // 查询、以及音量本身的操作不做（否则「音量 +」会被自己拽回去）。
+    let mut fix_note = None;
+    if dev.volume_lock
+        && spec.group != "query"
+        && !matches!(spec.key, "set_vol" | "vol_up" | "vol_down")
+    {
+        fix_note = fix_volume(&dev).await;
+    }
+
+    let mut rec = send_dev(&dev, spec, &params, ctx).await?;
+
+    if let Some(note) = fix_note {
+        if let Some(o) = rec.as_object_mut() {
+            o.insert("vol_fix".to_string(), json!(note));
+        }
+    }
+    // 设过音量就落盘：下次开界面还是这个值，也让「校验」有基准
+    if matches!(spec.key, "set_vol" | "vol_up" | "vol_down") {
+        if let Some(v) = remember_volume(&dev.id, spec.key, &params) {
+            if let Some(o) = rec.as_object_mut() {
+                o.insert("volume".to_string(), json!(v));
+            }
+        }
+    }
+    Ok(rec)
+}
+
+// ---------------- 音量：保存 / 校验 / 锁定 ----------------
+
+/// 十六进制字符串 → 字节（`hex()` 的逆）。
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    let t = s.trim();
+    if t.is_empty() || t.len() % 2 != 0 {
+        return None;
+    }
+    let b = t.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0;
+    while i + 1 < b.len() {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+/// 读设备当前音量（0x43，回包数据位在索引 6）。`Ok(None)` = 回包不是音量帧。
+pub async fn query_volume(dev: &LightDevice) -> Result<Option<u8>, String> {
+    let spec = action_spec("q_vol").ok_or_else(|| "缺少 0x43 定义".to_string())?;
+    let rec = write_frame(dev, spec, &spec.fixed, None, true).await?;
+    let raw = rec
+        .get("reply_raw")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let Some(bytes) = unhex(raw) else {
+        return Ok(None);
+    };
+    if bytes.len() >= 8 && bytes[3] == 0x43 {
+        Ok(Some(bytes[6]))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 锁定模式下把设备音量拉回保存值；只在「保存过、且设备当前值不一样」时才重下。
+pub async fn fix_volume(dev: &LightDevice) -> Option<String> {
+    let saved = dev.volume?;
+    let cur = query_volume(dev).await.ok().flatten()?;
+    if cur == saved {
+        return None;
+    }
+    let spec = action_spec("set_vol")?;
+    let params = resolve_params(spec, &[saved as u32], "").ok()?;
+    write_frame(dev, spec, &params, None, true).await.ok()?;
+    Some(format!("设备音量 {cur} → 已按保存值恢复为 {saved}"))
+}
+
+/// 把「设定音量 / 音量加减」的结果写回配置，返回落盘后的值。
+/// `set_vol` 的参数是 `[0x00, 音量]`；加减以已保存值为基准，没有基准就只动设备不动配置。
+pub fn remember_volume(device_id: &str, key: &str, params: &[u8]) -> Option<u8> {
+    if !matches!(key, "set_vol" | "vol_up" | "vol_down") {
+        return None;
+    }
+    let mut cfg = load_config();
+    let idx = cfg.devices.iter().position(|d| d.id == device_id)?;
+    let cur = cfg.devices[idx].volume;
+    let next = match key {
+        "set_vol" => params.get(1).copied()? as u8,
+        "vol_up" => cur?.saturating_add(1).min(30),
+        "vol_down" => cur?.saturating_sub(1),
+        _ => return None,
+    };
+    if cur == Some(next) {
+        return Some(next);
+    }
+    cfg.devices[idx].volume = Some(next);
+    let _ = save_config(&cfg);
+    Some(next)
+}
+
+/// 校验：读设备当前音量，跟保存值比。返回 (当前值, 保存值)。
+pub async fn check_volume(dev: &LightDevice) -> Result<(Option<u8>, Option<u8>), String> {
+    let cur = query_volume(dev).await?;
+    Ok((cur, dev.volume))
+}
+
+/// 设备此刻在播第几曲（0x70 声光状态，DH = 播报曲目，0 = 没在播）。
+/// 组合播放（0x21）没有应答字节，发出去不等于播出来，只能回头问一次。
+async fn query_playing_track(dev: &LightDevice) -> Option<u8> {
+    let spec = action_spec("query")?;
+    let rec = write_frame(dev, spec, &spec.fixed, None, true).await.ok()?;
+    let raw = rec.get("reply_raw").and_then(|v| v.as_str())?;
+    let b = unhex(raw)?;
+    if b.len() >= 8 && b[3] == 0x70 {
+        Some(b[5])
+    } else {
+        None
+    }
+}
+
+/// 下发后的实况：在播第几曲（None = 没问到）、设备当前音量。
+pub async fn playing_state(dev: &LightDevice) -> (Option<u8>, Option<u8>) {
+    let track = query_playing_track(dev).await;
+    let vol = query_volume(dev).await.ok().flatten();
+    (track, vol)
 }
 
 /// 批量下发：给一批设备（不传就是全部）并发发同一帧，逐台返回结果。
@@ -1334,7 +1475,11 @@ fn match_action(text: &str) -> Option<&'static str> {
     if hit(&["慢闪", "提醒"]) {
         return Some("slow");
     }
-    if hit(&["停止播放", "停播", "停止播报"]) {
+    // 「停止」单独两个字也要认：现场发的最多的就是它，早先只认「停止播放」导致发了没反应
+    if hit(&[
+        "停止播放", "停播", "停止播报", "停止声音", "停止播报声音", "停止", "停一下", "先停",
+        "别响", "别播了",
+    ]) {
         return Some("stop");
     }
     if hit(&["暂停"]) {
@@ -1452,19 +1597,41 @@ pub fn on_message(app_id: &str, payload: &Value) {
         log_recv(&text, "", "未匹配", "消息里没有指令词，未下发");
         return;
     };
-    let Some(dev) = pick_by_text(&cfg, &text) else {
+    // 停止 / 熄灭 / 暂停这类「收场」指令：消息里没点名设备就全场下发，别只停一台。
+    let named = cfg
+        .devices
+        .iter()
+        .find(|d| !d.name.trim().is_empty() && text.contains(d.name.trim()));
+    let targets: Vec<String> = match named {
+        Some(d) => vec![d.id.clone()],
+        None if matches!(action, "stop" | "off" | "pause") => {
+            cfg.devices.iter().map(|d| d.id.clone()).collect()
+        }
+        None => match pick_by_text(&cfg, &text) {
+            Some(d) => vec![d.id.clone()],
+            None => Vec::new(),
+        },
+    };
+    if targets.is_empty() {
         log_recv(&text, action, "无设备", "灯控里没有可下发的设备，先添加报警灯");
         return;
-    };
-    let device_id = dev.id.clone();
+    }
     let ctx = TriggerCtx {
         text: text.clone(),
-        hit: action.to_string(),
+        hit: if targets.len() > 1 {
+            format!("{action}（{} 台）", targets.len())
+        } else {
+            action.to_string()
+        },
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = send_action(Some(&device_id), action, &[], "", Some(ctx)).await;
-        });
+        // 多台时逐台下发：每台都会自动建连，失败的那台各自记一条
+        for id in targets {
+            let ctx = ctx.clone();
+            handle.spawn(async move {
+                let _ = send_action(Some(&id), action, &[], "", Some(ctx)).await;
+            });
+        }
     }
 }
 
@@ -1640,6 +1807,17 @@ mod trigger_tests {
         for (text, want) in cases {
             assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", text), Some(want), "文本 {text}");
         }
+    }
+
+    #[test]
+    fn stop_words_are_recognized() {
+        // 现场发的最多的就是「停止」两个字，早先只认「停止播放」导致发了没反应
+        for text in ["停止", "停止播放", "停止声音", "停播", "别响了", "停一下"] {
+            assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", text), Some("stop"), "文本 {text}");
+        }
+        // 别被「停止」抢走：熄灭/关灯仍走 off，开灯仍走 on
+        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "关灯"), Some("off"));
+        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "开灯"), Some("on"));
     }
 
     #[test]

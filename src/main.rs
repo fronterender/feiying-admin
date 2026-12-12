@@ -35,17 +35,56 @@ fn migrate_legacy_dirs() {
     for (old, new) in [("data", ".data"), ("platform_data", ".platform_data")] {
         let o = base.join(old);
         let n = base.join(new);
-        if o.is_dir() && !n.exists() {
+        if !o.is_dir() {
+            continue;
+        }
+        if !n.exists() {
             match std::fs::rename(&o, &n) {
-                Ok(_) => println!("📦 数据目录改为隐藏名：{} → {}", o.display(), n.display()),
+                Ok(_) => {
+                    println!("📦 数据目录改为隐藏名：{} → {}", o.display(), n.display());
+                    continue;
+                }
                 Err(e) => eprintln!(
-                    "数据目录改名失败（{} → {}）：{e}",
+                    "数据目录改名失败（{} → {}）：{e}，改为逐个补缺",
                     o.display(),
                     n.display()
                 ),
             }
         }
+        // 隐藏目录已经存在（上一版建过空目录）时不能直接放弃，
+        // 否则旧目录里的凭证/配置会被永久“挡住”、界面一直显示 0 条。
+        // 这里逐个补缺：新目录已有的文件不动，缺的从旧目录复制过来。
+        let moved = copy_missing(&o, &n);
+        if moved > 0 {
+            println!(
+                "📦 旧数据目录补进隐藏目录：{} 个文件（{} → {}）",
+                moved,
+                o.display(),
+                n.display()
+            );
+        }
     }
+}
+
+/// 把 `src` 里 `dst` 没有的文件补过去（含子目录），返回复制个数。
+fn copy_missing(src: &std::path::Path, dst: &std::path::Path) -> usize {
+    if std::fs::create_dir_all(dst).is_err() {
+        return 0;
+    }
+    let mut moved = 0usize;
+    let Ok(rd) = std::fs::read_dir(src) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            moved += copy_missing(&from, &to);
+        } else if !to.exists() && std::fs::copy(&from, &to).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
 }
 
 /// 数据目录从 exe 同级迁到项目根时，把旧文件复制过去（只补缺，不覆盖、不删除）。
