@@ -782,10 +782,10 @@ async function ltGdgj(btn) {
   const volTip = vol !== null && vol <= 3 ? `；当前音量 ${vol} 偏小，听不清就调到 5 以上` : "";
   const track = typeof r.playing_track === "number" ? r.playing_track : 0;
   if (r.fallback === "play_track") {
-    // 这台设备不认组合播放，已退回 0x03；该指令在部分固件上是循环，得手动停
+    // 设备一个回包都没给，说明它不认组合播放，才补发 0x03（指定曲目）
     toast(
-      `${text} 已下发。这台设备不支持「组合播放」，已退回「指定曲目」——部分机型这条指令会一直循环，播完请点「停止」`,
-      7000
+      `${text} 已下发。设备没回应「组合播放」，已改用「指定曲目」发出；要是它一直循环，点「停止」即可`,
+      5200
     );
     ltRefreshLogs();
     return;
@@ -794,8 +794,8 @@ async function ltGdgj(btn) {
   if (r.want_loop === true) {
     if (r.playing === false) {
       toast(
-        `${text} 已下发（第 ${r.want_track} 曲循环），但设备回报「停止播放」：确认这首平铺在根目录；想先验证能不能播，就发 ${text.replace(/-0$/, "-1")} 试播一遍`,
-        7500
+        `${text} 已下发。设备回「停止」：可能刚播完一轮或这首不在根目录，没声音就把目录确认一下`,
+        6000
       );
     } else if (r.playing === true) {
       toast(`${text} 已下发，第 ${r.want_track} 曲正在循环播，点「停止」才会停${volTip}`, 6000);
@@ -811,9 +811,10 @@ async function ltGdgj(btn) {
     // 曲目号为 0 = 这台机型不回报曲目号，但 0x42 已经确认「正在播放」
     toast(`${text} 已下发，设备正在播放${track > 0 ? `第 ${r.want_track} 曲` : "（这台机型不回报曲目号）"}${volTip}`, 4200);
   } else if (r.playing === false) {
+    // 采到的是「已停止」：提示音短的话这会儿本来就该播完了，不能当成失败
     toast(
-      `${text} 已下发，但设备回报「停止播放」。先确认第 ${r.want_track} 首在设备里的位置：平铺在根目录用现在的写法；在文件夹里就写成 GDGJ-文件夹-${r.want_track}-${r.want_loop ? 0 : 1}`,
-      7000
+      `${text} 已下发，设备当前报「停止」——提示音短的到这会儿已经播完了，听到过就不用管；完全没声音就确认第 ${r.want_track} 首在不在根目录（在文件夹里写 GDGJ-文件夹-${r.want_track}-1）`,
+      6500
     );
   } else {
     toast(`${text} 已下发。设备没回报播放状态（连接可能不稳），听到声音就是正常的${volTip}`, 6000);

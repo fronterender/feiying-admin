@@ -809,16 +809,24 @@ pub async fn light_cmd(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
 /// 曲目 + 遍数由 `light::parse_gdgj` 解析，1 遍走「指定曲目」，多遍展开成「组合播放」。
 /// 下发后采样设备实况：确认在播、曲目号、音量、0x42 播放状态。
 /// 曲目号（0x70）和播放状态（0x42）任一确认在播就算数——有的机型组合播放时不报曲目号。
+/// 采样设备实况：`(确认在播, 曲目号, 音量, 播放状态, 有没有收到任何回包)`。
+///
+/// 第一站放在 250ms：提示音常常只有一两秒，等到 700ms 才看就只剩「已停止」了。
 async fn sample_playing(
     dev: &crate::modules::light::LightDevice,
-) -> (bool, Option<u8>, Option<u8>, Option<u8>) {
+) -> (bool, Option<u8>, Option<u8>, Option<u8>, bool) {
     let mut track: Option<u8> = None;
     let mut vol: Option<u8> = None;
     let mut play: Option<u8> = None;
-    for step in [700u64, 800, 1100] {
+    let mut heard = false;
+    for step in [250u64, 700, 1200] {
         tokio::time::sleep(std::time::Duration::from_millis(step)).await;
         let (t, v) = crate::modules::light::playing_state(dev).await;
         let ps = crate::modules::light::play_state(dev).await;
+        // 只要有一项回了值，就说明链路是通的、指令被设备看到了
+        if t.is_some() || v.is_some() || ps.is_some() {
+            heard = true;
+        }
         if vol.is_none() {
             vol = v;
         }
@@ -833,7 +841,7 @@ async fn sample_playing(
         }
     }
     let confirmed = track.unwrap_or(0) > 0 || play == Some(1);
-    (confirmed, track, vol, play)
+    (confirmed, track, vol, play, heard)
 }
 
 pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
@@ -873,11 +881,13 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
             // 这里分三次采样（约 0.7s / 1.5s / 2.6s），任一时刻报了曲目就算确认在播。
             let cfg = crate::modules::light::load_config();
             if let Ok(dev) = crate::modules::light::pick_device(&cfg, device_id.as_deref()) {
-                let (mut confirmed, mut track, vol, mut play) = sample_playing(&dev).await;
+                let (mut confirmed, mut track, vol, mut play, heard) = sample_playing(&dev).await;
                 let mut fallback = "";
-                // 这台设备不认组合播放（发了没动静）：退回 0x03 指定曲目。
-                // 0x03 在部分固件上是循环播放，所以只当兜底，并在界面上说清楚。
-                if !confirmed && action == "combo_play" {
+                // 退回 0x03 的条件收得很紧：**一个回包都没收到**才算「这台设备不认组合播放」。
+                // 只要设备回过 0x42/0x43（哪怕报「已停止」），就说明指令它看到了——
+                // 提示音常常一两秒就播完，采样时已经是停止状态，这时候再补一帧 0x03
+                // 等于让它从头再播一遍，还会因为 0x03 是循环而停不下来。
+                if !confirmed && !heard && action == "combo_play" {
                     if crate::modules::light::send_action(
                         Some(&dev.id),
                         "play_track",
@@ -890,6 +900,7 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     {
                         fallback = "play_track";
                         let r = sample_playing(&dev).await;
+                        let _ = r.4;
                         confirmed = r.0;
                         if r.1.is_some() {
                             track = r.1;
@@ -901,6 +912,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                 }
                 if let Some(o) = out.as_object_mut() {
                     o.insert("fallback".to_string(), json!(fallback));
+                    // 设备有没有回过包：界面据此区分「播完了」和「根本没通」
+                    o.insert("heard".to_string(), json!(heard));
                     // true=确认在播（曲目号或 0x42 播放中）；false=问到回包但都显示没播；null=根本没问到
                     let known = track.is_some() || play.is_some();
                     o.insert("playing".to_string(), json!(if confirmed { Some(true) } else if known { Some(false) } else { None::<bool> }));
