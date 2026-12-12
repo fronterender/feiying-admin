@@ -120,7 +120,13 @@ fn migrate_to_data_root() {
 #[tokio::main]
 async fn main() {
     migrate_legacy_dirs();
-    migrate_to_data_root();
+    // 用户用 PLATFORM_DATA 明确指定了数据目录时，不再从 exe 同级往回搬旧数据
+    let explicit_root = std::env::var("PLATFORM_DATA")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !explicit_root {
+        migrate_to_data_root();
+    }
     let state = AppState::new(AppConfig::default());
 
     // 监听地址：默认所有服务都绑 0.0.0.0，局域网 / 其他机器可直接访问；

@@ -103,6 +103,9 @@ const credAuthPending = new Map();
 /** 后端同步过来的凭证列表：只有名称/AppID/时间与「是否已存密钥」，没有明文。 */
 let CRED_ITEMS = [];
 let CRED_DIR = "";
+/** 后端读盘诊断：没有凭证时用它说清楚是「没文件」「0 条」还是「解不开」。 */
+let CRED_DIAG = {};
+let CRED_RECOVERED_TOLD = false;
 
 function credAll() {
   return CRED_ITEMS.map((x) => ({
@@ -120,6 +123,12 @@ async function credSync() {
   const d = r.data || {};
   CRED_ITEMS = (d.items || []).slice();
   CRED_DIR = d.dir || "";
+  CRED_DIAG = d.diag || {};
+  // 从旧目录捞回凭证时只说一次，免得每次刷新都弹
+  if (CRED_DIAG.recovered && !CRED_RECOVERED_TOLD) {
+    CRED_RECOVERED_TOLD = true;
+    toast(CRED_DIAG.hint || "已从旧目录恢复凭证", 5000);
+  }
   return true;
 }
 
@@ -306,7 +315,17 @@ function credRenderList() {
   const cnt = document.getElementById("cred-count");
   if (cnt) cnt.innerText = list.length ? `（${list.length}）` : "";
   if (!list.length) {
-    box.innerHTML = `<div class="cred-empty">还没有凭证，先在上方添加一条</div>`;
+    const d = CRED_DIAG || {};
+    const hint = d.hint ? escapeHtml(d.hint) : "还没有凭证，先在上方添加一条";
+    const root = d.dataRoot
+      ? `<div class="cred-empty-sub">数据目录：${escapeHtml(d.dataRoot)}</div>` : "";
+    const found = (d.stores || []).length
+      ? `<div class="cred-empty-sub">找到的凭证文件：${(d.stores || [])
+          .map((x) => `${escapeHtml(x.path)}（${x.items} 条）`).join("；")}</div>` : "";
+    const keys = (d.keys || []).length
+      ? `<div class="cred-empty-sub">找到的密钥文件：${(d.keys || [])
+          .map((x) => escapeHtml(x)).join("；")}</div>` : "";
+    box.innerHTML = `<div class="cred-empty">${hint}${root}${found}${keys}</div>`;
     return;
   }
   let html = `<div class="cred-table">

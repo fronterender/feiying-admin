@@ -768,18 +768,33 @@ async function ltGdgj(btn) {
     ltRefreshLogs();
     return;
   }
-  const name = r.name || "曲目";
-  // 组合播放没有应答，后端下发后会回头确认一次设备有没有真的开播
-  if (r.playing === false) {
-    const vol = typeof r.device_volume === "number" ? `设备音量 ${r.device_volume}` : "音量没读到";
+  // 组合播放没有应答字节，后端下发后会采样几次「在播第几曲」。
+  // 注意：部分机型组合播放时根本不上报曲目号（DH 恒为 0，但确实在响），
+  // 所以「没问到/问到 0」只能当中性结果，不能据此说"没播"。
+  const vol = typeof r.device_volume === "number" ? r.device_volume : null;
+  const volTip = vol !== null && vol <= 3 ? `；当前音量 ${vol} 偏小，听不清就调到 5 以上` : "";
+  const track = typeof r.playing_track === "number" ? r.playing_track : 0;
+  if (r.fallback === "play_track") {
+    // 这台设备不认组合播放，已退回 0x03；该指令在部分固件上是循环，得手动停
     toast(
-      `${text} 已下发，但设备没在播报（${vol}）。先点「文件总数」「当前曲目」确认第 ${r.want_track} 曲在设备里，再把音量调到 5 以上试`,
-      6000
+      `${text} 已下发。这台设备不支持「组合播放」，已退回「指定曲目」——部分机型这条指令会一直循环，播完请点「停止」`,
+      7000
     );
-  } else if (typeof r.device_volume === "number" && r.device_volume <= 3) {
-    toast(`${text} 已在播，但音量只有 ${r.device_volume}，基本听不见——调到 20 以上`, 5200);
+    ltRefreshLogs();
+    return;
+  }
+  if (r.playing === true && track > 0 && track !== r.want_track) {
+    toast(`${text} 已下发，但设备当前播报第 ${track} 曲，不是第 ${r.want_track} 曲，检查曲目号`, 6000);
+  } else if (r.playing === true) {
+    // 曲目号为 0 = 这台机型不回报曲目号，但 0x42 已经确认「正在播放」
+    toast(`${text} 已下发，设备正在播放${track > 0 ? `第 ${r.want_track} 曲` : "（这台机型不回报曲目号）"}${volTip}`, 4200);
+  } else if (r.playing === false) {
+    toast(
+      `${text} 已下发，但设备回报「停止播放」。先确认第 ${r.want_track} 首在设备里的位置：平铺在根目录用现在的写法；在文件夹里就写成 GDGJ-文件夹-${r.want_track}-${r.want_times}`,
+      7000
+    );
   } else {
-    toast(`${text} → ${name}${r.frame ? " " + r.frame : ""}`, 2600);
+    toast(`${text} 已下发。设备没回报播放状态（连接可能不稳），听到声音就是正常的${volTip}`, 6000);
   }
   ltRefreshLogs();
 }

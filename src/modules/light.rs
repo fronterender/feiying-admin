@@ -459,8 +459,8 @@ pub fn parse_pairs(text: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(parts.len() * 2);
     for (folder, track) in parts {
-        if !(1..=99).contains(&folder) {
-            return Err(format!("文件夹 {folder} 超出 1-99"));
+        if folder > 99 {
+            return Err(format!("文件夹 {folder} 超出 0-99（0 = 根目录）"));
         }
         if !(1..=255).contains(&track) {
             return Err(format!("曲目 {track} 超出 1-255"));
@@ -1067,6 +1067,20 @@ async fn query_playing_track(dev: &LightDevice) -> Option<u8> {
     }
 }
 
+/// 设备播放状态（0x42）：0=停止 1=播放中 2=暂停；None = 没问到。
+/// 比 0x70 的曲目号更可靠——有的机型组合播放时曲目号恒为 0，但 0x42 会如实给「正在播放」。
+pub async fn play_state(dev: &LightDevice) -> Option<u8> {
+    let spec = action_spec("q_play")?;
+    let rec = write_frame(dev, spec, &spec.fixed, None, true).await.ok()?;
+    let raw = rec.get("reply_raw").and_then(|v| v.as_str())?;
+    let b = unhex(raw)?;
+    if b.len() >= 8 && b[3] == 0x42 {
+        Some(b[6])
+    } else {
+        None
+    }
+}
+
 /// 下发后的实况：在播第几曲（None = 没问到）、设备当前音量。
 pub async fn playing_state(dev: &LightDevice) -> (Option<u8>, Option<u8>) {
     let track = query_playing_track(dev).await;
@@ -1431,12 +1445,15 @@ pub fn parse_gdgj(text: &str) -> Option<GdgjCmd> {
         .filter_map(|s| s.parse::<u32>().ok())
         .take(3)
         .collect();
+    // 只写「曲目-次数」时，组合播放的段用文件夹 0（根目录）：
+    // 现场设备大多把音频放在根目录，写 1 会去找「文件夹1里的第 N 首」，找不到就不播、也不报错。
+    // 明确要按文件夹播就写三段 GDGJ-文件夹-曲目-次数。
     let (folder, track, times) = match nums.len() {
-        2 => (1, nums[0], nums[1]),
+        2 => (0, nums[0], nums[1]),
         3 => (nums[0], nums[1], nums[2]),
         _ => return None,
     };
-    if !(1..=255).contains(&folder) || !(1..=3000).contains(&track) || !(1..=30).contains(&times) {
+    if folder > 255 || !(1..=3000).contains(&track) || !(1..=30).contains(&times) {
         return None;
     }
     Some(GdgjCmd { folder, track, times })
@@ -1445,7 +1462,10 @@ pub fn parse_gdgj(text: &str) -> Option<GdgjCmd> {
 /// GDGJ 指令 → (指令 key, 组合播放参数)。
 /// 1 遍走「指定曲目」（按物理顺序，不受文件夹限制）；多遍展开成「组合播放」的重复段，播完自动停。
 pub fn gdgj_action(cmd: &GdgjCmd) -> Result<(&'static str, String), String> {
-    if cmd.times == 1 {
+    // 1 遍也走组合播放：`0x03 指定曲目` 在不少固件上是**循环播放**（要手动停），
+    // 只有组合播放 `0x21` 是「播完这几段就停」。要让「播 N 遍」真的只播 N 遍，统一用 0x21。
+    // 曲目号 >255 时组合播放装不下（段里曲目是 1 字节），只能退回 0x03。
+    if cmd.times == 1 && cmd.track > 255 {
         return Ok(("play_track", String::new()));
     }
     if cmd.track > 255 {
@@ -1700,18 +1720,19 @@ mod gdgj_tests {
     #[test]
     fn parses_the_documented_form() {
         // GDGJ-曲目-次数
+        // 两段式：文件夹默认 0（根目录），组合播放按全局曲目找
         assert_eq!(
             parse_gdgj("GDGJ-1-3"),
-            Some(GdgjCmd { folder: 1, track: 1, times: 3 })
+            Some(GdgjCmd { folder: 0, track: 1, times: 3 })
         );
         // 大小写、全角横杠、空格、@ 前缀都能认
         assert_eq!(
             parse_gdgj("@_user_1 gdgj_1_3"),
-            Some(GdgjCmd { folder: 1, track: 1, times: 3 })
+            Some(GdgjCmd { folder: 0, track: 1, times: 3 })
         );
         assert_eq!(
             parse_gdgj("GDGJ 12－5"),
-            Some(GdgjCmd { folder: 1, track: 12, times: 5 })
+            Some(GdgjCmd { folder: 0, track: 12, times: 5 })
         );
         // 三段：GDGJ-文件夹-曲目-次数
         assert_eq!(
@@ -1733,8 +1754,16 @@ mod gdgj_tests {
 
     #[test]
     fn maps_to_device_commands() {
+        // 1 遍也走组合播放：0x03 在部分固件上是循环播放，不会自己停
         let one = GdgjCmd { folder: 1, track: 1, times: 1 };
-        assert_eq!(gdgj_action(&one).unwrap(), ("play_track", String::new()));
+        assert_eq!(
+            gdgj_action(&one).unwrap(),
+            ("combo_play", "01-01".to_string())
+        );
+
+        // 曲目号超过 255 时组合播放装不下，才退回 0x03
+        let big1 = GdgjCmd { folder: 0, track: 300, times: 1 };
+        assert_eq!(gdgj_action(&big1).unwrap(), ("play_track", String::new()));
 
         let three = GdgjCmd { folder: 1, track: 1, times: 3 };
         assert_eq!(

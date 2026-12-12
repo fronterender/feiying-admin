@@ -152,6 +152,10 @@ pub(crate) fn restrict(path: &PathBuf) {
 
 /// 取（首次则生成）本机加密密钥。
 pub(crate) fn key() -> Option<[u8; 32]> {
+    // 读盘时如果从旧目录里捞到了能用的密钥，后续读写一律用它
+    if let Some(k) = PICKED.get() {
+        return Some(*k);
+    }
     static KEY: OnceLock<[u8; 32]> = OnceLock::new();
     if let Some(k) = KEY.get() {
         return Some(*k);
@@ -200,48 +204,222 @@ pub(crate) fn decrypt(k: &[u8; 32], nonce_hex: &str, ct_hex: &str) -> Option<Str
 
 // ---------------- 内存表 + 落盘 ----------------
 
-fn load_from_disk() -> Vec<Item> {
-    let k = match key() {
-        Some(k) => k,
-        None => return Vec::new(),
-    };
-    let text = match std::fs::read_to_string(store_path()) {
-        Ok(t) => t,
-        Err(_) => return Vec::new(),
-    };
-    let v: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let mut out = Vec::new();
-    if let Some(arr) = v["items"].as_array() {
-        for it in arr {
-            let id = it["id"].as_str().unwrap_or("").to_string();
-            if id.is_empty() {
-                continue;
+/// 最近一次读盘的结果：凭证页为什么是空的，看这里。
+static DIAG: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+/// 实际解出数据的那把密钥（可能是从旧目录里捞回来的）。`key()` 优先用它。
+static PICKED: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+
+/// 读盘诊断（给 `/api/credentials` 带回前端）。
+pub fn diag() -> Value {
+    DIAG.get().cloned().unwrap_or_else(|| json!({}))
+}
+
+fn read_key_file(p: &std::path::Path) -> Option<[u8; 32]> {
+    let text = std::fs::read_to_string(p).ok()?;
+    let bytes = hex_dec(&text)?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Some(arr)
+}
+
+fn add_key_file(p: PathBuf, files: &mut Vec<PathBuf>) {
+    if p.is_file() && !files.contains(&p) {
+        files.push(p);
+    }
+}
+
+fn scan_key_dir(d: &std::path::Path, files: &mut Vec<PathBuf>) {
+    if let Ok(rd) = std::fs::read_dir(d) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.contains("credkey") {
+                let p = e.path();
+                if p.is_file() && !files.contains(&p) {
+                    files.push(p);
+                }
             }
-            let created_at = it["createdAt"].as_i64().unwrap_or(0);
-            let (nonce, ct) = (it["nonce"].as_str().unwrap_or(""), it["ct"].as_str().unwrap_or(""));
-            let plain = match decrypt(&k, nonce, ct) {
-                Some(p) => p,
-                None => continue,
-            };
-            let body: Value = match serde_json::from_str(&plain) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            out.push(Item {
-                id,
-                name: body["name"].as_str().unwrap_or("").to_string(),
-                app_id: body["appId"].as_str().unwrap_or("").to_string(),
-                secret: body["appSecret"].as_str().unwrap_or("").to_string(),
-                created_at,
-                kind: body["kind"].as_str().unwrap_or("app").to_string(),
-                token: body["token"].as_str().unwrap_or("").to_string(),
-                expire_at: body["expireAt"].as_i64().unwrap_or(0),
-            });
         }
     }
+}
+
+/// 是否由用户/环境显式指定了数据目录（指定了就别再去 exe 同级翻旧账）。
+fn data_root_explicit() -> bool {
+    std::env::var("PLATFORM_DATA")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// 所有可能放密钥的位置：当前数据目录、同目录的备份、exe 同级的旧目录、数据根下的旧 data/。
+fn candidate_keys(dir: &std::path::Path) -> Vec<(PathBuf, [u8; 32])> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    add_key_file(dir.join(".credkey"), &mut files);
+    scan_key_dir(dir, &mut files);
+    if let (false, Ok(exe)) = (data_root_explicit(), std::env::current_exe()) {
+        if let Some(base) = exe.parent() {
+            for d in [
+                "data",
+                ".data",
+                "platform_data",
+                ".platform_data",
+                "backup",
+                "data.bak",
+                ".data.bak",
+            ] {
+                let p = base.join(d);
+                add_key_file(p.join(".credkey"), &mut files);
+                scan_key_dir(&p, &mut files);
+            }
+        }
+    }
+    let root = crate::ws_relay::data_root();
+    for d in ["data", ".data"] {
+        let p = root.join(d);
+        add_key_file(p.join(".credkey"), &mut files);
+        scan_key_dir(&p, &mut files);
+    }
+    files
+        .into_iter()
+        .filter_map(|p| read_key_file(&p).map(|k| (p, k)))
+        .collect()
+}
+
+/// 所有可能放凭证文件的位置（当前数据目录优先）。
+fn candidate_stores(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![dir.join("credentials.json")];
+    if let (false, Ok(exe)) = (data_root_explicit(), std::env::current_exe()) {
+        if let Some(base) = exe.parent() {
+            for d in ["data", "platform_data", "backup"] {
+                out.push(base.join(d).join("credentials.json"));
+            }
+        }
+    }
+    let root = crate::ws_relay::data_root();
+    for d in ["data", ".data"] {
+        out.push(root.join(d).join("credentials.json"));
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    out.into_iter()
+        .filter(|p| p.is_file() && {
+            if seen.contains(p) { false } else { seen.push(p.clone()); true }
+        })
+        .collect()
+}
+
+fn load_from_disk() -> Vec<Item> {
+    let dir = data_dir();
+    let cur_store = store_path();
+    let cur_key_path = key_path();
+    // 先走一遍 key()：首次运行会把 .credkey 生成出来
+    let cur_key = key();
+
+    let stores = candidate_stores(&dir);
+    let mut keys: Vec<(PathBuf, [u8; 32])> = Vec::new();
+    if let Some(k) = cur_key {
+        keys.push((cur_key_path.clone(), k));
+    }
+    for (p, k) in candidate_keys(&dir) {
+        if !keys.iter().any(|(_, kk)| kk == &k) {
+            keys.push((p, k));
+        }
+    }
+
+    // 先把所有候选文件读进来（格式化失败也记下来，诊断里要显示）
+    let mut parsed: Vec<(PathBuf, Value, usize)> = Vec::new();
+    let mut parse_errors: Vec<String> = Vec::new();
+    for sp in &stores {
+        match std::fs::read_to_string(sp) {
+            Ok(t) => match serde_json::from_str::<Value>(&t) {
+                Ok(v) => {
+                    let n = v["items"].as_array().map(|a| a.len()).unwrap_or(0);
+                    parsed.push((sp.clone(), v, n));
+                }
+                Err(e) => parse_errors.push(format!("{}: {e}", sp.display())),
+            },
+            Err(e) => parse_errors.push(format!("{}: {e}", sp.display())),
+        }
+    }
+    let max_total = parsed.iter().map(|(_, _, n)| *n).max().unwrap_or(0);
+
+    // 在「文件 × 密钥」里挑解出条数最多的那组
+    let mut best_len = 0usize;
+    let mut best_items: Vec<Item> = Vec::new();
+    let mut best_store = PathBuf::new();
+    let mut best_key: Option<(PathBuf, [u8; 32])> = None;
+    for (sp, v, _total) in &parsed {
+        let Some(arr) = v["items"].as_array() else { continue };
+        for (kp, k) in &keys {
+            let mut out = Vec::new();
+            for it in arr {
+                let id = it["id"].as_str().unwrap_or("").to_string();
+                if id.is_empty() {
+                    continue;
+                }
+                let created_at = it["createdAt"].as_i64().unwrap_or(0);
+                let (nonce, ct) = (
+                    it["nonce"].as_str().unwrap_or(""),
+                    it["ct"].as_str().unwrap_or(""),
+                );
+                let Some(plain) = decrypt(k, nonce, ct) else { continue };
+                let Ok(body) = serde_json::from_str::<Value>(&plain) else { continue };
+                out.push(Item {
+                    id,
+                    name: body["name"].as_str().unwrap_or("").to_string(),
+                    app_id: body["appId"].as_str().unwrap_or("").to_string(),
+                    secret: body["appSecret"].as_str().unwrap_or("").to_string(),
+                    created_at,
+                    kind: body["kind"].as_str().unwrap_or("app").to_string(),
+                    token: body["token"].as_str().unwrap_or("").to_string(),
+                    expire_at: body["expireAt"].as_i64().unwrap_or(0),
+                });
+            }
+            if out.len() > best_len {
+                best_len = out.len();
+                best_items = out;
+                best_store = sp.clone();
+                best_key = Some((kp.clone(), *k));
+            }
+        }
+    }
+
+    // 找到了能解的组合：记住这把钥匙，必要时把它写回当前目录，并把旧目录的凭证补过来
+    if best_len > 0 {
+        if let Some((kp, k)) = &best_key {
+            let _ = PICKED.set(*k);
+            if kp != &cur_key_path {
+                if cur_key_path.exists() {
+                    let bak = PathBuf::from(format!(
+                        "{}.bak-{}",
+                        cur_key_path.display(),
+                        chrono::Local::now().format("%Y%m%d%H%M%S")
+                    ));
+                    let _ = std::fs::copy(&cur_key_path, &bak);
+                }
+                if let Some(parent) = cur_key_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::write(&cur_key_path, hex_enc(&k[..])).is_ok() {
+                    restrict(&cur_key_path);
+                }
+            }
+            if best_store != cur_store {
+                if cur_store.exists() {
+                    let bak = PathBuf::from(format!(
+                        "{}.bak-{}",
+                        cur_store.display(),
+                        chrono::Local::now().format("%Y%m%d%H%M%S")
+                    ));
+                    let _ = std::fs::copy(&cur_store, &bak);
+                }
+                let _ = std::fs::copy(&best_store, &cur_store);
+            }
+        }
+    }
+
+    let mut out = best_items;
+
     // 老版本在 Windows 上取不到系统随机数，凭证 id 全是 "cred-"（hex 为空）。
     // 前端按 id 找凭证时会永远命中第一条——「点第二条的连接，启动的是第一条」就是这么来的。
     // 这里把空 id / 重复 id 换掉，并立刻写回磁盘。
@@ -262,6 +440,52 @@ fn load_from_disk() -> Vec<Item> {
     if fixed {
         save_to_disk(&out);
     }
+
+    // 人话结论：凭证页空着的时候，直接告诉用户是哪种情况
+    let root = crate::ws_relay::data_root();
+    let hint = if stores.is_empty() {
+        format!(
+            "没找到凭证文件。当前数据目录是 {}，旧项目的数据如果还在别处，把整个文件夹放到 exe 旁边即可。",
+            root.display()
+        )
+    } else if best_len == 0 {
+        if max_total == 0 {
+            "找到了凭证文件，但里面是 0 条——旧版本在 Windows 上生成不了密钥，凭证多半根本没存下来，只能重新添加。".to_string()
+        } else {
+            format!(
+                "凭证文件里有 {} 条，但试了 {} 把密钥都解不开：通常是只复制了 credentials.json、没带 .credkey（密钥文件），或者两份来自不同机器。",
+                max_total,
+                keys.len()
+            )
+        }
+    } else if best_store != cur_store {
+        format!(
+            "已从旧目录恢复 {} 条凭证：{}",
+            best_len,
+            best_store.display()
+        )
+    } else {
+        format!("已读取 {} 条凭证", best_len)
+    };
+
+    let _ = DIAG.set(json!({
+        "dataRoot": root.display().to_string(),
+        "store": cur_store.display().to_string(),
+        "storeExists": cur_store.is_file(),
+        "stores": parsed.iter().map(|(p, _, n)| json!({
+            "path": p.display().to_string(),
+            "items": n,
+        })).collect::<Vec<_>>(),
+        "keys": keys.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>(),
+        "items": best_len,
+        "maxItems": max_total,
+        "usedStore": best_store.display().to_string(),
+        "usedKey": best_key.as_ref().map(|(p, _)| p.display().to_string()).unwrap_or_default(),
+        "recovered": !best_store.as_os_str().is_empty() && best_store != cur_store,
+        "parseErrors": parse_errors,
+        "hint": hint,
+    }));
+
     out
 }
 
@@ -409,6 +633,8 @@ pub async fn list() -> Json<ApiResponse<Value>> {
     ApiResponse::ok(json!({
         "items": t.iter().map(item_json).collect::<Vec<_>>(),
         "dir": data_dir().display().to_string(),
+        // 读盘诊断：为什么没有凭证，前端直接照着说人话
+        "diag": diag(),
     }))
 }
 
@@ -585,5 +811,17 @@ pub async fn reveal(AxumPath(id): AxumPath<String>) -> Json<ApiResponse<Value>> 
             "expireAt": it.expire_at,
         })),
         None => ApiResponse::fail("没有这条凭证"),
+    }
+}
+
+#[cfg(test)]
+mod rnd_tests {
+    #[test]
+    fn random_bytes_varies() {
+        let a = super::random_bytes(16).unwrap();
+        let b = super::random_bytes(16).unwrap();
+        println!("a={:02x?}", a);
+        println!("b={:02x?}", b);
+        assert_ne!(a, b, "两次随机数相同");
     }
 }

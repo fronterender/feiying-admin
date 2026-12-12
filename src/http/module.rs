@@ -769,6 +769,35 @@ pub async fn light_cmd(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
 
 /// 按 GDGJ 指令下发：`{device_id?, text:"GDGJ-1-3"}`。
 /// 曲目 + 遍数由 `light::parse_gdgj` 解析，1 遍走「指定曲目」，多遍展开成「组合播放」。
+/// 下发后采样设备实况：确认在播、曲目号、音量、0x42 播放状态。
+/// 曲目号（0x70）和播放状态（0x42）任一确认在播就算数——有的机型组合播放时不报曲目号。
+async fn sample_playing(
+    dev: &crate::modules::light::LightDevice,
+) -> (bool, Option<u8>, Option<u8>, Option<u8>) {
+    let mut track: Option<u8> = None;
+    let mut vol: Option<u8> = None;
+    let mut play: Option<u8> = None;
+    for step in [700u64, 800, 1100] {
+        tokio::time::sleep(std::time::Duration::from_millis(step)).await;
+        let (t, v) = crate::modules::light::playing_state(dev).await;
+        let ps = crate::modules::light::play_state(dev).await;
+        if vol.is_none() {
+            vol = v;
+        }
+        if play.is_none() {
+            play = ps;
+        }
+        if let Some(x) = t {
+            track = Some(x);
+        }
+        if track.unwrap_or(0) > 0 || ps == Some(1) {
+            break;
+        }
+    }
+    let confirmed = track.unwrap_or(0) > 0 || play == Some(1);
+    (confirmed, track, vol, play)
+}
+
 pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     let device_id = input
         .get("device_id")
@@ -795,22 +824,47 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     match crate::modules::light::send_action(device_id.as_deref(), action, &values, &pairs, None).await {
         Ok(rec) => {
             let mut out = rec;
-            // 组合播放（0x21）没有应答字节，发出去不等于播出来：
-            // 回头问一次「在播第几曲」，没开播就如实告诉前端，别让"下发成功"冒充"响了"。
+            // 组合播放（0x21）没有应答字节，发出去不等于播出来，只能回头问「在播第几曲」。
+            // 但有些机型**组合播放时 0x70 的 DH 一直是 0**（明明在响），所以 DH=0 只能算
+            // 「看不出」，不能算「没播」——去年那条「没在播」的误报就是这么来的。
+            // 这里分三次采样（约 0.7s / 1.5s / 2.6s），任一时刻报了曲目就算确认在播。
             let cfg = crate::modules::light::load_config();
             if let Ok(dev) = crate::modules::light::pick_device(&cfg, device_id.as_deref()) {
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                let mut st = crate::modules::light::playing_state(&dev).await;
-                if st.0.unwrap_or(0) == 0 {
-                    // 组合播放的段间可能有间隙，再等一拍确认，避免误判成没播
-                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                    let again = crate::modules::light::playing_state(&dev).await;
-                    st = (again.0.or(st.0), again.1.or(st.1));
+                let (mut confirmed, mut track, vol, mut play) = sample_playing(&dev).await;
+                let mut fallback = "";
+                // 这台设备不认组合播放（发了没动静）：退回 0x03 指定曲目。
+                // 0x03 在部分固件上是循环播放，所以只当兜底，并在界面上说清楚。
+                if !confirmed && action == "combo_play" {
+                    if crate::modules::light::send_action(
+                        Some(&dev.id),
+                        "play_track",
+                        &[cmd.track],
+                        "",
+                        None,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        fallback = "play_track";
+                        let r = sample_playing(&dev).await;
+                        confirmed = r.0;
+                        if r.1.is_some() {
+                            track = r.1;
+                        }
+                        if r.3.is_some() {
+                            play = r.3;
+                        }
+                    }
                 }
                 if let Some(o) = out.as_object_mut() {
-                    o.insert("playing".to_string(), json!(st.0.unwrap_or(0) > 0));
-                    o.insert("playing_track".to_string(), json!(st.0));
-                    o.insert("device_volume".to_string(), json!(st.1));
+                    o.insert("fallback".to_string(), json!(fallback));
+                    // true=确认在播（曲目号或 0x42 播放中）；false=问到回包但都显示没播；null=根本没问到
+                    let known = track.is_some() || play.is_some();
+                    o.insert("playing".to_string(), json!(if confirmed { Some(true) } else if known { Some(false) } else { None::<bool> }));
+                    o.insert("playing_known".to_string(), json!(known));
+                    o.insert("play_state".to_string(), json!(play)); // 0 停 1 播 2 暂停
+                    o.insert("playing_track".to_string(), json!(track));
+                    o.insert("device_volume".to_string(), json!(vol));
                     o.insert("want_track".to_string(), json!(cmd.track));
                     o.insert("want_times".to_string(), json!(cmd.times));
                 }
