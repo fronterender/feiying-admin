@@ -277,7 +277,7 @@ function lmDiagText(d, kind) {
   const L = [];
   const t = new Date();
   const p2 = (n) => String(n).padStart(2, "0");
-  L.push(`=== 理文${kind || ""}诊断 v4.56 ===`);
+  L.push(`=== 理文${kind || ""}诊断 v4.57 ===`);
   L.push(
     `时间: ${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ` +
       `${p2(t.getHours())}:${p2(t.getMinutes())}:${p2(t.getSeconds())}`
@@ -291,10 +291,27 @@ function lmDiagText(d, kind) {
   if (dr && (dr.account || dr.org || dr.orgPicked !== undefined || dr.method)) {
     L.push(
       `表单: account=${dr.account || ""} pwdLen=${dr.pwdLen === undefined ? "" : dr.pwdLen}` +
-        ` org=${dr.org || ""} orgPicked=${dr.orgPicked} method=${dr.method || ""}`
+        ` pwdVia=${dr.pwdVia || ""} org=${dr.org || ""} orgPicked=${dr.orgPicked} method=${dr.method || ""}`
     );
   }
   if (Array.isArray(d.pageErrors) && d.pageErrors.length) L.push(`页面报错: ${d.pageErrors.join(" / ")}`);
+  if (d.btn && d.btn.text) {
+    L.push(`登录按钮: <${String(d.btn.tag || "").toLowerCase()}> "${d.btn.text}"` +
+      ` ${d.btn.inForm ? "在表单内" : "不在表单内"} 位置=${d.btn.x},${d.btn.y}`);
+  }
+  if (Array.isArray(d.netLog) && d.netLog.length) {
+    L.push("--- 登录接口 ---");
+    d.netLog.forEach((n) => {
+      const head = `${n.m || ""} ${n.url || ""}`.trim() + (n.status === undefined ? "" : ` HTTP ${n.status}`);
+      const extra = [];
+      if (n.pwd) extra.push("带密码字段");
+      if (n.bodyLen) extra.push(`body ${n.bodyLen}B`);
+      L.push(extra.length ? `${head} | ${extra.join(" ")}` : head);
+      if (n.body) L.push("  请求: " + String(n.body).slice(0, 400));
+      if (n.resp) L.push("  返回: " + String(n.resp).slice(0, 400));
+      if (n.err) L.push("  异常: " + n.err);
+    });
+  }
 
   const steps = Array.isArray(d.steps) ? d.steps : [];
   const notes = [];
@@ -356,6 +373,20 @@ function lmCopyDiag(btn) {
   }
 }
 
+function lmNetText(list) {
+  return (Array.isArray(list) ? list : [])
+    .map((n) => {
+      const head = `${n.m || ""} ${n.url || ""}`.trim() + (n.status === undefined ? "" : `  HTTP ${n.status}`);
+      const L = [head];
+      if (n.pwd) L.push("  含密码字段: 是");
+      if (n.body) L.push("  请求: " + String(n.body).slice(0, 400));
+      if (n.resp) L.push("  返回: " + String(n.resp).slice(0, 400));
+      if (n.err) L.push("  异常: " + n.err);
+      return L.join("\n");
+    })
+    .join("\n\n");
+}
+
 function lmDiagBlock(d, kind) {
   const txt = lmDiagText(d, kind);
   return `<div class="lm-diag">
@@ -387,6 +418,11 @@ function lmStepBits(s) {
   if (s.orgPicked === true) bits.push("组织已选中");
   if (s.orgPicked === false) bits.push("组织没选中");
   if (s.method) bits.push("登录方式 " + s.method);
+  if (s.pwdVia) bits.push("密码输入 " + s.pwdVia);
+  if (s.ready !== undefined) bits.push(s.ready ? "页面已就绪" : "页面没就绪");
+  if (s.state) bits.push("状态 " + s.state);
+  if (s.btn && s.btn.text) bits.push("按钮 " + s.btn.text + (s.btn.inForm ? "(表单内)" : "(表单外)"));
+  if (s.captcha) bits.push("有验证码");
   if (Array.isArray(s.notes) && s.notes.length) bits.push("提示 " + s.notes.join("；"));
   if (Array.isArray(s.orgOptions) && s.orgOptions.length) bits.push("下拉可选项 " + s.orgOptions.slice(0, 5).join(" / "));
   if (s.message) bits.push(s.message);
@@ -531,6 +567,11 @@ function lmRenderResult(r) {
        <div class="lm-chips">${r.pageErrors.map((t) => `<span class="lm-chip bad">${escapeHtml(t)}</span>`).join("")}</div>`
     : "";
 
+  const netBlock = Array.isArray(r.netLog) && r.netLog.length
+    ? `<details class="lm-dom" open><summary>登录接口请求（判断是凭证错，还是根本没提交）</summary>
+         <pre class="lm-page">${escapeHtml(lmNetText(r.netLog))}</pre></details>`
+    : "";
+
   const fh = r.formHtml
     ? `<details class="lm-dom"><summary>登录页结构（内网排查用，点开可全选复制）</summary>
          <pre class="lm-page">${escapeHtml(r.formHtml)}</pre></details>`
@@ -542,7 +583,7 @@ function lmRenderResult(r) {
       <span class="lm-banner-m">${escapeHtml(r.message || "")}</span>
       <span class="lm-banner-x">${r.elapsedMs !== undefined ? r.elapsedMs + "ms" : ""}</span>
     </div>
-    ${pe}${fh}
+    ${pe}${netBlock}${fh}
     <div class="lm-grid">
       <div class="lm-kv"><span>最终地址</span><code>${escapeHtml(r.finalUrl || "-")}</code></div>
       <div class="lm-kv"><span>页面标题</span><code>${escapeHtml(r.title || "-")}</code></div>

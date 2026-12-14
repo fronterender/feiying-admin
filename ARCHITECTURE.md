@@ -1741,3 +1741,28 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
 - 文本内容按顺序：版本/时间/执行方式/耗时/成败/stage → 说明 → 最终地址与标题 → **表单实测值**（account / pwdLen / org / orgPicked / method）→ 页面报错原文 → 提示（notes，含「单位自动带出：xxx」「组织没匹配到」）→ 下拉可选项 → 逐步记录（每步 ok/ms 与关键字段）→ **登录页元素清单** → 页面正文截断。
 - lmFormOutline() 把 6KB 的 formHtml 用 DOMParser 压成一行一条的元素清单（如 [input] id=account placeholder=请输入账号 class=el-input__inner），内网环境开发侧看不到页面时，靠这段就能确定选择器；比整段 HTML 好读，也方便直接粘贴。
 - 目的：用户点一次、复制一段，就能把现场（字段是否进去、单位有没有带出、页面报什么错、DOM 长什么样）完整带回来，不用反复描述。
+
+### v4.57（理文登录：等页面真加载完 + 真实键盘输入 + 抓登录接口）
+
+**真机诊断（v4.56）把范围收窄了**：表单四项全对（`account=LM036531 pwdLen=6 org=广东理文造纸有限公司 orgPicked=true method=LM账号`），但 27s 后仍回到 `login.html?to=...&authCode=...`，页面正文还是登录表单。也就是**填是对的、提交没被服务端接受**，问题在“怎么填/怎么点”，不在“填了什么”。
+
+三处改法：
+
+1. **等页面真正就绪**：新增 `LOGIN_READY_JS`（readyState=complete + 密码框可见 + 登录按钮可见），新增 `open_login_page()`——先等落到 `login.html`（配置里写 `index.html` 时会被服务端 302 到 login.html?to=...&authCode=...，旧代码在重定向中途就开填），再**静置 1.5s** 让 Vue 挂载、事件绑定、首屏接口跑完。这一步直接对应“抢在跳转中间填表”的隐患。
+2. **密码改用 CDP 真实键盘输入**：`build_login_prep_js()` 只负责清空并 `focus()` 密码框，字符由 `Input.insertText` 输入，再用 `PWD_LEN_JS` 读回长度校验；长度不符才退回原生 setter（`pwdVia` 记录走了哪条）。原来的 `setVal` 对账号有效（能触发单位带出），但对受控的密码组件可能只改了 DOM、没进模型——这类“DOM 有、state 空”的失败，服务端只会回“账号或密码错误”。
+3. **点登录更稳**：`LOGIN_SUBMIT_JS` 优先点**表单内**文本为「登录/登陆/提交」的元素（旧版按文本长度排序取第一个，可能点到 tab 或标题），回传按钮信息（tag/class/文本/是否在表单内/坐标）；点完 2s 还没离开登录页，就用 `Input.dispatchMouseEvent` 在按钮坐标**补一次真实鼠标点击**（有些框架忽略合成 click）。
+
+配套诊断增强（内网环境开发侧连不上理文，只能靠现场回传）：
+
+- **登录接口记录**：prep 阶段给 `fetch` / `XMLHttpRequest` 挂钩子，把 URL、方法、状态码、请求体、响应体记进 `window.__LM_NET__`，随失败结果回传 `netLog`。请求体里 `password` 值被替换成 `***`，只保留“是否含密码字段”和 body 长度。**这条能一眼区分“密码真错”和“请求根本没带密码”**——前者看服务端 `code/message`，后者看 `pwd` 与长度。
+- **账号类型读回真实状态**：点完「LM账号」后遍历 `input[type=radio]`，报告实际 `checked` 的那个值（`true`=域账号、`false`=LM账号），不再只记录“我点过”。
+- **验证码检测**：有 `验证码/captcha` 输入框或验证码图片时明确提示“无头方式过不去”，避免继续在密码上打转。
+- 诊断文本与结果页都加「登录接口请求」块（默认展开），文案为：“判断是凭证错，还是根本没提交”。
+
+验证：
+
+- `LOGIN_READY_JS` / `LOGIN_SUBMIT_JS` / `PWD_LEN_JS` / prep 四段脚本抽出后用 `node --check` 全通过。
+- 新增 `#[cfg(test)] mod live_check`（`#[ignore]`）：起本地 mock 服务（账号 blur 后 700ms 回填单位、radio 默认不选、点登录发 XHR 且不跳转），跑**真实 `login_probe`**，断言 `account/pwdLen=6/pwdVia=keyboard/method=LM账号/org 自动带出`、失败分支 `state=login`、`netLog` 里有 `/api/login` 且 `status=200`、`bodyLen>0`、`resp` 含 `code`。跑法：`cargo test mock_login_flow -- --ignored --nocapture`。
+- 29 passed（live_check 默认 ignore）；8899 已用新二进制重启，`/js/liman.js` 含 v4.57。
+
+**未验证项**：真机（Windows exe）仍需重新打包跑一次。若新版仍失败，诊断里现在能直接看到：`pwdVia`（密码怎么进去的）、`登录按钮`（点到哪个元素）、`登录接口`（服务端返回的 `code/message`）——按这三点即可判定是凭证问题、还是页面交互问题。
