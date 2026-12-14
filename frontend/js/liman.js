@@ -64,15 +64,16 @@ function renderLiman(m) {
             <input id="lm-account" autocomplete="username" value="${escapeHtml(saved.account || "")}"></label>
           <label class="lm-f"><span>密码</span>
             <input id="lm-password" type="password" autocomplete="current-password" placeholder="只在内存里过一遍"></label>
-          <label class="lm-f"><span>组织编码</span>
-            <input id="lm-org" placeholder="选填" value="${escapeHtml(saved.org || "")}"></label>
+          <label class="lm-f"><span>组织（自动带出）</span>
+            <input id="lm-org" placeholder="留空即可，填账号后自动带出"
+                   value="${escapeHtml(saved.org || "")}"></label>
         </div>
         <div class="lm-switch">
           <label class="lm-chk"><input type="checkbox" id="lm-headed"
             ${saved.headed === false ? "" : "checked"}> <span>显示浏览器窗口（仅「开始登录」）</span></label>
           <div class="lm-chk-s">勾上就走有界面 Chrome，能看着它一路点；关掉就后台无头执行。查询服务单一律无头。</div>
         </div>
-        <div class="lm-hint">登录方式固定为 <b>LM 账号</b>（提交 <code>loginMethod=false</code>），域账号不支持。地址填登录页本身即可，提交地址从页面表单里读。</div>
+        <div class="lm-hint">组织留空即可：填完账号后系统会自动带出单位，程序会等它带出来再提交（最多 3.5 秒）。只有自动带出不对时才需要手动填一项来覆盖。登录方式固定为 <b>LM 账号</b>。</div>
       </div>
 
       <div class="lm-card">
@@ -241,6 +242,129 @@ function lmFmtMs(ms) {
   return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
 }
 
+// 把登录页 HTML 压成「元素清单」，一屏能看完，方便直接定位选择器
+function lmFormOutline(html) {
+  if (!html) return "";
+  try {
+    const doc = new DOMParser().parseFromString(String(html), "text/html");
+    const out = [];
+    const attrs = (el) => {
+      const a = [];
+      ["id", "name", "type", "placeholder", "value", "readonly", "class"].forEach((k) => {
+        const v = el.getAttribute(k);
+        if (v !== null && String(v).trim() !== "") a.push(`${k}=${String(v).slice(0, 70)}`);
+      });
+      const tx = (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40);
+      if (tx && ["DIV", "SPAN", "LABEL", "BUTTON", "LI", "OPTION", "A"].includes(el.tagName)) a.push(`text=${tx}`);
+      return a.join(" ");
+    };
+    doc
+      .querySelectorAll("input,select,option,button,label,li,a,[class*=select],[class*=radio],[class*=check],[role=option]")
+      .forEach((el) => {
+        if (out.length >= 80) return;
+        const line = `[${el.tagName.toLowerCase()}] ${attrs(el)}`.trim();
+        if (line.length > 6) out.push(line);
+      });
+    return out.join("\n") || "(未解析到表单元素)";
+  } catch (e) {
+    return "(解析失败) " + String(html).slice(0, 600);
+  }
+}
+
+// 一份可以直接复制粘贴的诊断文本：字段实测值 + 每步结果 + 页面元素清单
+function lmDiagText(d, kind) {
+  d = d || {};
+  const L = [];
+  const t = new Date();
+  const p2 = (n) => String(n).padStart(2, "0");
+  L.push(`=== 理文${kind || ""}诊断 v4.56 ===`);
+  L.push(
+    `时间: ${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ` +
+      `${p2(t.getHours())}:${p2(t.getMinutes())}:${p2(t.getSeconds())}`
+  );
+  L.push(`方式: ${d.engine === "http" ? "HTTP 探测" : "无头浏览器"} | 用时: ${d.elapsedMs || 0}ms`);
+  L.push(`结果: ${d.ok ? "成功" : "失败"} stage=${d.stage || "-"}`);
+  if (d.message) L.push(`说明: ${d.message}`);
+  if (d.finalUrl) L.push(`最终地址: ${d.finalUrl}`);
+  if (d.title) L.push(`页面标题: ${d.title}`);
+  const dr = d.draft || {};
+  if (dr && (dr.account || dr.org || dr.orgPicked !== undefined || dr.method)) {
+    L.push(
+      `表单: account=${dr.account || ""} pwdLen=${dr.pwdLen === undefined ? "" : dr.pwdLen}` +
+        ` org=${dr.org || ""} orgPicked=${dr.orgPicked} method=${dr.method || ""}`
+    );
+  }
+  if (Array.isArray(d.pageErrors) && d.pageErrors.length) L.push(`页面报错: ${d.pageErrors.join(" / ")}`);
+
+  const steps = Array.isArray(d.steps) ? d.steps : [];
+  const notes = [];
+  const opts = [];
+  steps.forEach((s) => {
+    if (Array.isArray(s.notes)) notes.push(...s.notes);
+    if (Array.isArray(s.orgOptions)) opts.push(...s.orgOptions);
+  });
+  if (notes.length) L.push(`提示: ${notes.filter(Boolean).join("；")}`);
+  if (opts.length) L.push(`下拉可选项: ${opts.slice(0, 20).join(" / ")}`);
+
+  if (steps.length) {
+    L.push("--- 步骤 ---");
+    steps.forEach((s, i) => {
+      const kv = [];
+      ["url", "title", "submitUrl", "status", "via", "reason", "account", "pwdLen", "org", "orgPicked",
+       "method", "menuState", "frameUrl", "rows", "kind", "message", "browser", "clicked"].forEach((k) => {
+        const v = s[k];
+        if (v !== undefined && v !== null && v !== "") kv.push(`${k}=${v}`);
+      });
+      L.push(`${i + 1}. ${s.step || ""} ok=${s.ok === undefined ? "-" : s.ok} ms=${s.ms === undefined ? "" : s.ms} ${kv.join(" ")}`.trim());
+    });
+  }
+  if (d.formHtml) {
+    L.push("--- 登录页元素 ---");
+    L.push(lmFormOutline(d.formHtml));
+  }
+  if (d.pageText) {
+    L.push("--- 页面正文(截断) ---");
+    L.push(String(d.pageText).slice(0, 1200));
+  }
+  return L.join("\n");
+}
+
+function lmSelectNode(node) {
+  try {
+    const r = document.createRange();
+    r.selectNodeContents(node);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  } catch (e) { /* 忽略 */ }
+}
+
+function lmCopyDiag(btn) {
+  const box = btn.closest(".lm-diag");
+  const pre = box && box.querySelector("pre");
+  if (!pre) return;
+  const txt = pre.innerText || pre.textContent || "";
+  const done = () => {
+    btn.innerText = "已复制";
+    setTimeout(() => { btn.innerText = "复制诊断信息"; }, 1600);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done).catch(() => { lmSelectNode(pre); done(); });
+  } else {
+    lmSelectNode(pre);
+    done();
+  }
+}
+
+function lmDiagBlock(d, kind) {
+  const txt = lmDiagText(d, kind);
+  return `<div class="lm-diag">
+    <div class="lm-diag-hd"><b>诊断信息</b>
+      <span>复制这段发我，就能定位问题</span>
+      <button class="lm-btn ghost" onclick="lmCopyDiag(this)">复制诊断信息</button></div>
+    <pre class="lm-page diag">${escapeHtml(txt)}</pre></div>`;
+}
+
 // 一步里取到的结果：地址、标题、列表页、行数、失败原因…
 function lmStepBits(s) {
   const bits = [];
@@ -257,6 +381,14 @@ function lmStepBits(s) {
   if (s.browser) bits.push(s.browser);
   if (s.clicked === true) bits.push("已点查询");
   if (s.reason) bits.push("原因 " + s.reason);
+  if (s.account) bits.push("账号框 " + s.account);
+  if (s.pwdLen !== undefined && s.pwdLen !== null) bits.push("密码长度 " + s.pwdLen);
+  if (s.org !== undefined && s.org !== null && s.org !== "") bits.push("组织框 " + s.org);
+  if (s.orgPicked === true) bits.push("组织已选中");
+  if (s.orgPicked === false) bits.push("组织没选中");
+  if (s.method) bits.push("登录方式 " + s.method);
+  if (Array.isArray(s.notes) && s.notes.length) bits.push("提示 " + s.notes.join("；"));
+  if (Array.isArray(s.orgOptions) && s.orgOptions.length) bits.push("下拉可选项 " + s.orgOptions.slice(0, 5).join(" / "));
   if (s.message) bits.push(s.message);
   return bits;
 }
@@ -291,11 +423,14 @@ function lmRenderTicket(d) {
   const log = lmStepsLog(d.steps, d);
 
   if (!d.ok) {
+    const pe = Array.isArray(d.pageErrors) && d.pageErrors.length
+      ? `<div class="lm-log-d" style="padding:0 14px 8px">页面提示：${escapeHtml(d.pageErrors.join(" / "))}</div>`
+      : "";
     box.innerHTML = `<div class="lm-banner bad">
         <span class="lm-banner-t">查询失败</span>
         <span class="lm-banner-m">${escapeHtml(d.message || "查询失败")}</span>
         <span class="lm-banner-x">${escapeHtml(lmFmtMs(d.elapsedMs))}</span></div>
-      ${log}`;
+      ${pe}${log}${lmDiagBlock(d, "提单")}`;
     return;
   }
 
@@ -322,7 +457,7 @@ function lmRenderTicket(d) {
     <div class="lm-tk-head">共 <b>${escapeHtml(String(total === null || total === undefined ? 0 : total))}</b> 条${t ? "，已返回第一条" : ""} · ${engine} · 页面 <code>${escapeHtml(d.frameUrl || d.queryUrl || "")}</code></div>
     ${table}
     ${shot}
-    ${log}`;
+    ${log}${lmDiagBlock(d, "提单")}`;
 }
 
 function lmRenderResult(r) {
@@ -340,14 +475,7 @@ function lmRenderResult(r) {
 
   const stepRows = steps
     .map((s) => {
-      const bits = [];
-      if (s.url) bits.push(escapeHtml(s.url));
-      if (s.submitUrl && s.submitUrl !== s.url) bits.push("→ " + escapeHtml(s.submitUrl));
-      if (s.status) bits.push(`HTTP ${s.status}`);
-      if (s.browser) bits.push(escapeHtml(s.browser));
-      if (s.frameUrl) bits.push(escapeHtml(s.frameUrl));
-      if (s.menuState) bits.push(escapeHtml(s.menuState));
-      if (s.reason) bits.push(escapeHtml(s.reason));
+      const bits = lmStepBits(s).map(escapeHtml);
       if (s.ms !== undefined) bits.push(`${s.ms}ms`);
       return `<div class="lm-step"><span class="lm-dot"></span>
         <div class="lm-step-main"><b>${escapeHtml(s.step || "")}</b>
@@ -398,12 +526,23 @@ function lmRenderResult(r) {
        <pre class="lm-page">${escapeHtml(frame.text || "")}</pre>`
     : "";
 
+  const pe = Array.isArray(r.pageErrors) && r.pageErrors.length
+    ? `<div class="lm-sec-t">页面上的报错提示</div>
+       <div class="lm-chips">${r.pageErrors.map((t) => `<span class="lm-chip bad">${escapeHtml(t)}</span>`).join("")}</div>`
+    : "";
+
+  const fh = r.formHtml
+    ? `<details class="lm-dom"><summary>登录页结构（内网排查用，点开可全选复制）</summary>
+         <pre class="lm-page">${escapeHtml(r.formHtml)}</pre></details>`
+    : "";
+
   box.innerHTML = `
     <div class="lm-banner ${ok ? "ok" : "bad"}">
       <span class="lm-banner-t">${ok ? "登录成功" : "登录失败"}</span>
       <span class="lm-banner-m">${escapeHtml(r.message || "")}</span>
       <span class="lm-banner-x">${r.elapsedMs !== undefined ? r.elapsedMs + "ms" : ""}</span>
     </div>
+    ${pe}${fh}
     <div class="lm-grid">
       <div class="lm-kv"><span>最终地址</span><code>${escapeHtml(r.finalUrl || "-")}</code></div>
       <div class="lm-kv"><span>页面标题</span><code>${escapeHtml(r.title || "-")}</code></div>
@@ -421,7 +560,8 @@ function lmRenderResult(r) {
     <div class="lm-sec-t">过程</div>
     <div class="lm-steps">${stepRows || `<div class="lm-empty">无步骤</div>`}</div>
     <div class="lm-sec-t">提交字段</div>
-    <div class="lm-chips">${fieldRows || `<span class="lm-empty">无</span>`}</div>`;
+    <div class="lm-chips">${fieldRows || `<span class="lm-empty">无</span>`}</div>
+    ${lmDiagBlock(r, "登录")}`;
 }
 
 function lmCopyMcp() {

@@ -387,6 +387,175 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// 登录成功判定：**离开登录页即算成功**，不再依赖菜单文字（理文改版后菜单名会变，
+/// 以前只认「IT服务支持」会误判成“账号密码错”）。登录页还残留密码框才算失败。
+const HOME_JS: &str = r#"(() => {
+  const href = location.href || '';
+  const pw = document.querySelector('input[type=password]');
+  const txt = (document.body && document.body.innerText) || '';
+  const menu = /基础服务支持|IT服务支持|工单|提单/.test(txt);
+  const frame = [...document.querySelectorAll('iframe')]
+    .some(f => /BasicServiceSupports|BasicService/i.test(f.src || f.getAttribute('src') || ''));
+  if (frame || menu) return 'home';
+  if (!/login\.html/i.test(href)) return 'home';
+  return pw ? 'login' : 'pending';
+})()"#;
+
+/// 登录失败时把页面上的错误提示抓出来（各家框架的 toast 类名都试一遍）。
+const PAGE_ERR_JS: &str = r#"(() => {
+  const out = [];
+  const push = (t) => {
+    t = (t || '').replace(/\s+/g, ' ').trim();
+    if (t && t.length <= 120 && !out.includes(t)) out.push(t);
+  };
+  ['.el-message', '.el-message__content', '.el-notification__content',
+   '.layui-layer-content', '.ant-message-notice-content', '.ivu-message-notice-content',
+   '.toast', '.toast-message', '[class*=error]', '[class*=Error]', '[class*=warn]']
+    .forEach(s => document.querySelectorAll(s).forEach(el => {
+      if (el.offsetParent !== null) push(el.innerText);
+    }));
+  return out.slice(0, 6);
+})()"#;
+
+/// 登录页填表脚本（登录与提单两条流程共用）。
+///
+/// 理文的「组织」是**下拉选择**、不是输入框：旧版只往 `input[name*=org]` 塞值，
+/// 而那个 input 是只读的，等于没选，服务端一律回“账号或密码错误”。
+/// 这里改成：点开下拉 → 在弹层里按文本匹配选项 → 点中；文本框才直接填。
+/// 同时把提交前的真实表单值 dump 回去，失败时一眼能看出哪个字段没进去。
+fn build_login_js(account: &str, password: &str, org: &str) -> String {
+    format!(
+        r#"(async function(){{
+  const ACC = {acc}, PWD = {pwd}, ORG = {org};
+  const norm = (s) => (s || '').replace(/\s+/g, '').toLowerCase();
+  const vis = (el) => !!(el && el.offsetParent !== null);
+  const T = (el) => ((el && (el.innerText || el.value || el.textContent)) || '').trim();
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const out = {{ ok: false, draft: {{}}, notes: [] }};
+
+  const setVal = (el, v) => {{
+    try {{
+      const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value');
+      if (d && d.set) d.set.call(el, v); else el.value = v;
+    }} catch (e) {{ el.value = v; }}
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }};
+
+  const pw = document.querySelector('input[type=password]');
+  if (!pw) {{ out.reason = '页面上没有密码框'; return out; }}
+
+  const inputs = [...document.querySelectorAll('input')].filter(vis);
+  const orgBox = inputs.find(i => /组织|公司|org|company/i.test(
+    (i.placeholder || '') + (i.id || '') + (i.name || '') + (i.getAttribute('aria-label') || '')));
+  const isOrg = (i) => i === orgBox;
+  let user = inputs.find(i => !isOrg(i) && i !== pw && /账号|帐号|用户|工号|user|account|login/i.test(
+    (i.placeholder || '') + (i.id || '') + (i.name || '')));
+  if (!user) {{
+    user = inputs.find(i => !isOrg(i) && i !== pw && !i.readOnly
+      && (i.type === 'text' || i.type === 'tel' || i.type === ''));
+  }}
+  if (user) {{
+    setVal(user, ACC);
+    // 理文的登录页按账号自动带出单位：必须让它走完 blur/change 才有请求
+    try {{ user.dispatchEvent(new Event('blur', {{ bubbles: true }})); user.blur(); }} catch (e) {{}}
+  }} else {{
+    out.notes.push('没找到账号框');
+  }}
+  setVal(pw, PWD);
+
+  // 等系统自动回填单位（最多 3.5s），带出来了就以它为准
+  let autoOrg = '';
+  if (orgBox) {{
+    const dl = Date.now() + 3500;
+    while (Date.now() < dl) {{
+      autoOrg = (orgBox.value || '').trim();
+      if (autoOrg) break;
+      await sleep(150);
+    }}
+    out.notes.push(autoOrg ? ('单位自动带出：' + autoOrg) : '单位没自动带出');
+  }}
+
+  // 账号类型：按可见文字点「LM账号」，不猜 value
+  let method = '';
+  const labels = [...document.querySelectorAll('label,span,em,div')]
+    .filter(el => vis(el) && T(el) && T(el).length <= 10);
+  const lm = labels.find(el => /^LM\s*账号$/.test(T(el).replace(/\s+/g, '')));
+  if (lm) {{ lm.click(); method = 'LM账号'; }}
+
+  // 组织：优先信系统按账号自动带出的单位；没带出来或与手填不一致才去动下拉
+  let orgPicked = false;
+  if (orgBox) {{
+    const cur = (orgBox.value || '').trim();
+    const hit2 = (a, b) => !!a && !!b && (norm(a) === norm(b)
+      || norm(a).includes(norm(b)) || norm(b).includes(norm(a)));
+    if (cur && (!ORG || hit2(cur, ORG))) {{
+      orgPicked = true;
+      out.notes.push(ORG ? '组织与自动带出的一致' : '组织沿用自动带出的单位');
+    }} else {{
+      const want = ORG || cur;
+      if (want) {{
+        orgBox.click();
+        await sleep(450);
+        const opts = [...document.querySelectorAll(
+          'li,dd,[role=option],.el-select-dropdown__item,.ivu-select-item,.ant-select-item-option')]
+          .filter(o => vis(o) && T(o) && T(o).length <= 30);
+        const hit = opts.find(o => norm(T(o)) === norm(want))
+                 || opts.find(o => norm(T(o)).includes(norm(want)))
+                 || opts.find(o => norm(want).includes(norm(T(o))));
+        if (hit) {{ hit.click(); await sleep(300); orgPicked = true; }}
+        else {{
+          out.orgOptions = [...new Set(opts.map(o => T(o)))].slice(0, 20);
+          out.notes.push('组织下拉没匹配到「' + want + '」');
+          if (cur) {{ orgPicked = true; out.notes.push('保留自动带出的「' + cur + '」'); }}
+          document.body.click();
+        }}
+      }} else {{
+        out.notes.push('组织为空，页面要求必选');
+      }}
+    }}
+  }} else if (ORG) {{
+    out.notes.push('页面上没定位到组织控件');
+  }}
+
+  // 提交前留一点时间让单位回填真正落到模型里
+  if (orgPicked) await sleep(250);
+
+  out.draft = {{
+    account: user ? (user.value || '').slice(0, 32) : '',
+    pwdLen: (pw.value || '').length,
+    org: orgBox ? (orgBox.value || '') : '',
+    orgPicked: orgPicked,
+    method: method
+  }};
+
+  // 登录页结构（内网环境开发侧看不到页面，靠这段把真实 DOM 带回来定位选择器）
+  try {{
+    const form = pw.form || pw.closest('form')
+      || pw.closest('div.el-form, div.login, div.login-box, div.login-form, div.content, body');
+    if (form) {{
+      out.formHtml = (form.outerHTML || '')
+        .replace(/<script[\s\S]*?<\/script>/gi, '')
+        .replace(/<style[\s\S]*?<\/style>/gi, '')
+        .replace(/\s{{2,}}/g, ' ')
+        .slice(0, 6000);
+    }}
+  }} catch (e) {{}}
+
+  const btn = [...document.querySelectorAll('button,input[type=submit],a,div,span')]
+    .filter(b => vis(b) && /^(登录|登陆|提交|立即登录)$/.test(T(b)))
+    .sort((a, b) => T(a).length - T(b).length)[0];
+  if (btn) {{ btn.click(); out.ok = true; out.via = 'button'; return out; }}
+  if (pw.form) {{ pw.form.submit(); out.ok = true; out.via = 'form'; return out; }}
+  out.reason = '没找到登录按钮';
+  return out;
+}})()"#,
+        acc = js_str(account),
+        pwd = js_str(password),
+        org = js_str(org)
+    )
+}
+
 /// 只登录、不查单：登录成功后顺手点进「IT服务支持 → 基础服务支持」，
 /// 把页面内容抓回来（标题、地址、菜单、正文、iframe、输入框、截图）。
 /// 给「开始登录」按钮做调试用 —— 用户要能看见系统里到底拿到了什么。
@@ -428,51 +597,30 @@ pub async fn login_probe(
     }));
 
     // 2. 填表提交（与查单流程用同一套选择器）
-    let login_js = format!(
-        r#"(function(){{
-  const acc = {acc}, pwd = {pwd}, org = {org};
-  const q = (s) => document.querySelector(s);
-  const pw = q('input[type=password]');
-  if (!pw) return {{ ok: false, reason: '页面上没有密码框' }};
-  const setv = (el, v) => {{
-    el.focus(); el.value = v;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }};
-  let user = q('input[name*=user i]') || q('input[id*=user i]')
-          || q('input[name*=account i]') || q('input[id*=account i]');
-  if (!user) {{
-    user = [...document.querySelectorAll('input')].find(i =>
-      (i.type === 'text' || i.type === 'tel' || i.type === '') && !/org|code/i.test(i.name || i.id || ''));
-  }}
-  if (user) setv(user, acc);
-  setv(pw, pwd);
-  if (org) {{ const o = q('input[name*=org i]') || q('input[id*=org i]'); if (o) setv(o, org); }}
-  const radios = [...document.querySelectorAll('input[name=loginMethod]')];
-  if (radios.length) {{
-    const lm = radios.find(r => r.value === 'false') || radios[radios.length - 1];
-    lm.click();
-  }}
-  const btn = [...document.querySelectorAll('button,input[type=submit],a')]
-    .find(b => b.offsetParent !== null && /^(登录|登陆|提交|立即登录)$/.test((b.innerText || b.value || '').trim()));
-  if (btn) {{ btn.click(); return {{ ok: true, via: 'button', user: !!user }}; }}
-  if (pw.form) {{ pw.form.submit(); return {{ ok: true, via: 'form', user: !!user }}; }}
-  return {{ ok: false, reason: '没找到登录按钮' }};
-}})()"#,
-        acc = js_str(account),
-        pwd = js_str(password),
-        org = js_str(org_code)
-    );
+    let login_js = build_login_js(account, password, org_code);
     let submitted = cdp.eval(&login_js).await?;
     let sub_ok = submitted
         .get("ok")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
+    let draft = submitted.get("draft").cloned().unwrap_or(Value::Null);
+    let org_picked = draft
+        .get("orgPicked")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
     steps.push(json!({
         "step": "填入账号密码并提交",
         "ok": sub_ok,
         "via": submitted.get("via").cloned().unwrap_or(Value::Null),
         "reason": submitted.get("reason").cloned().unwrap_or(Value::Null),
+        "account": draft.get("account").cloned().unwrap_or(Value::Null),
+        "pwdLen": draft.get("pwdLen").cloned().unwrap_or(Value::Null),
+        "org": draft.get("org").cloned().unwrap_or(Value::Null),
+        "orgPicked": org_picked,
+        "method": draft.get("method").cloned().unwrap_or(Value::Null),
+        "notes": submitted.get("notes").cloned().unwrap_or(Value::Null),
+        "orgOptions": submitted.get("orgOptions").cloned().unwrap_or(Value::Null),
+        "formHtml": submitted.get("formHtml").cloned().unwrap_or(Value::Null),
         "ms": t0.elapsed().as_millis() as u64,
     }));
     if !sub_ok {
@@ -488,15 +636,7 @@ pub async fn login_probe(
     }
 
     // 3. 等进系统
-    let home_js = r#"(() => {
-  const pw = document.querySelector('input[type=password]');
-  const txt = (document.body && document.body.innerText) || '';
-  const menu = /基础服务支持|IT服务支持/.test(txt);
-  const frame = [...document.querySelectorAll('iframe')].some(f => /BasicServiceSupports/i.test(f.src || f.getAttribute('src') || ''));
-  if (frame || menu) return 'home';
-  if (pw) return 'login';
-  return 'pending';
-})()"#;
+    let home_js = HOME_JS;
     let mut state = String::new();
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline {
@@ -522,10 +662,18 @@ pub async fn login_probe(
         // 登录没成也把当前页面抓回去，用户能看到卡在哪个画面（比如错误提示）
         let shot = cdp.screenshot().await;
         let snap = cdp.eval(SNAP_TOP_JS).await.unwrap_or(Value::Null);
+        let page_errors = cdp.eval(PAGE_ERR_JS).await.unwrap_or(Value::Null);
         return Ok(json!({
             "ok": false, "engine": "browser", "stage": "login",
-            "message": if state == "login" { "账号或密码没通过，页面还停在登录页" }
-                       else { "登录后没看到系统首页（菜单里没有 IT服务支持）" },
+            "message": if state == "login" {
+                if !org_picked {
+                    "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」"
+                } else {
+                    "账号或密码没通过，页面还停在登录页"
+                }
+            } else { "登录后没看到系统首页" },
+            "pageErrors": page_errors,
+            "draft": draft,
             "finalUrl": snap.get("url").cloned().unwrap_or(Value::Null),
             "title": snap.get("title").cloned().unwrap_or(Value::Null),
             "pageText": snap.get("text").cloned().unwrap_or(Value::Null),
@@ -699,48 +847,27 @@ pub async fn run(
     }));
 
     // 2. 填表并提交
-    let login_js = format!(
-        r#"(function(){{
-  const acc = {acc}, pwd = {pwd}, org = {org};
-  const q = (s) => document.querySelector(s);
-  const pw = q('input[type=password]');
-  if (!pw) return {{ ok: false, reason: '页面上没有密码框' }};
-  const setv = (el, v) => {{
-    el.focus(); el.value = v;
-    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  }};
-  let user = q('input[name*=user i]') || q('input[id*=user i]')
-          || q('input[name*=account i]') || q('input[id*=account i]');
-  if (!user) {{
-    user = [...document.querySelectorAll('input')].find(i =>
-      (i.type === 'text' || i.type === 'tel' || i.type === '') && !/org|code/i.test(i.name || i.id || ''));
-  }}
-  if (user) setv(user, acc);
-  setv(pw, pwd);
-  if (org) {{ const o = q('input[name*=org i]') || q('input[id*=org i]'); if (o) setv(o, org); }}
-  const radios = [...document.querySelectorAll('input[name=loginMethod]')];
-  if (radios.length) {{
-    const lm = radios.find(r => r.value === 'false') || radios[radios.length - 1];
-    lm.click();
-  }}
-  const btn = [...document.querySelectorAll('button,input[type=submit],a')]
-    .find(b => b.offsetParent !== null && /^(登录|登陆|提交|立即登录)$/.test((b.innerText || b.value || '').trim()));
-  if (btn) {{ btn.click(); return {{ ok: true, via: 'button', user: !!user }}; }}
-  if (pw.form) {{ pw.form.submit(); return {{ ok: true, via: 'form', user: !!user }}; }}
-  return {{ ok: false, reason: '没找到登录按钮' }};
-}})()"#,
-        acc = js_str(account),
-        pwd = js_str(password),
-        org = js_str(org_code)
-    );
+    let login_js = build_login_js(account, password, org_code);
     let submitted = cdp.eval(&login_js).await?;
     let sub_ok = submitted.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let draft = submitted.get("draft").cloned().unwrap_or(Value::Null);
+    let org_picked = draft
+        .get("orgPicked")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
     steps.push(json!({
         "step": "填入账号密码并提交",
         "ok": sub_ok,
         "via": submitted.get("via").cloned().unwrap_or(Value::Null),
         "reason": submitted.get("reason").cloned().unwrap_or(Value::Null),
+        "account": draft.get("account").cloned().unwrap_or(Value::Null),
+        "pwdLen": draft.get("pwdLen").cloned().unwrap_or(Value::Null),
+        "org": draft.get("org").cloned().unwrap_or(Value::Null),
+        "orgPicked": org_picked,
+        "method": draft.get("method").cloned().unwrap_or(Value::Null),
+        "notes": submitted.get("notes").cloned().unwrap_or(Value::Null),
+        "orgOptions": submitted.get("orgOptions").cloned().unwrap_or(Value::Null),
+        "formHtml": submitted.get("formHtml").cloned().unwrap_or(Value::Null),
         "ms": t0.elapsed().as_millis() as u64,
     }));
     if !sub_ok {
@@ -752,15 +879,7 @@ pub async fn run(
     }
 
     // 等进入系统（密码框消失 + 菜单/iframe 出现）
-    let home_js = r#"(() => {
-  const pw = document.querySelector('input[type=password]');
-  const txt = (document.body && document.body.innerText) || '';
-  const menu = /基础服务支持|IT服务支持/.test(txt);
-  const frame = [...document.querySelectorAll('iframe')].some(f => /BasicServiceSupports/i.test(f.src || f.getAttribute('src') || ''));
-  if (frame || menu) return 'home';
-  if (pw) return 'login';
-  return 'pending';
-})()"#;
+    let home_js = HOME_JS;
     let mut state = String::new();
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline {
@@ -783,14 +902,20 @@ pub async fn run(
         "ms": t0.elapsed().as_millis() as u64,
     }));
     if !login_ok {
+        let page_errors = cdp.eval(PAGE_ERR_JS).await.unwrap_or(Value::Null);
         let msg = if state == "login" {
-            "账号或密码没通过，页面还停在登录页"
+            if !org_picked {
+                "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」"
+            } else {
+                "账号或密码没通过，页面还停在登录页"
+            }
         } else {
-            "登录后没看到系统首页（菜单里没有 IT服务支持）"
+            "登录后没看到系统首页"
         };
         return Ok(json!({
             "ok": false, "engine": "browser", "stage": "login",
-            "message": msg, "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
+            "message": msg, "pageErrors": page_errors, "draft": draft,
+            "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
         }));
     }
 
