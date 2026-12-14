@@ -86,6 +86,7 @@
 .lt-dev-name { font-size: 13.5px; color: #1f2329; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .lt-dev-row.sel .lt-dev-name { color: #1a4fd6; font-weight: 600; }
 .lt-dev-addr { font-size: 12px; color: #646a73; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.lt-dev-model { font-size: 11px; color: #646a73; background: #f2f3f5; border-radius: 3px; padding: 0 4px; margin-right: 4px; }
 .lt-dev-mac { font-size: 11px; color: #8f959e; cursor: copy; white-space: nowrap; }
 .lt-dev-mac:hover { color: #3370ff; }
 .lt-dev-auto { font-size: 12.5px; color: #646a73; }

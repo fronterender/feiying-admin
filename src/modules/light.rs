@@ -54,6 +54,10 @@ pub struct LightDevice {
     /// 设备 MAC（扫描时从系统 ARP 表取，跨网段取不到就留空）
     #[serde(default)]
     pub mac: String,
+    /// 设备型号，如 `USR-K6`。协议里没有「读型号」的指令，只能手填；
+    /// 填过一次就进档案，下次加同一台设备自动回填。
+    #[serde(default)]
+    pub model: String,
     /// 已保存的设定音量（0-30）：`set_vol`/`vol_up`/`vol_down` 成功后写入配置，
     /// 进页面回显、并作为「校验」的基准值。None = 还没设过。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +77,7 @@ impl Default for LightDevice {
             timeout_ms: 3000,
             auto_off_secs: 0,
             mac: String::new(),
+            model: String::new(),
             volume: None,
             volume_lock: false,
         }
@@ -230,6 +235,7 @@ fn migrate(v: &Value) -> LightConfig {
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0),
                 mac: String::new(),
+                model: String::new(),
                 volume: None,
                 volume_lock: false,
             }],
@@ -1100,6 +1106,9 @@ pub struct DevProfile {
     pub key: String,
     #[serde(default)]
     pub mac: String,
+    /// 手填的设备型号，跟着设备走
+    #[serde(default)]
+    pub model: String,
     #[serde(default)]
     pub name: String,
     /// 这台设备用过的所有 `host:port`（换 IP 也能认出是同一台）
@@ -1192,6 +1201,9 @@ pub fn remember_profile(dev: &LightDevice, vol: Option<u8>) {
             p.volume = vol;
             p.volume_lock = dev.volume_lock;
             p.name = dev.name.clone();
+            if !dev.model.trim().is_empty() {
+                p.model = dev.model.trim().to_string();
+            }
             p.last_seen = now;
         }
         None => {
@@ -1203,6 +1215,7 @@ pub fn remember_profile(dev: &LightDevice, vol: Option<u8>) {
             list.push(DevProfile {
                 key,
                 mac: m,
+                model: dev.model.trim().to_string(),
                 name: dev.name.clone(),
                 hosts: vec![addr],
                 volume: vol,
@@ -1225,6 +1238,10 @@ pub fn adopt_device(dev: &mut LightDevice) -> Option<Value> {
         dev.mac = p.mac.clone();
         fields.push("MAC");
     }
+    if dev.model.trim().is_empty() && !p.model.trim().is_empty() {
+        dev.model = p.model.clone();
+        fields.push("型号");
+    }
     if dev.volume.is_none() {
         if let Some(v) = p.volume {
             dev.volume = Some(v);
@@ -1245,6 +1262,7 @@ pub fn adopt_device(dev: &mut LightDevice) -> Option<Value> {
             "volume": dev.volume,
             "volume_lock": dev.volume_lock,
             "mac": dev.mac,
+            "model": dev.model,
         }))
     }
 }
@@ -1647,6 +1665,7 @@ mod profile_tests {
         DevProfile {
             key: String::new(),
             mac: mac.to_string(),
+            model: String::new(),
             name: String::new(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             volume: None,

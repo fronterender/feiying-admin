@@ -350,6 +350,14 @@ fn read_device(input: &Value, base: crate::modules::light::LightDevice) -> Resul
         return Err("设备名称不能为空".to_string());
     }
 
+    if let Some(v) = input.get("model").and_then(|x| x.as_str()) {
+        let v = v.trim();
+        if v.chars().count() > 40 {
+            return Err("设备型号最多 40 个字".to_string());
+        }
+        dev.model = v.to_string();
+    }
+
     if let Some(v) = input.get("host").and_then(|x| x.as_str()) {
         let v = v.trim();
         if v.is_empty() {
@@ -541,6 +549,11 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
         }
     }
 
+    let saved_id = if id.is_empty() {
+        cfg.devices.last().map(|d| d.id.clone()).unwrap_or_default()
+    } else {
+        id.clone()
+    };
     match crate::modules::light::save_config(&cfg) {
         Ok(_) => {
             // 新设备是同一台老设备：把套用结果带回去，前端好提示「已恢复档案」
@@ -550,6 +563,11 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
                         crate::modules::light::remember_profile(saved, saved.volume);
                     }
                 }
+            }
+            // 不管新增还是编辑，都把这次的型号/改名写进档案：
+            // 早先只有「命中老档案」才写，于是新建时填的型号丢了，删了再加也回不来。
+            if let Some(saved) = cfg.devices.iter().find(|x| x.id == saved_id) {
+                crate::modules::light::remember_profile(saved, saved.volume);
             }
             let mut body = json!(cfg);
             if let Some(o) = body.as_object_mut() {

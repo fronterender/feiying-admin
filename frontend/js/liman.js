@@ -69,8 +69,8 @@ function renderLiman(m) {
         </div>
         <div class="lm-switch">
           <label class="lm-chk"><input type="checkbox" id="lm-headed"
-            ${saved.headed === false ? "" : "checked"}> <span>显示浏览器窗口</span></label>
-          <div class="lm-chk-s">勾上就走有界面 Chrome，能看着它一路点；关掉就后台无头执行（MCP 走无头）</div>
+            ${saved.headed === false ? "" : "checked"}> <span>显示浏览器窗口（仅「开始登录」）</span></label>
+          <div class="lm-chk-s">勾上就走有界面 Chrome，能看着它一路点；关掉就后台无头执行。查询服务单一律无头。</div>
         </div>
         <div class="lm-hint">登录方式固定为 <b>LM 账号</b>（提交 <code>loginMethod=false</code>），域账号不支持。地址填登录页本身即可，提交地址从页面表单里读。</div>
       </div>
@@ -87,7 +87,8 @@ function renderLiman(m) {
             <input id="lm-ticket-no" placeholder="例如 LMIT2026120001"
                    value="${escapeHtml(saved.ticket || "")}"></label>
         </div>
-        <div class="lm-hint">用上面填的地址 / 账号 / 密码登录，再进 <b>IT服务支持 → 基础服务支持</b> 按单号查询，返回第一条记录的全部字段。</div>
+        <div class="lm-hint">用上面填的地址 / 账号 / 密码登录，再进 <b>IT服务支持 → 基础服务支持</b> 按单号查询，返回第一条记录的全部字段。<br>
+          查询固定走<b>后台无头浏览器</b>（不弹窗口），每一步取到的结果都写进下面的「执行记录」。</div>
         <div class="lm-ticket" id="lm-ticket"></div>
       </div>
 
@@ -189,7 +190,17 @@ async function lmTicket() {
   const btn = document.getElementById("lm-tk-go");
   if (btn) { btn.classList.add("disabled"); btn.innerText = "查询中…"; }
   const box = document.getElementById("lm-ticket");
-  if (box) box.innerHTML = `<div class="lm-empty">登录 → 进入 IT服务支持 / 基础服务支持 → 查询中…</div>`;
+  const t0 = Date.now();
+  const tick = () => {
+    const el = document.getElementById("lm-tk-log");
+    if (el) el.innerText = `无头浏览器执行中… 已用 ${((Date.now() - t0) / 1000).toFixed(1)}s`;
+  };
+  if (box) {
+    box.innerHTML = `<div class="lm-log"><div class="lm-log-hd"><b>执行记录</b><span>无头浏览器</span></div>
+      <div class="lm-log-live" id="lm-tk-log">无头浏览器执行中… 已用 0.0s</div></div>`;
+  }
+  if (LM.timer) clearInterval(LM.timer);
+  LM.timer = setInterval(tick, 200);
 
   let res = null;
   try {
@@ -200,13 +211,15 @@ async function lmTicket() {
       org_code: org,
       login_method: "lm",
       service_no: no,
-      headless: !lmHeaded(),
+      // 提单固定无头：不弹窗口，过程全部写进下方记录
+      headless: true,
     });
   } catch (e) {
     res = null;
   }
 
   LM.running = false;
+  if (LM.timer) { clearInterval(LM.timer); LM.timer = null; }
   if (btn) { btn.classList.remove("disabled"); btn.innerText = "查询"; }
 
   if (!res || !res.success) {
@@ -222,25 +235,94 @@ async function lmTicket() {
   toast(d.found ? "已返回第一条服务单" : (d.message || "没查到"));
 }
 
+function lmFmtMs(ms) {
+  const n = Number(ms);
+  if (!isFinite(n) || n <= 0) return "";
+  return n < 1000 ? `${Math.round(n)}ms` : `${(n / 1000).toFixed(1)}s`;
+}
+
+// 一步里取到的结果：地址、标题、列表页、行数、失败原因…
+function lmStepBits(s) {
+  const bits = [];
+  if (s.url) bits.push("地址 " + s.url);
+  if (s.submitUrl && s.submitUrl !== s.url) bits.push("提交 " + s.submitUrl);
+  if (s.title) bits.push("标题 " + s.title);
+  if (s.frameUrl) bits.push("列表页 " + s.frameUrl);
+  if (s.menuState) bits.push("菜单 " + s.menuState);
+  if (s.field) bits.push("字段 " + s.field);
+  if (s.status) bits.push("HTTP " + s.status);
+  if (s.via) bits.push("提交方式 " + s.via);
+  if (s.rows !== undefined && s.rows !== null) bits.push("结果行数 " + s.rows);
+  if (s.kind && s.kind !== "none") bits.push("表格 " + s.kind);
+  if (s.browser) bits.push(s.browser);
+  if (s.clicked === true) bits.push("已点查询");
+  if (s.reason) bits.push("原因 " + s.reason);
+  if (s.message) bits.push(s.message);
+  return bits;
+}
+
+function lmStepsLog(steps, d) {
+  const list = Array.isArray(steps) ? steps : [];
+  const eng = d && d.engine === "http" ? "HTTP 探测" : "无头浏览器";
+  const head = `<div class="lm-log-hd"><b>执行记录</b>
+    <span>${eng} · ${list.length} 步 · ${escapeHtml(lmFmtMs(d && d.elapsedMs))}</span></div>`;
+  if (!list.length) {
+    return `<div class="lm-log">${head}<div class="lm-empty">没有步骤记录</div></div>`;
+  }
+  const rows = list
+    .map((s, i) => {
+      const bits = lmStepBits(s);
+      const bad = s.ok === false;
+      return `<div class="lm-log-row${bad ? " bad" : ""}">
+        <span class="lm-log-no">${String(i + 1).padStart(2, "0")}</span>
+        <div class="lm-log-main">
+          <div class="lm-log-t">${escapeHtml(s.step || "步骤")}<i>${escapeHtml(lmFmtMs(s.ms))}</i></div>
+          ${bits.length ? `<div class="lm-log-d">${bits.map(escapeHtml).join(" · ")}</div>` : ""}
+        </div></div>`;
+    })
+    .join("");
+  return `<div class="lm-log">${head}<div class="lm-log-body">${rows}</div></div>`;
+}
+
 function lmRenderTicket(d) {
   const box = document.getElementById("lm-ticket");
   if (!box) return;
-  if (!d || !d.ok) {
-    box.innerHTML = `<div class="lm-empty bad">${escapeHtml((d && d.message) || "查询失败")}</div>`;
+  d = d || {};
+  const log = lmStepsLog(d.steps, d);
+
+  if (!d.ok) {
+    box.innerHTML = `<div class="lm-banner bad">
+        <span class="lm-banner-t">查询失败</span>
+        <span class="lm-banner-m">${escapeHtml(d.message || "查询失败")}</span>
+        <span class="lm-banner-x">${escapeHtml(lmFmtMs(d.elapsedMs))}</span></div>
+      ${log}`;
     return;
   }
+
   const t = d.ticket || null;
-  if (!t) {
-    box.innerHTML = `<div class="lm-empty">${escapeHtml(d.message || "没有查到记录")}</div>`;
-    return;
-  }
-  const rows = Object.keys(t)
-    .map((k) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(String(t[k] === null || t[k] === undefined ? "" : t[k]))}</td></tr>`)
-    .join("");
   const total = d.total === null || d.total === undefined ? d.count : d.total;
   const engine = d.engine === "browser" ? "无头浏览器执行" : "HTTP 探测";
-  box.innerHTML = `<div class="lm-tk-head">查到 <b>${escapeHtml(String(total))}</b> 条，已返回第一条 · ${engine} · 页面 <code>${escapeHtml(d.queryUrl || d.frameUrl || "")}</code></div>
-    <table class="lm-tk">${rows}</table>`;
+  const table = t
+    ? `<table class="lm-tk">${Object.keys(t)
+        .map(
+          (k) =>
+            `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(String(t[k] === null || t[k] === undefined ? "" : t[k]))}</td></tr>`
+        )
+        .join("")}</table>`
+    : `<div class="lm-empty">${escapeHtml(d.message || "没有查到记录")}</div>`;
+  const shot = d.shot
+    ? `<div class="lm-sec-t">结果页截图<span class="lm-sec-x">点图片可放大</span></div>
+       <img class="lm-shot" src="${d.shot}" alt="查询结果" onclick="this.classList.toggle('zoom')">`
+    : "";
+
+  box.innerHTML = `<div class="lm-banner ${d.total ? "ok" : "bad"}">
+      <span class="lm-banner-t">${t ? "查到记录" : "没查到"}</span>
+      <span class="lm-banner-m">${escapeHtml(d.message || "")}</span>
+      <span class="lm-banner-x">${escapeHtml(lmFmtMs(d.elapsedMs))}</span></div>
+    <div class="lm-tk-head">共 <b>${escapeHtml(String(total === null || total === undefined ? 0 : total))}</b> 条${t ? "，已返回第一条" : ""} · ${engine} · 页面 <code>${escapeHtml(d.frameUrl || d.queryUrl || "")}</code></div>
+    ${table}
+    ${shot}
+    ${log}`;
 }
 
 function lmRenderResult(r) {

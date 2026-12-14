@@ -963,8 +963,9 @@ pub async fn run(
         .and_then(|x| x.as_u64())
         .unwrap_or(row_count);
 
-    // 截图留档（失败不影响结果）
+    // 截图：既落盘留档，也直接回一张 data URL 给前端看（前端拿不到本地路径）
     let mut shot_path = String::new();
+    let mut shot_data = String::new();
     if let Some(b64) = cdp.screenshot().await {
         if let Ok(bytes) = base64_decode(&b64) {
             let dir = crate::ws_relay::data_root().join(".platform_data").join("liman-shots");
@@ -979,6 +980,7 @@ pub async fn run(
                 shot_path = p.to_string_lossy().to_string();
                 prune_shots(&dir, 30);
             }
+            shot_data = format!("data:image/png;base64,{b64}");
         }
     }
 
@@ -1016,7 +1018,8 @@ pub async fn run(
         "gridKind": kind,
         "frameUrl": frame_url,
         "queryUrl": frame_url,
-        "shot": shot_path,
+        "shot": shot_data,
+        "shotPath": shot_path,
         "message": if found {
             format!("在页面上查到服务单 {service_no}，已取第一条")
         } else {

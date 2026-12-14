@@ -405,6 +405,7 @@ function ltRenderDevices() {
       <span class="lt-dev-name">${escapeHtml(d.name || "未命名设备")}</span>
       <span class="lt-dev-addr">
         <span class="lt-mono">${escapeHtml(d.host + ":" + d.port)}</span>
+        ${d.model ? `<span class="lt-dev-model">${escapeHtml(d.model)}</span>` : ""}
         ${d.mac ? `<span class="lt-dev-mac lt-mono" title="点击复制 MAC" onclick="event.stopPropagation();ltCopyText('${escapeHtml(d.mac)}','MAC')">${escapeHtml(d.mac)}</span>` : ""}
       </span>
       <span class="lt-dev-auto">${d.auto_off_secs ? d.auto_off_secs + "s" : "—"}</span>
@@ -1179,6 +1180,7 @@ function ltOpenDevice(id) {
     timeout_ms: 3000,
     auto_off_secs: 0,
     mac: "",
+    model: "",
   };
   openModal(d ? "编辑设备" : "添加设备", `
     <div class="lt-form">
@@ -1196,6 +1198,10 @@ function ltOpenDevice(id) {
         <span class="lt-f-label">自动熄灭</span>
         <input class="lt-in lt-in-sm" id="ltf-autooff" value="${escapeHtml(String(v.auto_off_secs || 0))}" />
         <span class="lt-unit">秒（0 不自动）</span>
+      </div>
+      <div class="lt-f">
+        <span class="lt-f-label">型号</span>
+        <input class="lt-in lt-in-full" id="ltf-model" value="${escapeHtml(v.model || "")}" placeholder="如 USR-K6、YX02S，可留空" />
       </div>
       <div class="lt-f">
         <span class="lt-f-label">MAC</span>
@@ -1221,6 +1227,7 @@ function ltFormValues() {
     timeout_ms: Number(get("ltf-timeout")),
     auto_off_secs: Number(get("ltf-autooff")),
     mac: get("ltf-mac"),
+    model: get("ltf-model"),
   };
 }
 
