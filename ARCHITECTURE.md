@@ -2652,3 +2652,27 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 | 再重启 | 仍是 `enabled=true` |
 
 截图：`shots/plaza-mail.png`（MD 邮箱在已开通模块里）、`mail-form.png`（从卡片进入工作台后的登录表单）。
+
+## v5.29 邮箱登录：自签证书、加密方式下拉、端口留空
+
+**问题一（端口）**：端口框里的 `993` / `465` 是灰色示例文字（placeholder），不是已经填好的值。用户填了地址、端口看着像有值，点登录却报「填了 IMAP 地址就把端口也填上」。
+
+- 改成留空不拦人：按加密方式自动取默认（勾 SSL → IMAP 993 / SMTP 465；不勾 → 143 / 587；不加密 → 25），并在提示里写明「端口留空，按 IMAP 993、SMTP 465」。
+- 示例文字改成 `留空即 993` / `留空即 465`，不再冒充已填值；「正在校验」由红色改灰色（`.ml-hint.busy`），别像报错。
+
+**问题二（证书）**：内网服务器 `10.1.1.149` 用自签证书，而客户端按 IP 直连 → `TLS 握手失败：证书的 CN 名与传递的值不匹配（os error -2146762481）`。native-tls 默认校验证书链和主机名，自签证书必然过不去。
+
+- `Account` 新增 `insecure`（跳过证书校验）：`imap_session` 走 `danger_accept_invalid_certs` + `danger_accept_invalid_hostnames`。
+- `Account` 新增 `smtp_mode`：`auto`（465 → SSL 直连，其它 → STARTTLS）/ `ssl` / `starttls` / `none`。`smtp_send` 按它选择 `Tls::Wrapper` 或 `Tls::Required`，`insecure` 时同样带两个 dangerous 开关；纯 IP 主机名给 `localhost` 当 SNI 占位。
+- 前端：SMTP 卡片的 SSL 复选框换成「加密方式」下拉（自动 / SSL 直连 / STARTTLS / 不加密），新增「跳过证书校验（内网服务器 / 自签证书 / 用 IP 地址登录时必须勾）」，默认勾选。
+
+**验收**（自签证书桩：证书 CN=`mail.lusterinc.com`，客户端用 `127.0.0.1` 连，与线上报错同构）
+
+| 场景 | 结果 |
+| --- | --- |
+| 不勾跳过证书校验 | `TLS 握手失败：The certificate was not trusted`（复现问题） |
+| 勾上 + IMAP 9993 TLS | 登录成功，桩日志见 `LOGIN "t3@example.com"` |
+| 勾上 + SMTP 9465 SSL 直连 | 发信成功，桩收到完整 DATA |
+| 勾上 + SMTP 9587 STARTTLS | 发信成功（明文问候 → STARTTLS 升级 → AUTH → DATA） |
+
+截图：`shots/mail-login-v529.png`（加密方式下拉 + 跳过证书校验）、`mail-port-ssl.png`、`mail-port-nossl.png`。

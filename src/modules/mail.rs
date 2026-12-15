@@ -46,6 +46,12 @@ pub struct Account {
     pub imap_ssl: Option<bool>,
     #[serde(default)]
     pub smtp_ssl: Option<bool>,
+    /// 内网 / 自签证书：跳过证书链与主机名校验（用 IP 直连时必须要开）
+    #[serde(default)]
+    pub insecure: bool,
+    /// 发件加密方式：auto（465 → SSL，其它 → STARTTLS）/ ssl / starttls / none
+    #[serde(default)]
+    pub smtp_mode: Option<String>,
     #[serde(default)]
     pub remember: bool,
     #[serde(default)]
@@ -102,6 +108,8 @@ fn account_payload(a: &Account, active_id: &str) -> Value {
         "ssl": a.ssl,
         "imap_ssl": imap_tls(a),
         "smtp_ssl": smtp_tls(a),
+        "insecure": a.insecure,
+        "smtp_mode": a.smtp_mode.clone().unwrap_or_else(|| "auto".to_string()),
         "remember": a.remember,
         "has_password": !a.password.is_empty(),
         "active": a.id == active_id,
@@ -170,12 +178,16 @@ fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut client = if imap_tls(acc) {
-        let tls = native_tls::TlsConnector::builder()
-            .build()
-            .map_err(|e| format!("TLS 初始化失败：{e}"))?;
+        let mut tb = native_tls::TlsConnector::builder();
+        if acc.insecure {
+            // 内网服务器几乎都是自签证书、而且是用 IP 直连，默认校验一定过不去
+            tb.danger_accept_invalid_certs(true);
+            tb.danger_accept_invalid_hostnames(true);
+        }
+        let tls = tb.build().map_err(|e| format!("TLS 初始化失败：{e}"))?;
         let stream = tls
             .connect(&acc.imap_host, tcp)
-            .map_err(|e| format!("TLS 握手失败：{e}（服务器名 / 端口对不对？）"))?;
+            .map_err(|e| format!("TLS 握手失败：{e}（服务器名 / 端口对不对？内网自签证书要把「跳过证书校验」勾上）"))?;
         imap::Client::new(Stream::Tls(Box::new(stream)))
     } else {
         imap::Client::new(Stream::Plain(tcp))
@@ -470,14 +482,54 @@ fn smtp_send(
         .body(body.to_string())
         .map_err(|e| format!("组信失败：{e}"))?;
 
-    let mailer = if !smtp_tls(acc) {
-        // 关掉 SSL：走明文端口（内网中继、本地调试常见 25）
+    // 加密方式：none 明文 / ssl 直连 TLS（465 这类）/ starttls 先明文再升级（587 这类）/ auto 按端口判
+    let mode = match acc.smtp_mode.as_deref().unwrap_or("auto") {
+        "none" => "none",
+        "ssl" => "ssl",
+        "starttls" => "starttls",
+        _ => {
+            if acc.smtp_port == 465 {
+                "ssl"
+            } else {
+                "starttls"
+            }
+        }
+    };
+    let mailer = if !smtp_tls(acc) || mode == "none" {
+        // 明文端口（内网中继、本地调试常见 25）
         SmtpTransport::builder_dangerous(&acc.smtp_host)
             .port(acc.smtp_port)
             .credentials(Credentials::new(acc.email.clone(), pwd.to_string()))
             .build()
+    } else if acc.insecure {
+        // 内网自签证书：跳过证书链与主机名校验
+        use lettre::transport::smtp::client::{Tls, TlsParameters};
+        // 用纯 IP 直连时，部分 TLS 实现不接受 IP 当 SNI/校验名，会握手失败；
+        // 反正证书校验已经关掉，这里给一个合法的占位名即可。
+        let is_ip = acc.smtp_host.chars().all(|c| c.is_ascii_digit() || c == '.');
+        let sni = if is_ip {
+            "localhost".to_string()
+        } else {
+            acc.smtp_host.clone()
+        };
+        let params = TlsParameters::builder(sni)
+            .dangerous_accept_invalid_certs(true)
+            .dangerous_accept_invalid_hostnames(true)
+            .build()
+            .map_err(|e| format!("TLS 初始化失败：{e}"))?;
+        let tls = if mode == "ssl" {
+            Tls::Wrapper(params)
+        } else {
+            Tls::Required(params)
+        };
+        SmtpTransport::builder_dangerous(&acc.smtp_host)
+            .port(acc.smtp_port)
+            .tls(tls)
+            .timeout(Some(Duration::from_secs(30)))
+            .credentials(Credentials::new(acc.email.clone(), pwd.to_string()))
+            .build()
     } else {
-        let base = if acc.smtp_port == 465 {
+        let base = if mode == "ssl" {
             SmtpTransport::relay(&acc.smtp_host)
         } else {
             SmtpTransport::starttls_relay(&acc.smtp_host)
@@ -554,7 +606,15 @@ pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     let smtp_port = body["smtp_port"]
         .as_u64()
         .filter(|v| *v > 0)
-        .unwrap_or(if smtp_ssl { 465 } else { 25 }) as u16;
+        .unwrap_or(if smtp_ssl { 465 } else { 587 }) as u16;
+    // 内网 / 自签证书：跳过证书校验（用 IP 直连时几乎必须要开）
+    let insecure = body["insecure"].as_bool().unwrap_or(false);
+    // 发件加密方式：auto / ssl / starttls / none
+    let smtp_mode = body["smtp_mode"]
+        .as_str()
+        .unwrap_or("auto")
+        .trim()
+        .to_lowercase();
     let remember = body["remember"].as_bool().unwrap_or(true);
     let name = body["name"].as_str().unwrap_or("").trim().to_string();
 
@@ -569,6 +629,8 @@ pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         ssl,
         imap_ssl: Some(imap_ssl),
         smtp_ssl: Some(smtp_ssl),
+        insecure,
+        smtp_mode: Some(smtp_mode.clone()),
         remember,
         password: pwd.clone(),
         updated: String::new(),
@@ -601,6 +663,8 @@ pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         ssl,
         imap_ssl: Some(imap_ssl),
         smtp_ssl: Some(smtp_ssl),
+        insecure,
+        smtp_mode: Some(smtp_mode.clone()),
         remember,
         password: if remember { pwd } else { String::new() },
         updated: chrono::Local::now().to_rfc3339(),

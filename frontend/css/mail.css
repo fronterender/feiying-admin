@@ -90,6 +90,30 @@
   box-shadow: 0 0 0 3px rgba(47, 107, 255, .10);
 }
 
+/* 下拉（发件加密方式）：和输入框同一副样子 */
+.ml-field > select {
+  width: 100%;
+  height: 36px;
+  border: 1px solid #e3e7ee;
+  border-radius: 9px;
+  padding: 0 8px;
+  font-size: 13px;
+  color: var(--text);
+  background: #fff;
+  outline: none;
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, #9aa3ad 50%),
+                    linear-gradient(135deg, #9aa3ad 50%, transparent 50%);
+  background-position: calc(100% - 15px) 15px, calc(100% - 10px) 15px;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.ml-field > select:focus {
+  border-color: #b9cdfb;
+  box-shadow: 0 0 0 3px rgba(47, 107, 255, .10);
+}
+
 .ml-adv-hd {
   margin-top: 18px;
   font-size: 12px;
@@ -247,6 +271,14 @@
 /* 正在连接 / 正在校验：不是错误，别用红色吓人 */
 .ml-hint.busy {
   color: #6b7684;
+}
+
+.ml-insecure {
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: #6b7684;
+  line-height: 1.5;
+  align-items: flex-start;
 }
 
 .ml-saved {

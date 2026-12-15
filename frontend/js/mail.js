@@ -110,12 +110,22 @@ function mlLoginView(errText, okText) {
           </label>
           <div class="ml-srv-row">
             <label class="ml-field"><span>端口</span>
-              <input id="ml-smtp-port" inputmode="numeric" placeholder="留空即 465" value="${preset && preset.smtp_port ? preset.smtp_port : ""}">
+              <input id="ml-smtp-port" inputmode="numeric" placeholder="留空按加密方式定" value="${preset && preset.smtp_port ? preset.smtp_port : ""}">
             </label>
-            <label class="ml-check"><input type="checkbox" id="ml-smtp-ssl" ${!preset || preset.smtp_ssl ? "checked" : ""}> SSL/TLS</label>
           </div>
-          <div class="ml-srv-tip">465 是 SSL 直连；587 请勾上 SSL/TLS（走 STARTTLS）；25 一般两样都不勾</div>
+          <label class="ml-field"><span>加密方式</span>
+            <select id="ml-smtp-mode">
+              ${[
+                ["auto", "自动（465 走 SSL，其它走 STARTTLS）"],
+                ["ssl", "SSL 直连（465 这类）"],
+                ["starttls", "STARTTLS（587 这类）"],
+                ["none", "不加密（25 / 内网中继）"],
+              ].map(([v, t]) => `<option value="${v}" ${((preset && preset.smtp_mode) || (preset && preset.smtp_ssl === false ? "none" : "auto")) === v ? "selected" : ""}>${t}</option>`).join("")}
+            </select>
+          </label>
+          <div class="ml-srv-tip">465 选 SSL 直连；587 选 STARTTLS；25 或内网中继选不加密。拿不准就留「自动」</div>
         </div>
+        <label class="ml-check ml-insecure"><input type="checkbox" id="ml-insecure" ${!preset || preset.insecure ? "checked" : ""}> 跳过证书校验（内网服务器 / 自签证书 / 用 IP 地址登录时必须勾）</label>
       </div>
       <label class="ml-check"><input type="checkbox" id="ml-remember" checked> 记住密码，下次不用再输</label>
       <button class="ml-btn primary wide" id="ml-login-btn" onclick="mlDoLogin()">登录</button>
@@ -162,17 +172,19 @@ async function mlDoLogin() {
   const imap = (document.getElementById("ml-imap").value || "").trim();
   const smtp = (document.getElementById("ml-smtp").value || "").trim();
   const imapSsl = document.getElementById("ml-imap-ssl").checked;
-  const smtpSsl = document.getElementById("ml-smtp-ssl").checked;
+  const modeSel = document.getElementById("ml-smtp-mode");
+  const smode = modeSel ? modeSel.value : "auto";
+  const smtpSsl = smode !== "none";
   let ip = parseInt((document.getElementById("ml-imap-port").value || "").trim(), 10);
   let sp = parseInt((document.getElementById("ml-smtp-port").value || "").trim(), 10);
-  // 端口框留空不拦人：按勾选的加密方式取默认端口，直接在提示里说清楚用了哪个
+  // 端口框留空不拦人：按加密方式取默认端口，直接在提示里说清楚用了哪个
   const autoPort = [];
   if (imap && !(ip > 0)) {
     ip = imapSsl ? 993 : 143;
     autoPort.push("IMAP " + ip);
   }
   if (smtp && !(sp > 0)) {
-    sp = smtpSsl ? 465 : 587;
+    sp = smode === "none" ? 25 : smode === "starttls" ? 587 : 465;
     autoPort.push("SMTP " + sp);
   }
   btn.disabled = true;
@@ -193,6 +205,11 @@ async function mlDoLogin() {
   payload.imap_ssl = imapSsl;
   payload.smtp_ssl = smtpSsl;
   payload.ssl = imapSsl;
+  // 内网自签证书：跳过证书链与主机名校验
+  const ins = document.getElementById("ml-insecure");
+  payload.insecure = ins ? ins.checked : false;
+  // 发件加密方式：auto / ssl / starttls / none
+  payload.smtp_mode = smode;
 
   let r = null;
   try {
