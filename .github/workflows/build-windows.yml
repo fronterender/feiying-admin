@@ -17,7 +17,7 @@ name: Build Windows EXE
 #      logs        日志检索
 #      stubs       占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 #      pdf         PDF 批注
-#      all         全量（上面七个）
+#      all         全量（上面九个）
 #
 #  ★ SINGLE_FILE：true = 前端编进 exe，产物只有一个 platform.exe
 #                  （不会再出现「找不到界面文件」的 404，代价是 exe 变大、
@@ -40,7 +40,7 @@ env:
   MODULE: pdf
   # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用（默认）
   #   改成 false 则出「platform.exe + frontend\」两件套，改前端不用重编
-  SINGLE_FILE: true
+  SINGLE_FILE: false
 
 jobs:
   build-windows:
@@ -65,7 +65,7 @@ jobs:
       - name: 4. 校验模块并编译（release）
         shell: pwsh
         run: |
-          $allowed = @('all','light','liman','blessing','audit_app','file_view','ai_usage','logs','stubs')
+          $allowed = @('all','light','liman','blessing','audit_app','file_view','ai_usage','logs','stubs','pdf')
           $mods = $env:MODULE -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
           if (-not $mods) { throw "MODULE 是空的，填一个模块名，例如 light" }
 

@@ -2494,3 +2494,12 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
   - `subtitle`：`PDF Annotation` → `PDF & Word Review`
 - `title` 仍是「PDF 批注」，`key` 仍是 `pdf`（路由 `/api/modules/pdf`、`openModule('pdf')`、数据目录 `.platform_data/pdf/` 都没动，避免动到已存数据）。
 - 验收：工作台模块广场卡片 3 行描述完整显示，副标题已更新（`shots/module-card-desc.png`）。
+
+## v5.18 修打包 workflow：模块白名单漏了 pdf
+
+`.github/workflows/build-windows.yml` 的 `env.MODULE` 早就写着 `pdf`，但第 4 步的 `$allowed` 数组里没有 `pdf`，跑起来会直接 `throw "未知模块：pdf"` —— 等于这个 workflow 一直是坏的。
+
+- `$allowed` 补上 `'pdf'`（现在 10 项：all/light/liman/blessing/audit_app/file_view/ai_usage/logs/stubs/pdf）。
+- 头部注释「all 全量（上面七个）」改成「上面九个」。
+- 只打 PDF 批注的写法：`MODULE: pdf` + `SINGLE_FILE: true` → feature 拼成 `pdf,embed-frontend`，产物 `platform.exe` 单文件，artifact `platform-pdf-windows-x64`。
+- 本地等价验证：`cargo build --release --no-default-features --features pdf,embed-frontend`（dev 下已跑通）。`pdf` 是空 feature（`pdf = []`），不依赖 light/liman，可以单独出包。
