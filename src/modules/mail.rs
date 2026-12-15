@@ -185,9 +185,23 @@ fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
             tb.danger_accept_invalid_hostnames(true);
         }
         let tls = tb.build().map_err(|e| format!("TLS 初始化失败：{e}"))?;
-        let stream = tls
-            .connect(&acc.imap_host, tcp)
-            .map_err(|e| format!("TLS 握手失败：{e}（服务器名 / 端口对不对？内网自签证书要把「跳过证书校验」勾上）"))?;
+        let stream = tls.connect(&acc.imap_host, tcp).map_err(|e| {
+            let s = e.to_string();
+            // 0x80090308 / invalid token：对端根本不是 TLS 服务，十有八九是端口填错了
+            let not_tls = s.contains("invalid token")
+                || s.contains("标志无效")
+                || s.contains("-2146893048")
+                || s.contains("-2146893053")
+                || s.contains("wrong version number")
+                || s.contains("closed session")
+                || s.contains("unexpected eof");
+            let hint = if not_tls {
+                "这个端口上好像不是加密服务：要么端口填错了（收件 993 或 143，发件 465 / 587 / 25），要么这台服务器就不支持 SSL —— 把 SSL/TLS 取消勾选再试"
+            } else {
+                "服务器名 / 端口对不对？内网自签证书要把「跳过证书校验」勾上"
+            };
+            format!("TLS 握手失败：{s}\n{hint}")
+        })?;
         imap::Client::new(Stream::Tls(Box::new(stream)))
     } else {
         imap::Client::new(Stream::Plain(tcp))
@@ -687,6 +701,19 @@ pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         .trim()
         .to_lowercase();
     let remember = body["remember"].as_bool().unwrap_or(true);
+    // 端口和协议对不上的，直接说清楚，别让人去猜 TLS 报错
+    if [25u16, 110, 465, 587].contains(&imap_port) {
+        return ApiResponse::fail(format!(
+            "收件端口 {} 不对：25/465/587 是发件（SMTP）用的，110 是 POP3。收件是 IMAP，一般填 993（勾 SSL）或 143（不勾）",
+            imap_port
+        ));
+    }
+    if [110u16, 143, 993].contains(&smtp_port) {
+        return ApiResponse::fail(format!(
+            "发件端口 {} 不对：110 是 POP3、143/993 是收件（IMAP）用的。发件一般是 465（SSL 直连）、587（STARTTLS）或 25（不加密）",
+            smtp_port
+        ));
+    }
     let name = body["name"].as_str().unwrap_or("").trim().to_string();
 
     let probe = Account {

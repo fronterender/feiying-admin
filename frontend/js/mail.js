@@ -187,6 +187,21 @@ async function mlDoLogin() {
     sp = smode === "none" ? 25 : smode === "starttls" ? 587 : 465;
     autoPort.push("SMTP " + sp);
   }
+  // 端口串协议的拦截：25 / 465 / 587 是发件口，110 是 POP3；143 / 993 是收件口
+  if (imap && ip > 0 && [25, 110, 465, 587].includes(ip)) {
+    hint.className = "ml-hint";
+    hint.textContent =
+      "收件端口 " + ip + " 不对：25/465/587 是发件（SMTP）用的，110 是 POP3。" +
+      "收件是 IMAP，一般填 993（勾 SSL/TLS）或 143（不勾），留空也行";
+    return;
+  }
+  if (smtp && sp > 0 && [110, 143, 993].includes(sp)) {
+    hint.className = "ml-hint";
+    hint.textContent =
+      "发件端口 " + sp + " 不对：110 是 POP3、143/993 是收件（IMAP）用的。" +
+      "发件一般是 465（SSL 直连）、587（STARTTLS）或 25（不加密）";
+    return;
+  }
   btn.disabled = true;
   btn.textContent = "正在连服务器…";
   hint.className = "ml-hint busy";

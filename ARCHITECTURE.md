@@ -2696,3 +2696,23 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 | 列表 `GET /list` | `subject: 测试主题中文`、`from: MDaemon <MDaemon@mail.lusterinc.com>` |
 | 读信 `GET /read` | `subject: 测试主题中文`，正文 `这是一封测试邮件。` |
 | 解码单测探针 | RFC2047-UTF8 / RFC2047-GBK / 原始 UTF-8 / 原始 GBK / GBK 与 ASCII 混排 全部正确 |
+
+## v5.31 邮箱端口串协议：直接说清楚，不再抛 TLS 底层报错
+
+**现象**：收件端口填成 `25`、发件填成 `110`（都是别人的协议端口），勾着 SSL 点登录，报 `TLS 握手失败：给函数提供的标志无效 (os error -2146893048)` —— `0x80090308 / SEC_E_INVALID_TOKEN`，意思是「对端返回的字节不是 TLS」，即这个端口上跑的根本不是加密服务。
+
+**修法**
+
+- 前端 `mlDoLogin`：端口明显串协议时直接拦下并说明 —— 收件填 `25/110/465/587`、发件填 `110/143/993` 都会给出「哪个协议用哪个端口」的提示。
+- 后端 `login`：同样的白名单校验做兜底（API 直连也拦得住），错误文案与前端一致。
+- `imap_session` 的 TLS 错误细分：`invalid token / 标志无效 / -2146893048 / wrong version number / closed session / unexpected eof` 一律翻译成「这个端口上好像不是加密服务：要么端口填错，要么服务器不支持 SSL，取消勾选 SSL/TLS 再试」。
+
+**验收**
+
+| 操作 | 结果 |
+| --- | --- |
+| 收件端口 25 点登录 | `收件端口 25 不对：25/465/587 是发件（SMTP）用的，110 是 POP3。收件是 IMAP，一般填 993（勾 SSL/TLS）或 143（不勾）` |
+| 发件端口 110（API 直连） | `发件端口 110 不对：110 是 POP3、143/993 是收件（IMAP）用的…` |
+| 明文端口上勾 SSL（1993 桩） | `TLS 握手失败：server closed session…` + 「端口上好像不是加密服务」提示 |
+
+截图：`shots/mail-port-wrong.png`。
