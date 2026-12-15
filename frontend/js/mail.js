@@ -159,9 +159,9 @@ async function mlDoLogin() {
   const pwd = document.getElementById("ml-pwd").value || "";
   const hint = document.getElementById("ml-hint");
   const btn = document.getElementById("ml-login-btn");
-  if (!email || !email.includes("@")) {
+  if (!email) {
     hint.className = "ml-hint";
-    hint.textContent = "请填完整的邮箱地址";
+    hint.textContent = "请填邮箱账号";
     return;
   }
   if (!pwd) {

@@ -660,8 +660,8 @@ pub async fn accounts() -> Json<ApiResponse<Value>> {
 pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     let email = body["email"].as_str().unwrap_or("").trim().to_string();
     let pwd = body["password"].as_str().unwrap_or("").to_string();
-    if email.is_empty() || !email.contains('@') {
-        return ApiResponse::fail("请填完整的邮箱地址");
+    if email.is_empty() {
+        return ApiResponse::fail("请填邮箱账号");
     }
     if pwd.is_empty() {
         return ApiResponse::fail("请填密码或授权码");
@@ -715,6 +715,11 @@ pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         ));
     }
     let name = body["name"].as_str().unwrap_or("").trim().to_string();
+
+    // 账号里没有 @ 就猜不出域名，只能手填服务器地址；这里是「没法继续」的说明，不是格式校验
+    if imap_host.is_empty() || smtp_host.is_empty() {
+        return ApiResponse::fail("邮箱地址里没有 @，没法按域名猜服务器：请把收件 / 发件服务器地址填上");
+    }
 
     let probe = Account {
         id: String::new(),
