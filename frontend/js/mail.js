@@ -89,7 +89,7 @@ function mlLoginView(errText, okText) {
         <input id="ml-pwd" type="password" placeholder="QQ、163 等要用授权码">
       </label>
       <div class="ml-adv-hd" onclick="mlToggleAdv()">服务器设置<span class="ml-adv-arrow on" id="ml-adv-arrow">›</span></div>
-      <div class="ml-adv-note">地址和端口按邮箱服务商给的填；都留空则按邮箱域名自动猜</div>
+      <div class="ml-adv-note">地址留空按邮箱域名自动猜；端口留空按加密方式取默认值（框里的灰字就是默认值）</div>
       <div class="ml-adv" id="ml-adv">
         <div class="ml-srv">
           <div class="ml-srv-hd">收件 · IMAP</div>
@@ -98,7 +98,7 @@ function mlLoginView(errText, okText) {
           </label>
           <div class="ml-srv-row">
             <label class="ml-field"><span>端口</span>
-              <input id="ml-imap-port" inputmode="numeric" placeholder="993" value="${preset && preset.imap_port ? preset.imap_port : ""}">
+              <input id="ml-imap-port" inputmode="numeric" placeholder="留空即 993" value="${preset && preset.imap_port ? preset.imap_port : ""}">
             </label>
             <label class="ml-check"><input type="checkbox" id="ml-imap-ssl" ${!preset || preset.imap_ssl ? "checked" : ""}> SSL/TLS</label>
           </div>
@@ -110,7 +110,7 @@ function mlLoginView(errText, okText) {
           </label>
           <div class="ml-srv-row">
             <label class="ml-field"><span>端口</span>
-              <input id="ml-smtp-port" inputmode="numeric" placeholder="465" value="${preset && preset.smtp_port ? preset.smtp_port : ""}">
+              <input id="ml-smtp-port" inputmode="numeric" placeholder="留空即 465" value="${preset && preset.smtp_port ? preset.smtp_port : ""}">
             </label>
             <label class="ml-check"><input type="checkbox" id="ml-smtp-ssl" ${!preset || preset.smtp_ssl ? "checked" : ""}> SSL/TLS</label>
           </div>
@@ -161,22 +161,24 @@ async function mlDoLogin() {
   }
   const imap = (document.getElementById("ml-imap").value || "").trim();
   const smtp = (document.getElementById("ml-smtp").value || "").trim();
-  const ip = parseInt((document.getElementById("ml-imap-port").value || "").trim(), 10);
-  const sp = parseInt((document.getElementById("ml-smtp-port").value || "").trim(), 10);
+  const imapSsl = document.getElementById("ml-imap-ssl").checked;
+  const smtpSsl = document.getElementById("ml-smtp-ssl").checked;
+  let ip = parseInt((document.getElementById("ml-imap-port").value || "").trim(), 10);
+  let sp = parseInt((document.getElementById("ml-smtp-port").value || "").trim(), 10);
+  // 端口框留空不拦人：按勾选的加密方式取默认端口，直接在提示里说清楚用了哪个
+  const autoPort = [];
   if (imap && !(ip > 0)) {
-    hint.className = "ml-hint";
-    hint.textContent = "填了 IMAP 地址就把端口也填上（SSL 一般是 993）";
-    return;
+    ip = imapSsl ? 993 : 143;
+    autoPort.push("IMAP " + ip);
   }
   if (smtp && !(sp > 0)) {
-    hint.className = "ml-hint";
-    hint.textContent = "填了 SMTP 地址就把端口也填上（SSL 一般是 465）";
-    return;
+    sp = smtpSsl ? 465 : 587;
+    autoPort.push("SMTP " + sp);
   }
   btn.disabled = true;
   btn.textContent = "正在连服务器…";
-  hint.className = "ml-hint";
-  hint.textContent = "正在用 IMAP 登录校验，通常 1-5 秒";
+  hint.className = "ml-hint busy";
+  hint.textContent = "正在用 IMAP 登录校验，通常 1-5 秒" + (autoPort.length ? "（端口留空，按 " + autoPort.join("、") + "）" : "");
 
   const payload = {
     email,
@@ -188,9 +190,9 @@ async function mlDoLogin() {
   if (ip > 0) payload.imap_port = ip;
   if (sp > 0) payload.smtp_port = sp;
   // 收件、发件各管各的加密方式
-  payload.imap_ssl = document.getElementById("ml-imap-ssl").checked;
-  payload.smtp_ssl = document.getElementById("ml-smtp-ssl").checked;
-  payload.ssl = payload.imap_ssl;
+  payload.imap_ssl = imapSsl;
+  payload.smtp_ssl = smtpSsl;
+  payload.ssl = imapSsl;
 
   let r = null;
   try {

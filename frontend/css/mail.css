@@ -244,6 +244,11 @@
   color: var(--green);
 }
 
+/* 正在连接 / 正在校验：不是错误，别用红色吓人 */
+.ml-hint.busy {
+  color: #6b7684;
+}
+
 .ml-saved {
   margin-top: 18px;
   border-top: 1px dashed var(--line);
