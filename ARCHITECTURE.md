@@ -2503,3 +2503,152 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 - 头部注释「all 全量（上面七个）」改成「上面九个」。
 - 只打 PDF 批注的写法：`MODULE: pdf` + `SINGLE_FILE: true` → feature 拼成 `pdf,embed-frontend`，产物 `platform.exe` 单文件，artifact `platform-pdf-windows-x64`。
 - 本地等价验证：`cargo build --release --no-default-features --features pdf,embed-frontend`（dev 下已跑通）。`pdf` 是空 feature（`pdf = []`），不依赖 light/liman，可以单独出包。
+
+## v5.19 新增「MD 邮箱」模块：账号密码登录，收件箱 / 读信 / 写信
+
+模块 key `mail`，走标准邮箱协议（IMAP 收 / SMTP 发），不碰内部 HTTP 接口、不做假数据。账号密码用现有 `secure_store`（AES-256-GCM，密钥 `data/.credkey`）加密后存 `.platform_data/mail/accounts.json`，只在本机。
+
+**后端** `src/modules/mail.rs`（feature `mail`）：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /api/modules/mail/accounts` | 已存账号（邮箱、服务器、端口、是否记住密码 `has_password`、当前 active） |
+| `POST /login` | 先用 IMAP 真登录校验，成功才落库；服务器地址/端口不填则按域名猜 |
+| `POST /logout` | 只清记住的密码（账号留着），下次登录重输 |
+| `POST /remove` / `POST /activate` | 删账号 / 切换当前账号 |
+| `GET /list?folder&q&limit` | 收件箱列表：`UID SEARCH` + `UID FETCH (ENVELOPE FLAGS RFC822.SIZE)`，倒序取前 N，`q` 走 `TEXT "kw"` |
+| `GET /read?uid&folder` | 读全文：`UID FETCH (RFC822)` → mail-parser 解 html/text/附件，顺手 `+FLAGS (\\Seen)` |
+| `POST /send` | lettre 组信投递，收件人/抄送支持 `, ; ， ；` 混排 |
+
+- 自建 `imap_session()`：`TcpStream`（连 12s、读写 30s）→ `native_tls`（`ssl=true`）或明文，包成 `enum Stream{Tls,Plain}` 让 `imap::Client<T>` 统一；所有阻塞动作都在 `spawn_blocking`。
+- 服务器猜测：`qq.com→imap.qq.com/smtp.qq.com`、`163/126`、`gmail`、`outlook/hotmail`、`aliyun`、`exmail`、`sina`、`139`；其余域名按 `imap.<域名>` / `smtp.<域名>`。
+- SMTP 分支：`ssl=true` 且 465 走 `relay`（隐式 TLS），其它加密端口走 `starttls_relay`；`ssl=false` 走 `builder_dangerous` 明文（内网中继、本地验收用）。
+- 依赖：`imap 2.4`(native-tls)、`lettre 0.11`(smtp-transport,native-tls,builder,hostname)、`mail-parser 1.0.5`、`native-tls 0.2`。
+
+**前端** `frontend/js/mail.js` + `css/mail.css`（`nav.js` 里 `openModule('mail') → renderMail()`，`config.js` 的 `ICONS` 补了信封图标）：
+
+- 登录页：邮箱、密码/授权码，折叠的「服务器设置」（IMAP/SMTP 地址 + 端口 + SSL 开关），记住密码，下面列本机存过的账号（可一键填入 / ✕ 删除）。
+- 主界面：顶栏（账号、搜索、刷新、写信、退出）+ 左列表（收件箱 / 已发送、未读圆点、发件人、主题、时间）+ 右阅读区。
+- 读信：HTML 正文塞进 `sandbox="allow-same-origin"` 的 iframe（禁脚本、可读高度自适应），纯文本走 `<pre>`；附件列名字和大小；「回复」预填收件人和 `回复：主题`。
+- 写信：收件人 / 抄送 / 主题 / 正文 + 发送，草稿暂存在内存里切视图不丢。
+
+**验收**（`/tmp/mailstub.py` 起本地 IMAP 1993 / SMTP 1025 桩，账号 `liyanping@example.com`，测完已删）：
+
+| 项 | 结果 |
+| --- | --- |
+| 登录 | 桩上 `LOGIN` 成功 → 账号落库、`has_password=true` |
+| 列表 | 3 封，主题解码 `本周周报 / 测试邮件 A / 发票已开好`，发件人 `王小明 <wangxm@example.com>`，时间 `12-11 11:35`，未读圆点在第 2 封 |
+| 读信 | `UID FETCH (RFC822)` → 正文 HTML + 纯文本都出来，`\\Seen` 已打 |
+| 发信 | `POST /send` 返回 `{ok:true}`，桩收到 `MAIL FROM/RCPT TO/DATA` |
+
+截图：`shots/mail-login.png`、`mail-inbox.png`、`mail-read.png`、`mail-compose.png`。
+
+坑与注意：`imap-proto` 解析 ENVELOPE 必须正好 10 项（date/subject/from/sender/reply-to/to/cc/bcc/in-reply-to/message-id），少一项整行 fetch 就报「Unable to parse status response」；`mail_parser::Address` 是 enum（Mailbox/Group），`AddressList::first()` 给的是 `Mailbox`，附件大小要用 `decoded_len()`。
+
+## v5.20 修「同一处批注显示两遍」：文件自带批注与系统批注去重
+
+现象：上传的 PDF 里已经带着我们写进去的 /Highlight（典型来源是本系统导出 → 在 WPS 里又存了一遍/又加了两条 → 再当新版本传回来），打开后同一处出现两条，一条标「来自文件」、一条没有。
+
+- 根因：`pdAllAnnots()` 直接把 `PDFV.annots`（系统批注）和 `PDFV.fileAnnots`（pdf.js 从文件 /Annots 解析出来的）拼在一起，两边是同一批批注时不做任何识别。
+- 修法（`frontend/js/pdf.js`）：
+  - `pdRectIoU()` 算归一化矩形的交并比；`pdLookSameAnnot()` 判定「同页 + note 完全一致 + 任一 rect 的 IoU ≥ 0.3」为同一条；
+  - `pdMergeFileAnnotDup()` 在每页 `pdLoadPdfAnnots()` 之后跑：命中的文件批注打 `dupOfSystem` 不再显示，并把它的 `fkey` 记进 `PDFV.fileDrop`——导出时按 fileDrop 从 /Annots 摘掉，避免导出件越滚越多；
+  - `pdAllAnnots()` 过滤 `dupOfSystem`；只读版本只做内存隐藏，不写 fileDrop（不污染历史版本的 sidecar）。
+- 保留的那条是系统批注（可改、可删、有选中原文），文件那条视为它的镜像。
+
+**验收**（测试项目：2 条系统批注，把带同样 2 条批注的导出件当 v2 传回来）：
+
+| 项 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 工具栏「批注管理」计数 | 4 | 2 |
+| 页面批注卡片 | 4（两处各叠两张） | 2 |
+| `annots?v=2` 返回的 fileDrop | `[]` | 2 个 `1\|Highlight\|…` 键 |
+| 再导出该版本 → 文件内 /Annots | 2 条文件批注 + 2 条新写 = 4 | 2（先按 fileDrop 摘掉重复的） |
+
+回归：新建项目直接上传这份带批注的 PDF（系统批注为空）→ 仍是 2 条「来自文件」，没被误删（`shots/pdf-dup-fileonly.png`）。
+
+截图：`shots/pdf-dup-before.png`（4 条）、`pdf-dup-after.png`（2 条）、`pdf-dup-fileonly.png`（纯文件批注不受影响）。
+
+
+## v5.24 Word（.docx）审阅：保存后批注/修订消失 + 右侧串项目
+
+**现象**：Word 项目里做完批注/修订，保存（新版本）后重新打开，正文和右侧「批注与修订」都空了；右侧有时显示的是别的项目的批注。
+
+**根因（三处）**
+
+1. **保存时无条件清修订**：`commit_version` 对 docx 一律调 `clear_docx_revisions`。可用户上传的新版本多半还是原件（不含 `w:del`/`w:ins`），清掉就等于把他刚做的修订全扔了。复现：删一段 → 上传同文件 → 保存为 v4，`edits 1→0`、条目 `13→11`、`dx-del 5→3`。
+2. **防抖保存写错项目**：`pdSaveDocxEdits` 的 500 ms 定时器回调里读的是实时的 `PDFV.cur.id` 和实时数据。加完批注马上切项目，就会把 A 的批注写进 B 的项目记录——右侧「是别的项目的」。前端也从不 flush，保存/切文档时数据可能还没落盘。
+3. **文件自带批注与系统批注重复**：导出的 docx 带 `word/comments.xml`，回传后文件里一套、sidecar 一套，同一条批注渲染两遍；且侧栏渲染时若某条批注在正文找不到锚点（`x.el` 为 null），`x.el.dataset` 直接抛异常，整个 docx 视图打不开——表现就是「保存后什么都看不到」。
+
+**修法**
+
+- 前端 `pdf.js`：
+  - `pdSaveDocxEdits()` 改成先存快照 `_docxSaveTarget = {id, edits, ins, comments, author}`，定时器只负责 `pdFlushDocxEdits()`；flush 用快照里的 id 写，切项目后不会串到别人身上，`beforeunload` 也兜一刀。
+  - `pdOpenDoc()` 开头 `await pdFlushDocxEdits()`（把上一个文档的改动按它自己的 id 写完），并清空 `docxEdits/docxIns/docxComments/docxHist/docxCaret/_sideWordData`，晚到的 `GET docx-edit` 响应按 id 丢弃。
+  - `pdCommitVersion()` 提交前 `await pdFlushDocxEdits()`；提交前用 `pdPendingSelfReview()` 读一下 pending 字节：文件自带 `w:del/w:ins` 才带 `?clear=1`，自带同样文字的批注则先把 sidecar 里那条去掉（`dupCm`），避免导出件回传后重复。
+  - 新增 `pdSaveDocxAsVersion()`：没有待确认文件时点「保存为新版本」，直接把当前文档存成一个版本（批注/修订留在这个项目里），不再静默 return；文件自带批注/修订时提示「都在文件里，不用再保存」。
+  - 新增 `pdDropDupDocxComments(model)`：打开 docx 时，文件 `comments.xml` 里已有同样文字的批注，就把 sidecar 那条删掉并落盘。
+  - `pdRenderSideWord()` 对 `x.el` 为 null 的条目不再写 dataset（照样列出来，点不动而已），修掉「一条批注找不到锚点就整页崩」。
+- 后端 `pdf.rs`：`commit_version` 增加 `?clear=1` 才清修订，默认保留；`get/put_docx_edit` 不变。
+
+**验收**（测试项目 Word测试，v5→v7）
+
+| 项 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 保存为新版本后条目 | 13 → 11（修订没了） | 13 → 13（v6、v7 均在） |
+| 保存后批注 | 消失 / 视图打不开 | 4 条，一条不少 |
+| 加批注后立刻切到别的 Word 项目 | 写进对方记录 | 各归各（`word` 项目仍是自己的 1 条） |
+| 文件自带 + 系统重复批注 | 同一条列两遍（14 条） | 去重后 13 条 |
+
+截图：`shots/word-v5-open.png`（修复前打开 v5 正常但重复）、`word-dedup-open.png`（去重后 12 条）、`word-final-saved.png`（v7 保存后 13 条全在）。
+
+
+## v5.26 MD 邮箱：收/发服务器全部改成可填的表单
+
+**改动**：登录页原来把 IMAP/SMTP 地址端口收在折叠区、且共用「用 SSL 加密」一个开关，实际用起来只能靠域名猜。现在两块分开、默认展开、各自独立：
+
+- 收件 · IMAP：服务器地址 / 端口 / ☑ SSL/TLS
+- 发件 · SMTP：服务器地址 / 端口 / ☑ SSL/TLS（465 直连、587 勾上走 STARTTLS、25 两样都不勾）
+- 地址留空才回落到按域名自动猜；填了地址没填端口会直接提示，不发请求。
+- 已存账号点一下会把 host/port/加密回填进表单，账号列表也带上 `imap:port → smtp:port` 一行。
+
+**后端**（`src/modules/mail.rs`）
+
+- `Account` 增加 `imap_ssl: Option<bool>` / `smtp_ssl: Option<bool>`，缺省跟随老的 `ssl`（老 accounts.json 不用迁移）。
+- `imap_tls()` / `smtp_tls()` 分别取；`imap_session` 与 `smtp_send` 各用各的。
+- `login` 接受 `imap_ssl` / `smtp_ssl`，端口缺省按各自的加密方式给（993/143、465/25）；老的 `ssl` 仅作兼容兜底。
+- `send` 的 `to` / `cc` 现在同时接受字符串（`,` `;` `，` `；` 换行分隔）和数组。
+
+**验收**（本地桩 IMAP 1993 明文 / SMTP 1025 明文，表单里如实填 127.0.0.1:1993、127.0.0.1:1025、两处 SSL 都不勾）
+
+| 项 | 结果 |
+| --- | --- |
+| 登录 | 成功，桩日志可见 `a1 LOGIN "t1@example.com" "p1"` 落在 1993 |
+| 发信 | 成功，桩收到完整 DATA 与 `QUIT` |
+| 账号回填 | 重开登录页，地址/端口/SSL 勾选状态都在 |
+| 清理 | 测试账号、桩进程、`.platform_data/mail` 已删 |
+
+截图：`shots/mail-form.png`（表单）、`mail-form-inbox.png`（用表单配置登录后的收件箱）。
+
+
+## v5.27 MD 邮箱进驻模块广场 + 开通状态落盘
+
+**问题**：`AppConfig` 只活在内存里（`main.rs` 直接 `AppConfig::default()`），`POST /api/modules/:key/enable` 只改内存不写盘，重启后 MD 邮箱又回到「可开通」。表现就是「模块广场里没有 MD 邮箱」。
+
+**修法**
+
+- `src/config.rs`：`AppConfig` 增加 `load()` / `save()`，落 `.platform_data/config.json`；文件不存在时写一份默认（默认开通列表已加 `mail`），存在就一律以文件为准——用户自己关掉的模块也不会被默认值强行打开。
+- `src/main.rs`：启动改用 `AppConfig::load()`。
+- `src/http/module.rs`：`enable` 落盘后再返回。
+- `src/modules/mail.rs`：卡片描述改成「IMAP 收、SMTP 发的服务器地址和端口登录时自己填，收件发件各管各的加密方式」，与 v5.26 的表单一致。
+
+**验收**
+
+| 操作 | 结果 |
+| --- | --- |
+| 新装机首次启动 | 生成 `config.json`，含 `mail`，广场「已开通 4 / 可开通 0」 |
+| 手工从 config.json 删掉 mail → 重启 | `mail.enabled=false`，证明以文件为准而非硬编码默认 |
+| `POST /api/modules/mail/enable` | `config.json` 立即写入 mail |
+| 再重启 | 仍是 `enabled=true` |
+
+截图：`shots/plaza-mail.png`（MD 邮箱在已开通模块里）、`mail-form.png`（从卡片进入工作台后的登录表单）。

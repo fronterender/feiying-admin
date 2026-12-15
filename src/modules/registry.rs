@@ -19,6 +19,8 @@ use super::liman::LimanModule;
 use super::logs::LogModule;
 #[cfg(feature = "pdf")]
 use super::pdf::PdfModule;
+#[cfg(feature = "mail")]
+use super::mail::MailModule;
 #[cfg(feature = "stubs")]
 use super::stub::{meta as stub_meta, StubModule};
 use super::WorkModule;
@@ -59,6 +61,10 @@ impl Registry {
         // 真实接入：PDF 批注（仿 WPS 的划词高亮 + 引线卡片）
         #[cfg(feature = "pdf")]
         modules.push(Box::new(PdfModule::new()));
+
+        // 真实接入：MD 邮箱（IMAP 收件 + SMTP 发信）
+        #[cfg(feature = "mail")]
+        modules.push(Box::new(MailModule::new()));
 
         // 占位：可开通模块
         #[cfg(feature = "stubs")]

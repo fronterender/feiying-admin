@@ -9,6 +9,8 @@ pub mod liman;
 #[cfg(feature = "liman")]
 pub mod liman_browser;
 pub mod logs;
+#[cfg(feature = "mail")]
+pub mod mail;
 pub mod pdf;
 pub mod registry;
 pub mod stub;

@@ -28,7 +28,12 @@ pub async fn enable(
     if state.registry.get(&key).is_none() {
         return ApiResponse::fail("模块不存在");
     }
-    state.config.write().unwrap().enable(&key);
+    {
+        let mut c = state.config.write().unwrap();
+        c.enable(&key);
+        // 落盘，否则重启又变回「未开通」
+        c.save();
+    }
     ApiResponse::ok(json!({ "key": key, "enabled": true }))
 }
 

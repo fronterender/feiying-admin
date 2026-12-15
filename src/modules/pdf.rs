@@ -716,7 +716,13 @@ fn clear_docx_revisions(id: &str) {
 }
 
 /// 把待确认版本提交为新版本（v 号 +1），成为当前版本。
-pub async fn commit_version(Path(id): Path<String>) -> Json<ApiResponse<Value>> {
+/// `clear` 由前端给：新版本文件本身已经自带 Word 修订（从本系统导出的那份）时传 1，
+/// 这时才把系统里记的修订清掉，否则文件里一套、系统里一套，正文会重复。
+/// 不传 / 传 0 一律保留——用户随手传个原件上来，不该把他刚做的修订抹掉。
+pub async fn commit_version(
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<ApiResponse<Value>> {
     if !id_ok(&id) {
         return ApiResponse::fail("参数错误：id 不合法");
     }
@@ -787,7 +793,7 @@ pub async fn commit_version(Path(id): Path<String>) -> Json<ApiResponse<Value>> 
     if let Err(e) = save_index(&list) {
         return ApiResponse::fail(e);
     }
-    if is_docx {
+    if is_docx && q.get("clear").map(|v| v.as_str()) == Some("1") {
         clear_docx_revisions(&id);
     }
     ApiResponse::ok(json!({ "version": ver, "current": new_v }))

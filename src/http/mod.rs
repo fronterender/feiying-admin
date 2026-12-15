@@ -88,6 +88,7 @@ pub fn router(state: AppState) -> Router {
     let api = light_routes(api);
     let api = liman_routes(api);
     let api = pdf_routes(api);
+    let api = mail_routes(api);
     let api = api.with_state(state);
 
     // 前后端分离：允许本机任意来源（独立端口 / file://）直接调用接口。
@@ -303,3 +304,26 @@ fn light_routes(r: Router<AppState>) -> Router<AppState> {
     r
 }
 
+
+#[cfg(feature = "mail")]
+fn mail_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route(
+        "/api/modules/mail/accounts",
+        get(crate::modules::mail::accounts),
+    )
+    .route("/api/modules/mail/login", post(crate::modules::mail::login))
+    .route("/api/modules/mail/logout", post(crate::modules::mail::logout))
+    .route("/api/modules/mail/remove", post(crate::modules::mail::remove))
+    .route(
+        "/api/modules/mail/activate",
+        post(crate::modules::mail::activate),
+    )
+    .route("/api/modules/mail/list", get(crate::modules::mail::list))
+    .route("/api/modules/mail/read", get(crate::modules::mail::read))
+    .route("/api/modules/mail/send", post(crate::modules::mail::send))
+}
+
+#[cfg(not(feature = "mail"))]
+fn mail_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}

@@ -41,6 +41,7 @@ impl Default for AppConfig {
                 "light".to_string(),
                 "liman".to_string(),
                 "pdf".to_string(),
+                "mail".to_string(),
             ],
             ai: AiConfig::default(),
         }
@@ -55,6 +56,35 @@ impl AppConfig {
     pub fn enable(&mut self, key: &str) {
         if !self.is_enabled(key) {
             self.enabled_modules.push(key.to_string());
+        }
+    }
+
+    /// 配置落在 .platform_data/config.json，重启后开通状态不会丢
+    fn path() -> std::path::PathBuf {
+        let dir = crate::ws_relay::data_root().join(".platform_data");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("config.json")
+    }
+
+    pub fn load() -> Self {
+        let p = Self::path();
+        if !p.exists() {
+            // 第一次运行：把默认开通项写下来，之后一律以文件为准
+            let d = Self::default();
+            let _ = d.save();
+            return d;
+        }
+        let raw = std::fs::read_to_string(&p).unwrap_or_default();
+        match serde_json::from_str::<AppConfig>(&raw) {
+            Ok(c) => c,
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self) -> bool {
+        match serde_json::to_string_pretty(self) {
+            Ok(t) => std::fs::write(Self::path(), t).is_ok(),
+            Err(_) => false,
         }
     }
 }

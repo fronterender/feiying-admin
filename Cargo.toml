@@ -9,7 +9,7 @@ edition = "2021"
 # 不给参数（或用 scripts/pack.sh）默认全量。
 [features]
 default = ["all-modules"]
-all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman", "pdf"]
+all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman", "pdf", "mail"]
 light = []
 blessing = []
 audit_app = []
@@ -20,6 +20,8 @@ logs = []
 liman = []
 # PDF 批注：仿 WPS 的划词高亮 + 引线批注卡片（文件与批注存本地数据目录）
 pdf = []
+# MD 邮箱：账号密码登录（IMAP 收件）+ SMTP 发信
+mail = []
 # 占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 stubs = []
 # 把 frontend/ 编进二进制：产出单个可执行文件，Windows 上就是单个 exe。
@@ -46,6 +48,10 @@ rustls-native-certs = "0.8"
 mysql_async = "0.37.1"
 rust-embed = { version = "8", optional = true }
 lopdf = "0.48.0"
+native-tls = "0.2"
+imap = { version = "2.4", features = ["native-tls"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "builder", "hostname"] }
+mail-parser = "1.0.5"
 
 # 发布版本优化
 [profile.release]

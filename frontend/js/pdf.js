@@ -358,6 +358,8 @@ function pdShowEmpty() {
 }
 
 async function pdOpenDoc(id, name, fresh, viewVer) {
+  // 上一个文档还没落盘的批注先按它自己的 id 写回去，再切换，免得串到新文档上
+  await pdFlushDocxEdits();
   pdCloseCompare(true);
   const empty = document.getElementById("pd-empty");
   const docEl = document.getElementById("pd-doc");
@@ -366,6 +368,13 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   PDFV.pages = {};
   PDFV.annots = [];
   PDFV.docxModel = null;
+  // 换文档一律清干净：上一篇的批注/修订不能留在这里，否则读失败时会顶上来
+  PDFV.docxEdits = {};
+  PDFV.docxIns = {};
+  PDFV.docxComments = [];
+  PDFV.docxCaret = null;
+  PDFV.docxHist = [];
+  _sideWordData = [];
   PDFV.diff = null;
   const meta = (PDFV.files || []).find((f) => f.id === id);
   const pdfName = (meta && meta.pdf_name) || "";
@@ -436,36 +445,57 @@ async function pdFetchBytes(id, v) {
 
 async function pdLoadDocxEdits() {
   if (!PDFV.cur) return;
+  const want = PDFV.cur.id;
   try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + PDFV.cur.id);
+    const r = await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + want);
     const j = await r.json();
-    if (j.success && j.data) {
-      if (j.data.edits) PDFV.docxEdits = j.data.edits;
-      if (j.data.ins) PDFV.docxIns = j.data.ins;
-      if (Array.isArray(j.data.comments)) PDFV.docxComments = j.data.comments;
-    }
+    // 请求回来时可能已经切到别的文档了：晚到的包直接丢，别把上一篇的批注塞进这一篇
+    if (!PDFV.cur || PDFV.cur.id !== want) return;
+    const d = (j && j.success && j.data) || {};
+    PDFV.docxEdits = d.edits && typeof d.edits === "object" ? d.edits : {};
+    PDFV.docxIns = d.ins && typeof d.ins === "object" ? d.ins : {};
+    PDFV.docxComments = Array.isArray(d.comments) ? d.comments : [];
   } catch (e) { /* 没有就当成空 */ }
 }
 
 let _docxSaveTimer = null;
+// 待落盘的快照：带上当时的 id。切文档后定时器如果还按 PDFV.cur.id 取，就会把
+// A 文档的批注写到 B 文档里（右侧「批注与修订」串成别的项目，就是这么来的）。
+let _docxSaveTarget = null;
+
+// 立刻落盘。切文档、保存新版本、关页面前都先调它，保证顺序确定。
+function pdFlushDocxEdits() {
+  if (_docxSaveTimer) { clearTimeout(_docxSaveTimer); _docxSaveTimer = null; }
+  const t = _docxSaveTarget;
+  _docxSaveTarget = null;
+  if (!t || !t.id) return Promise.resolve();
+  return fetch(API_BASE + "/api/modules/pdf/docx-edit/" + t.id, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    keepalive: true,
+    body: JSON.stringify({
+      edits: t.edits || {},
+      ins: t.ins || {},
+      comments: t.comments || [],
+      author: t.author || "",
+    }),
+  }).catch(() => {});
+}
+
 function pdSaveDocxEdits() {
   if (!PDFV.cur) return;
-  clearTimeout(_docxSaveTimer);
-  _docxSaveTimer = setTimeout(async () => {
-    try {
-      await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + PDFV.cur.id, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          edits: PDFV.docxEdits,
-          ins: PDFV.docxIns,
-          comments: PDFV.docxComments || [],
-          author: PDFV.author,
-        }),
-      });
-    } catch (e) { /* 断网时静默 */ }
-  }, 500);
+  _docxSaveTarget = {
+    id: PDFV.cur.id,
+    edits: PDFV.docxEdits || {},
+    ins: PDFV.docxIns || {},
+    comments: PDFV.docxComments || [],
+    author: PDFV.author,
+  };
+  if (_docxSaveTimer) clearTimeout(_docxSaveTimer);
+  _docxSaveTimer = setTimeout(() => { pdFlushDocxEdits(); }, 500);
 }
+
+window.addEventListener("beforeunload", () => { pdFlushDocxEdits(); });
 
 /* ---------------- 审阅人（批注 / 删除修订的署名） ---------------- */
 
@@ -1095,6 +1125,24 @@ function pdCountRevisions(model) {
   return { ins, del };
 }
 
+// 文件自带批注 与 系统里记的批注 是同一句时，只留文件里的那份（作者时间都是原始信息）
+function pdDropDupDocxComments(model) {
+  const mine = PDFV.docxComments || [];
+  const cm = model && model.comments;
+  if (!mine.length || !cm || !cm.size) return 0;
+  const norm = (s) => String(s || "").replace(/\s+/g, "");
+  const fileTexts = new Set();
+  cm.forEach((c) => { const t = norm(c && c.text); if (t) fileTexts.add(t); });
+  if (!fileTexts.size) return 0;
+  const keep = mine.filter((c) => !fileTexts.has(norm(c && c.text)));
+  const drop = mine.length - keep.length;
+  if (drop > 0) {
+    PDFV.docxComments = keep;
+    pdSaveDocxEdits();
+  }
+  return drop;
+}
+
 async function pdOpenDocxView() {
   if (!PDFV.cur) return;
   const v = PDFV.unsaved ? "pending" : PDFV.ver;
@@ -1108,6 +1156,9 @@ async function pdOpenDocxView() {
   PDFV.docxCaret = null;
   PDFV.docxHist = [];
   if (!PDFV.readonly) await pdLoadDocxEdits();
+  // 文件里已经带着同一句批注（这份是从本系统导出的，或在 WPS 里加的），
+  // 系统这边又记了一遍：去掉系统里那份，否则右侧和正文各出现两条
+  if (!PDFV.readonly) pdDropDupDocxComments(model);
   // 上次留下的删除：Ctrl+Z 一次撤回到原稿（栈里先放一个空状态）
   if (Object.keys(PDFV.docxEdits || {}).length || Object.keys(PDFV.docxIns || {}).length) {
     PDFV.docxHist.push(JSON.stringify({ edits: {}, ins: {} }));
@@ -1261,11 +1312,99 @@ async function pdOnVersionFile(input) {
   }
 }
 
-async function pdCommitVersion() {
-  if (!PDFV.cur || !PDFV.pending) return;
-  if (!confirm("把待确认的内容保存为 v" + PDFV.pending.v + "？保存后成为当前版本。")) return;
+// 新上传的这份文件里是不是已经自带 Word 修订（等于本系统导出的那份）。
+// 是 → 提交时请后端清掉系统里的修订记录，避免正文重复；
+// 否 → 保留，别把用户刚做的修订抹掉。
+// 顺带把「文件里已经有同样内容的批注」找出来：导出件回传时，系统里那一条
+// 和文件里那一条是同一个批注，留着就成了两份。
+async function pdPendingSelfReview() {
+  const out = { hasRev: false, dupCm: [] };
+  if (!PDFV.cur || !PDFV.pending) return out;
   try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "/commit", { method: "POST" });
+    const buf = await pdFetchBytes(PDFV.cur.id, "pending");
+    const model = await DOCX.load(buf);
+    const r = pdCountRevisions(model);
+    out.hasRev = (r.ins || 0) + (r.del || 0) > 0;
+    const fileCm = model && model.comments ? [...model.comments.values()] : [];
+    if (fileCm.length && (PDFV.docxComments || []).length) {
+      const norm = (s) => String(s || "").replace(/\s+/g, "").trim();
+      for (const c of PDFV.docxComments) {
+        const t = norm(c.text);
+        if (t && fileCm.some((f) => norm(f.text) === t)) out.dupCm.push(c.id);
+      }
+    }
+  } catch (e) { /* 判断不出来就按“不带修订”处理，宁可不清 */ }
+  return out;
+}
+
+// Word 项目：没有待确认的文件时，「保存」= 把当前这份文档（连同这边的批注和修订）
+// 存成一个新版本。以前这里直接 return，用户点了「保存」什么也不会发生，
+// 重开就以为「批注丢了」。
+// 注意：批注/修订本来就存在项目自己的记录里，不是存在 .docx 里，所以这里不重新
+// 生成文件、也不清记录——原样存一版即可，重开一定还在；要交给 WPS 的带修订文件走「导出」。
+async function pdSaveDocxAsVersion() {
+  if (!PDFV.cur || PDFV.readonly) return;
+  pdDocxSweepDom();
+  const dirty = Object.keys(PDFV.docxEdits || {}).length ||
+    Object.keys(PDFV.docxIns || {}).length ||
+    (PDFV.docxComments || []).length;
+  if (!dirty) {
+    // 批注/修订本来就是文件自带的话，没有必要再存一版一模一样的
+    let shown = 0;
+    try { shown = pdSideWordCollect().length; } catch (e) { shown = 0; }
+    pdToast(shown
+      ? "这份 Word 的批注和修订都在文件里，不用再保存"
+      : "这份 Word 还没有批注或修订要保存");
+    return;
+  }
+  const meta = (PDFV.files || []).find((f) => f.id === PDFV.cur.id) || {};
+  const nextV = Math.max(meta.current || 0, ...((meta.versions || []).map((v) => v.v)), 0) + 1;
+  if (!confirm("把当前的批注和修订保存为 v" + nextV + "？保存后成为当前版本。")) return;
+  await pdFlushDocxEdits();
+  pdSetLoading(true);
+  try {
+    const buf = PDFV.docxBuf || (await pdFetchBytes(PDFV.cur.id, PDFV.ver));
+    const name = (PDFV.cur.pdfName || "文档").replace(/\.pdf$/i, ".docx");
+    let r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "?name=" + encodeURIComponent(name), {
+      method: "POST",
+      headers: { "Content-Type": "application/pdf" },
+      body: buf,
+    });
+    let j = await r.json();
+    if (!j.success) { pdToast(j.message || "保存失败"); return; }
+    // 不带 clear：批注和修订留在这个项目里，重开还在
+    r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "/commit", { method: "POST" });
+    j = await r.json();
+    if (!j.success) { pdToast(j.message || "保存失败"); return; }
+    pdToast("已保存为 v" + j.data.current + "，批注和修订都保留着");
+    await pdLoadFiles();
+    await pdOpenDoc(PDFV.cur.id, PDFV.cur.name, false);
+  } catch (e) {
+    pdToast("保存失败：" + (e && e.message ? e.message : e));
+  } finally {
+    pdSetLoading(false);
+  }
+}
+
+async function pdCommitVersion() {
+  if (!PDFV.cur) return;
+  if (!PDFV.pending) {
+    if (PDFV.kind === "docx" && !PDFV.readonly) return pdSaveDocxAsVersion();
+    return;
+  }
+  if (!confirm("把待确认的内容保存为 v" + PDFV.pending.v + "？保存后成为当前版本。")) return;
+  // 先把自己这边的批注落盘，再提交：提交会清掉已经被写进新文件的修订记录，
+  // 顺序反了就会出现「刚加的批注被旧数据盖回去 / 修订整个没了」
+  await pdFlushDocxEdits();
+  try {
+    const rev = await pdPendingSelfReview();
+    if (rev.dupCm.length) {
+      // 文件里已经带着这些批注了，系统里那份去掉，右侧就不会出现两条一样的
+      PDFV.docxComments = (PDFV.docxComments || []).filter((c) => rev.dupCm.indexOf(c.id) < 0);
+      await pdFlushDocxEdits();
+    }
+    const url = API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "/commit" + (rev.hasRev ? "?clear=1" : "");
+    const r = await fetch(url, { method: "POST" });
     const j = await r.json();
     if (!j.success) { pdToast(j.message || "保存失败"); return; }
     pdToast("已保存为 v" + j.data.current);
@@ -1407,8 +1546,60 @@ async function pdRenderPage(n) {
 /** 本系统写的批注 + PDF 文件里自带的批注，界面上一视同仁地显示 */
 function pdAllAnnots() {
   const drop = PDFV.fileDrop || [];
-  const fa = (PDFV.fileAnnots || []).filter((a) => !a.fkey || drop.indexOf(a.fkey) < 0);
+  const fa = (PDFV.fileAnnots || []).filter(
+    (a) => !a.dupOfSystem && (!a.fkey || drop.indexOf(a.fkey) < 0)
+  );
   return [].concat(PDFV.annots || [], fa);
+}
+
+/* ---------------- 一条批注别显示两遍 ---------------- */
+
+/** 两个归一化矩形的重合度（交并比）。 */
+function pdRectIoU(a, b) {
+  if (!a || !b) return 0;
+  const ax2 = a.x + a.w, ay2 = a.y + a.h;
+  const bx2 = b.x + b.w, by2 = b.y + b.h;
+  const iw = Math.min(ax2, bx2) - Math.max(a.x, b.x);
+  const ih = Math.min(ay2, by2) - Math.max(a.y, b.y);
+  if (iw <= 0 || ih <= 0) return 0;
+  const inter = iw * ih;
+  const uni = a.w * a.h + b.w * b.h - inter;
+  return uni > 0 ? inter / uni : 0;
+}
+
+/** 文件自带的那条，和本系统某条是不是同一处、同一句话的批注。 */
+function pdLookSameAnnot(fa, sys) {
+  if (!fa || !sys || fa.page !== sys.page) return false;
+  const n1 = (fa.note || "").trim();
+  const n2 = (sys.note || "").trim();
+  if (!n1 || n1 !== n2) return false;
+  const fr = fa.rects || [];
+  const sr = sys.rects || [];
+  for (let i = 0; i < fr.length; i++) {
+    for (let j = 0; j < sr.length; j++) {
+      if (pdRectIoU(fr[i], sr[j]) >= 0.3) return true;
+    }
+  }
+  return false;
+}
+
+/** 本系统导出过的 PDF 里已经带着我们写进去的 /Highlight，再传回来时
+ *  文件批注和系统批注会是同一批 —— 只留系统那条（可改可删），
+ *  文件那条记进 fileDrop，导出时也不会重复写进 PDF。 */
+function pdMergeFileAnnotDup() {
+  const sys = PDFV.annots || [];
+  if (!sys.length || !(PDFV.fileAnnots || []).length) return;
+  let hit = 0;
+  PDFV.fileAnnots.forEach((fa) => {
+    if (fa.dupOfSystem || !fa.fkey) return;
+    if (!sys.some((s) => pdLookSameAnnot(fa, s))) return;
+    fa.dupOfSystem = true;
+    hit++;
+    if (PDFV.readonly) return;
+    PDFV.fileDrop = PDFV.fileDrop || [];
+    if (PDFV.fileDrop.indexOf(fa.fkey) < 0) PDFV.fileDrop.push(fa.fkey);
+  });
+  if (hit && !PDFV.readonly) pdScheduleSave();
 }
 
 /* 删除 PDF 文件里自带的批注：记进 fileDrop，界面隐藏，导出时从 /Annots 里摘掉 */
@@ -1495,6 +1686,7 @@ async function pdLoadPdfAnnots(n, page, viewport) {
     });
   });
   PDFV.fileAnnots = (PDFV.fileAnnots || []).filter((x) => x.page !== n).concat(out);
+  pdMergeFileAnnotDup();
   pdCountText();
 }
 
@@ -2020,7 +2212,8 @@ function pdRenderSideWord(keepDraft) {
   list.innerHTML = rows.map((x) => {
     const tag = x.kind === "cm" ? "批注" : x.kind === "del" ? "删除" : "插入";
     const cls = x.kind === "cm" ? "cm" : x.kind === "del" ? "del" : "ins";
-    x.el.dataset.side = "s" + x.i;
+    // 正文里找不到锚点（批注圈的字已经被删掉之类）也要照样列出来，不能整块崩掉
+    if (x.el) x.el.dataset.side = "s" + x.i;
     return `<div class="pd-item pd-item-k-${cls}" onclick="pdJumpSide(${x.i})">
       <div class="pd-item-hd">
         <span class="pd-tag ${cls}">${tag}</span>
@@ -2045,8 +2238,7 @@ function pdJumpSide(i) {
   }
   if (!it.el) return;
   it.el.scrollIntoView({ block: "center", behavior: "smooth" });
-  it.el.classList.add("dx-flash");
-  setTimeout(() => it.el.classList.remove("dx-flash"), 1600);
+  it.el.classList.add("dx-flash");  setTimeout(() => it.el.classList.remove("dx-flash"), 1600);
 }
 
 /* 选中文字 → 加一条批注（右侧出输入框） */

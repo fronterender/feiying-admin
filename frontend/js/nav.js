@@ -140,6 +140,7 @@ function switchSquare() {
   document.getElementById("content").classList.remove("log-mode");
   document.getElementById("content").classList.remove("authz-mode");
   document.getElementById("content").classList.remove("pdf-mode");
+  document.getElementById("content").classList.remove("ml-mode");
   navSetPath(null);
   view = "square";
   currentModule = null;
@@ -174,6 +175,7 @@ function openModule(key) {
   else if (key === "light") renderLight(m);
   else if (key === "liman") renderLiman(m);
   else if (key === "pdf") renderPdf(m);
+  else if (key === "mail") renderMail(m);
   else renderWork(m);
   navSetPath(key);
 }

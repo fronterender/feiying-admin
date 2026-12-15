@@ -1,0 +1,823 @@
+//! MD 邮箱：账号密码登录（IMAP 收件）+ SMTP 发信（lettre）。
+//!
+//! 数据落地：`.platform_data/mail/accounts.json`，走 secure_store 加密；
+//! 密码只在勾了「记住密码」时才写盘。
+//!
+//! 收发都现连一次 IMAP —— 不维护长连接，简单可靠，代价是每次操作多 1~2 秒。
+
+use crate::error::ApiResponse;
+use crate::modules::{ModuleContext, ModuleError, ModuleMeta, WorkModule};
+use async_trait::async_trait;
+use axum::extract::Query;
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn data_dir() -> PathBuf {
+    let p = crate::ws_relay::data_root()
+        .join(".platform_data")
+        .join("mail");
+    let _ = std::fs::create_dir_all(&p);
+    p
+}
+
+fn accounts_path() -> PathBuf {
+    data_dir().join("accounts.json")
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct Account {
+    pub id: String,
+    pub email: String,
+    #[serde(default)]
+    pub name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    /// true = 直连 TLS（993 / 465），false = 明文（内网自建服务器偶尔这么配）
+    #[serde(default)]
+    pub ssl: bool,
+    /// 收 / 发 各自的加密开关；缺省时跟随 ssl（老数据兼容）
+    #[serde(default)]
+    pub imap_ssl: Option<bool>,
+    #[serde(default)]
+    pub smtp_ssl: Option<bool>,
+    #[serde(default)]
+    pub remember: bool,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub updated: String,
+}
+
+/// 收件走不走 TLS
+fn imap_tls(a: &Account) -> bool {
+    a.imap_ssl.unwrap_or(a.ssl)
+}
+
+/// 发件走不走 TLS（465 直连 TLS，其它端口 STARTTLS）
+fn smtp_tls(a: &Account) -> bool {
+    a.smtp_ssl.unwrap_or(a.ssl)
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Store {
+    #[serde(default)]
+    active: String,
+    #[serde(default)]
+    accounts: Vec<Account>,
+}
+
+fn load_store() -> Store {
+    crate::secure_store::read_json(&accounts_path())
+        .and_then(|v| serde_json::from_value::<Store>(v).ok())
+        .unwrap_or_default()
+}
+
+fn save_store(s: &Store) -> bool {
+    match serde_json::to_string_pretty(s) {
+        Ok(t) => crate::secure_store::write_text(&accounts_path(), &t),
+        Err(_) => false,
+    }
+}
+
+fn active_account() -> Option<Account> {
+    let s = load_store();
+    s.accounts.iter().find(|a| a.id == s.active).cloned()
+}
+
+fn account_payload(a: &Account, active_id: &str) -> Value {
+    json!({
+        "id": a.id,
+        "email": a.email,
+        "name": a.name,
+        "imap_host": a.imap_host,
+        "imap_port": a.imap_port,
+        "smtp_host": a.smtp_host,
+        "smtp_port": a.smtp_port,
+        "ssl": a.ssl,
+        "imap_ssl": imap_tls(a),
+        "smtp_ssl": smtp_tls(a),
+        "remember": a.remember,
+        "has_password": !a.password.is_empty(),
+        "active": a.id == active_id,
+    })
+}
+
+fn now_id() -> String {
+    format!("{:x}", chrono::Utc::now().timestamp_millis())
+}
+
+fn guess_hosts(email: &str) -> (String, String) {
+    let domain = email.split('@').nth(1).unwrap_or("").trim().to_lowercase();
+    if domain.is_empty() {
+        return (String::new(), String::new());
+    }
+    (format!("imap.{domain}"), format!("smtp.{domain}"))
+}
+
+/* ---------------- IMAP ---------------- */
+
+/// TLS 和明文两种流包一层，`imap::Client<T>` 才能统一。
+enum Stream {
+    Tls(Box<native_tls::TlsStream<TcpStream>>),
+    Plain(TcpStream),
+}
+
+impl std::io::Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Tls(s) => s.read(buf),
+            Stream::Plain(s) => s.read(buf),
+        }
+    }
+}
+
+impl std::io::Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Stream::Tls(s) => s.write(buf),
+            Stream::Plain(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Stream::Tls(s) => s.flush(),
+            Stream::Plain(s) => s.flush(),
+        }
+    }
+}
+
+type ImapSess = imap::Session<Stream>;
+
+fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
+    if acc.imap_host.trim().is_empty() {
+        return Err("没填 IMAP 服务器".into());
+    }
+    let addr = format!("{}:{}", acc.imap_host, acc.imap_port);
+    let sock = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("解析服务器地址失败：{e}"))?
+        .next()
+        .ok_or_else(|| format!("服务器地址 {addr} 没有解析结果"))?;
+    let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(12))
+        .map_err(|e| format!("连不上 {}：{e}", acc.imap_host))?;
+    let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+
+    let mut client = if imap_tls(acc) {
+        let tls = native_tls::TlsConnector::builder()
+            .build()
+            .map_err(|e| format!("TLS 初始化失败：{e}"))?;
+        let stream = tls
+            .connect(&acc.imap_host, tcp)
+            .map_err(|e| format!("TLS 握手失败：{e}（服务器名 / 端口对不对？）"))?;
+        imap::Client::new(Stream::Tls(Box::new(stream)))
+    } else {
+        imap::Client::new(Stream::Plain(tcp))
+    };
+    client
+        .read_greeting()
+        .map_err(|e| format!("IMAP 服务器没应答：{e}"))?;
+    client
+        .login(&acc.email, pwd)
+        .map_err(|(e, _)| format!("账号或密码不对：{e}"))
+}
+
+/// RFC 2047 编码的主题 / 姓名，交给 mail-parser 解。
+fn decode_header(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut buf = b"Subject: ".to_vec();
+    buf.extend_from_slice(raw);
+    buf.extend_from_slice(b"\r\n\r\n");
+    let text = mail_parser::MessageParser::new()
+        .parse(buf.as_slice())
+        .and_then(|m| m.subject().map(|s| s.to_string()))
+        .unwrap_or_else(|| String::from_utf8_lossy(raw).to_string());
+    text.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+fn addr_text(name: Option<&[u8]>, mailbox: Option<&[u8]>, host: Option<&[u8]>) -> String {
+    let name = name.map(decode_header).unwrap_or_default();
+    let mailbox = mailbox
+        .map(|b| String::from_utf8_lossy(b).to_string())
+        .unwrap_or_default();
+    let host = host
+        .map(|b| String::from_utf8_lossy(b).to_string())
+        .unwrap_or_default();
+    let addr = if mailbox.is_empty() {
+        String::new()
+    } else if host.is_empty() {
+        mailbox
+    } else {
+        format!("{mailbox}@{host}")
+    };
+    if name.is_empty() {
+        addr
+    } else if addr.is_empty() {
+        name
+    } else {
+        format!("{name} <{addr}>")
+    }
+}
+
+fn imap_list(
+    acc: &Account,
+    pwd: &str,
+    folder: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Value, String> {
+    let mut s = imap_session(acc, pwd)?;
+    let mbox = s
+        .select(folder)
+        .map_err(|e| format!("打开文件夹 {folder} 失败：{e}"))?;
+    let mut uids: Vec<u32> = s
+        .uid_search(query)
+        .map_err(|e| format!("搜索失败：{e}"))?
+        .into_iter()
+        .collect();
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    uids.truncate(limit);
+
+    let total = mbox.exists;
+    if uids.is_empty() {
+        let _ = s.logout();
+        return Ok(json!({ "items": [], "total": total }));
+    }
+
+    let set = uids
+        .iter()
+        .map(|u| u.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let fetched = s
+        .uid_fetch(&set, "(ENVELOPE FLAGS RFC822.SIZE)")
+        .map_err(|e| format!("取信件信息失败：{e}"))?;
+
+    let mut items: Vec<Value> = Vec::new();
+    for f in fetched.iter() {
+        let uid = match f.uid {
+            Some(u) => u,
+            None => continue,
+        };
+        let env = f.envelope();
+        let subject = env
+            .and_then(|e| e.subject)
+            .map(decode_header)
+            .unwrap_or_else(|| "（无主题）".to_string());
+        let from = env
+            .and_then(|e| e.from.as_ref())
+            .and_then(|v| v.first())
+            .map(|a| addr_text(a.name, a.mailbox, a.host))
+            .unwrap_or_default();
+        let to = env
+            .and_then(|e| e.to.as_ref())
+            .map(|v| {
+                v.iter()
+                    .map(|a| addr_text(a.name, a.mailbox, a.host))
+                    .collect::<Vec<_>>()
+                    .join("，")
+            })
+            .unwrap_or_default();
+        let raw_date = env
+            .and_then(|e| e.date)
+            .map(|d| String::from_utf8_lossy(d).to_string())
+            .unwrap_or_default();
+        let seen = f
+            .flags()
+            .iter()
+            .any(|fl| matches!(fl, imap::types::Flag::Seen));
+        items.push(json!({
+            "uid": uid,
+            "subject": subject,
+            "from": from,
+            "to": to,
+            "date": raw_date,
+            "time": mail_time_text(&raw_date),
+            "seen": seen,
+            "size": f.size.unwrap_or(0),
+        }));
+    }
+    let _ = s.logout();
+    Ok(json!({ "items": items, "total": total }))
+}
+
+/// 把 IMAP 的 `Mon, 15 Dec 2026 16:35:00 +0800` 削成 `12-15 16:35`。
+fn mail_time_text(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Ok(d) = chrono::DateTime::parse_from_rfc2822(s) {
+        return d
+            .with_timezone(&chrono::Local)
+            .format("%m-%d %H:%M")
+            .to_string();
+    }
+    // 有些服务器给的是 `15-Dec-2026 16:35:00 +0800`
+    if let Ok(d) = chrono::NaiveDateTime::parse_from_str(s, "%d-%b-%Y %H:%M:%S %z") {
+        return d.format("%m-%d %H:%M").to_string();
+    }
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() >= 4 {
+        return format!("{} {}", parts[1], parts[3].chars().take(5).collect::<String>());
+    }
+    s.chars().take(24).collect()
+}
+
+/// 一个邮箱：`名字 <地址>`。
+fn mp_mailbox(m: &mail_parser::Mailbox<'_>) -> String {
+    let name = m.name().unwrap_or("");
+    let addr = m.address().unwrap_or("");
+    if name.is_empty() {
+        addr.to_string()
+    } else if addr.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} <{addr}>")
+    }
+}
+
+/// mail-parser 的地址项，可能是单邮箱，也可能是一个「组」。
+fn mp_addr(a: &mail_parser::Address<'_>) -> String {
+    match a {
+        mail_parser::Address::Mailbox(m) => mp_mailbox(m),
+        mail_parser::Address::Group(g) => g.name().unwrap_or("组").to_string(),
+    }
+}
+
+fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, String> {
+    let mut s = imap_session(acc, pwd)?;
+    s.select(folder)
+        .map_err(|e| format!("打开文件夹 {folder} 失败：{e}"))?;
+    let fetched = s
+        .uid_fetch(uid.to_string(), "(RFC822)")
+        .map_err(|e| format!("读取邮件失败：{e}"))?;
+    let raw = fetched
+        .iter()
+        .next()
+        .and_then(|f| f.body())
+        .ok_or_else(|| "服务器没返回这封信的内容".to_string())?
+        .to_vec();
+
+    // 读过了就打上 \Seen
+    let _ = s.uid_store(uid.to_string(), "+FLAGS (\\Seen)");
+    let _ = s.logout();
+
+    let msg = mail_parser::MessageParser::new()
+        .parse(raw.as_slice())
+        .ok_or_else(|| "这封信解析失败（格式不规范）".to_string())?;
+    let html = msg.body_html(0).map(|c| c.to_string()).unwrap_or_default();
+    let text = msg.body_text(0).map(|c| c.to_string()).unwrap_or_default();
+    let subject = msg.subject().unwrap_or("（无主题）").to_string();
+    let from = msg
+        .from()
+        .and_then(|f| f.first())
+        .map(|m| mp_mailbox(&m))
+        .unwrap_or_default();
+    let to = msg
+        .to()
+        .map(|list| list.iter().map(|a| mp_addr(&a)).collect::<Vec<_>>().join("，"))
+        .unwrap_or_default();
+    let date = msg
+        .date()
+        .map(|d| {
+            chrono::DateTime::from_timestamp(d.to_timestamp(), 0)
+                .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let attachments: Vec<Value> = msg
+        .attachments()
+        .map(|a| {
+            json!({
+                "name": a.attachment_name().unwrap_or("附件"),
+                "size": a.decoded_len(),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "uid": uid,
+        "subject": subject,
+        "from": from,
+        "to": to,
+        "date": date,
+        "html": html,
+        "text": text,
+        "attachments": attachments,
+    }))
+}
+
+/* ---------------- SMTP ---------------- */
+
+fn smtp_send(
+    acc: &Account,
+    pwd: &str,
+    to: &[String],
+    cc: &[String],
+    subject: &str,
+    body: &str,
+    html: bool,
+) -> Result<(), String> {
+    use lettre::message::header::ContentType;
+    use lettre::message::Mailbox;
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::{Message as MailMessage, SmtpTransport, Transport};
+
+    if acc.smtp_host.trim().is_empty() {
+        return Err("没填 SMTP 服务器".into());
+    }
+    if to.is_empty() {
+        return Err("收件人不能为空".into());
+    }
+    let from_addr: lettre::Address = acc
+        .email
+        .parse()
+        .map_err(|e| format!("发件地址不合法：{e}"))?;
+    let from_mbox = Mailbox::new(
+        if acc.name.trim().is_empty() {
+            None
+        } else {
+            Some(acc.name.clone())
+        },
+        from_addr,
+    );
+
+    let mut builder = MailMessage::builder()
+        .from(from_mbox)
+        .subject(subject.to_string());
+    for one in to {
+        builder = builder.to(parse_mbox(one)?);
+    }
+    for one in cc {
+        builder = builder.cc(parse_mbox(one)?);
+    }
+    let ctype = if html {
+        ContentType::TEXT_HTML
+    } else {
+        ContentType::TEXT_PLAIN
+    };
+    let mail = builder
+        .header(ctype)
+        .body(body.to_string())
+        .map_err(|e| format!("组信失败：{e}"))?;
+
+    let mailer = if !smtp_tls(acc) {
+        // 关掉 SSL：走明文端口（内网中继、本地调试常见 25）
+        SmtpTransport::builder_dangerous(&acc.smtp_host)
+            .port(acc.smtp_port)
+            .credentials(Credentials::new(acc.email.clone(), pwd.to_string()))
+            .build()
+    } else {
+        let base = if acc.smtp_port == 465 {
+            SmtpTransport::relay(&acc.smtp_host)
+        } else {
+            SmtpTransport::starttls_relay(&acc.smtp_host)
+        };
+        base.map_err(|e| format!("SMTP 初始化失败：{e}"))?
+            .port(acc.smtp_port)
+            .credentials(Credentials::new(acc.email.clone(), pwd.to_string()))
+            .build()
+    };
+    mailer
+        .send(&mail)
+        .map_err(|e| format!("发送失败：{e}"))?;
+    Ok(())
+}
+
+fn parse_mbox(one: &str) -> Result<lettre::message::Mailbox, String> {
+    use lettre::message::Mailbox;
+    let t = one.trim();
+    if t.is_empty() {
+        return Err("收件人里有空地址".into());
+    }
+    if let Ok(m) = t.parse::<Mailbox>() {
+        return Ok(m);
+    }
+    let addr: lettre::Address = t
+        .parse()
+        .map_err(|e| format!("收件地址不合法（{t}）：{e}"))?;
+    Ok(Mailbox::new(None, addr))
+}
+
+/* ---------------- HTTP 接口 ---------------- */
+
+pub async fn accounts() -> Json<ApiResponse<Value>> {
+    let s = load_store();
+    let list: Vec<Value> = s
+        .accounts
+        .iter()
+        .map(|a| account_payload(a, &s.active))
+        .collect();
+    ApiResponse::ok(json!({ "accounts": list, "active": s.active }))
+}
+
+pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let email = body["email"].as_str().unwrap_or("").trim().to_string();
+    let pwd = body["password"].as_str().unwrap_or("").to_string();
+    if email.is_empty() || !email.contains('@') {
+        return ApiResponse::fail("请填完整的邮箱地址");
+    }
+    if pwd.is_empty() {
+        return ApiResponse::fail("请填密码或授权码");
+    }
+    let (g_imap, g_smtp) = guess_hosts(&email);
+    let imap_host = body["imap_host"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(g_imap);
+    let smtp_host = body["smtp_host"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(g_smtp);
+    // 老字段 ssl 只用于兼容：没显式给就按两边的开关推
+    let ssl = body["ssl"].as_bool().unwrap_or_else(|| {
+        body["imap_ssl"].as_bool().unwrap_or(true) && body["smtp_ssl"].as_bool().unwrap_or(true)
+    });
+    // 收 / 发 各管各的加密方式；没传就跟随 ssl
+    let imap_ssl = body["imap_ssl"].as_bool().unwrap_or(ssl);
+    let smtp_ssl = body["smtp_ssl"].as_bool().unwrap_or(ssl);
+    let imap_port = body["imap_port"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .unwrap_or(if imap_ssl { 993 } else { 143 }) as u16;
+    let smtp_port = body["smtp_port"]
+        .as_u64()
+        .filter(|v| *v > 0)
+        .unwrap_or(if smtp_ssl { 465 } else { 25 }) as u16;
+    let remember = body["remember"].as_bool().unwrap_or(true);
+    let name = body["name"].as_str().unwrap_or("").trim().to_string();
+
+    let probe = Account {
+        id: String::new(),
+        email: email.clone(),
+        name: name.clone(),
+        imap_host: imap_host.clone(),
+        imap_port,
+        smtp_host: smtp_host.clone(),
+        smtp_port,
+        ssl,
+        imap_ssl: Some(imap_ssl),
+        smtp_ssl: Some(smtp_ssl),
+        remember,
+        password: pwd.clone(),
+        updated: String::new(),
+    };
+    let pwd2 = pwd.clone();
+    let check = tokio::task::spawn_blocking(move || {
+        let mut s = imap_session(&probe, &pwd2)?;
+        let _ = s.logout();
+        Ok::<(), String>(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("校验线程异常：{e}")));
+    if let Err(e) = check {
+        return ApiResponse::fail(e);
+    }
+
+    let mut store = load_store();
+    let id = match store.accounts.iter().find(|a| a.email == email) {
+        Some(a) => a.id.clone(),
+        None => now_id(),
+    };
+    let acc = Account {
+        id: id.clone(),
+        email: email.clone(),
+        name,
+        imap_host,
+        imap_port,
+        smtp_host,
+        smtp_port,
+        ssl,
+        imap_ssl: Some(imap_ssl),
+        smtp_ssl: Some(smtp_ssl),
+        remember,
+        password: if remember { pwd } else { String::new() },
+        updated: chrono::Local::now().to_rfc3339(),
+    };
+    store.accounts.retain(|a| a.id != id);
+    store.accounts.push(acc.clone());
+    store.active = id;
+    if !save_store(&store) {
+        return ApiResponse::fail("登录成功，但账号没存下来（数据目录不可写？）");
+    }
+    ApiResponse::ok(json!({ "account": account_payload(&acc, &store.active) }))
+}
+
+pub async fn logout() -> Json<ApiResponse<Value>> {
+    let mut s = load_store();
+    // 只看不留：清掉记住的密码，账号本身保留，下次直接填密码即可
+    if let Some(a) = s.accounts.iter_mut().find(|a| a.id == s.active) {
+        a.password.clear();
+        a.remember = false;
+    }
+    let _ = save_store(&s);
+    ApiResponse::ok(json!({ "ok": true }))
+}
+
+pub async fn remove(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    if id.is_empty() {
+        return ApiResponse::fail("缺少账号 id");
+    }
+    let mut s = load_store();
+    s.accounts.retain(|a| a.id != id);
+    if s.active == id {
+        s.active = String::new();
+    }
+    if !save_store(&s) {
+        return ApiResponse::fail("删除失败：数据目录不可写");
+    }
+    ApiResponse::ok(json!({ "ok": true }))
+}
+
+pub async fn activate(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let id = body["id"].as_str().unwrap_or("").to_string();
+    let mut s = load_store();
+    if !s.accounts.iter().any(|a| a.id == id) {
+        return ApiResponse::fail("没有这个账号");
+    }
+    s.active = id;
+    let _ = save_store(&s);
+    ApiResponse::ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+pub struct ListQ {
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
+    let Some(acc) = active_account() else {
+        return ApiResponse::fail("先登录邮箱");
+    };
+    if acc.password.is_empty() {
+        return ApiResponse::fail("密码没保存，请重新登录");
+    }
+    let folder = q
+        .folder
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| "INBOX".to_string());
+    let limit = q.limit.unwrap_or(30).clamp(1, 200);
+    let kw = q.q.unwrap_or_default().trim().to_string();
+    let query = if kw.is_empty() {
+        "ALL".to_string()
+    } else {
+        format!("TEXT \"{}\"", kw.replace('"', " "))
+    };
+    let pwd = acc.password.clone();
+    let r = tokio::task::spawn_blocking(move || imap_list(&acc, &pwd, &folder, &query, limit))
+        .await
+        .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
+    match r {
+        Ok(v) => ApiResponse::ok(v),
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ReadQ {
+    uid: u32,
+    #[serde(default)]
+    folder: Option<String>,
+}
+
+pub async fn read(Query(q): Query<ReadQ>) -> Json<ApiResponse<Value>> {
+    let Some(acc) = active_account() else {
+        return ApiResponse::fail("先登录邮箱");
+    };
+    if acc.password.is_empty() {
+        return ApiResponse::fail("密码没保存，请重新登录");
+    }
+    let folder = q
+        .folder
+        .filter(|f| !f.trim().is_empty())
+        .unwrap_or_else(|| "INBOX".to_string());
+    let pwd = acc.password.clone();
+    let uid = q.uid;
+    let r = tokio::task::spawn_blocking(move || imap_read(&acc, &pwd, &folder, uid))
+        .await
+        .unwrap_or_else(|e| Err(format!("读信线程异常：{e}")));
+    match r {
+        Ok(v) => ApiResponse::ok(v),
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
+pub async fn send(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let Some(acc) = active_account() else {
+        return ApiResponse::fail("先登录邮箱");
+    };
+    if acc.password.is_empty() {
+        return ApiResponse::fail("密码没保存，请重新登录");
+    }
+    let subject = body["subject"].as_str().unwrap_or("").trim().to_string();
+    let text = body["body"].as_str().unwrap_or("").to_string();
+    if text.trim().is_empty() {
+        return ApiResponse::fail("正文是空的");
+    }
+    let split = |v: Option<&Value>| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |s: &str| {
+            for t in s.split([',', ';', '，', '；', '\n']) {
+                let t = t.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+        };
+        match v {
+            Some(Value::String(s)) => push(s),
+            Some(Value::Array(a)) => {
+                for it in a {
+                    if let Some(s) = it.as_str() {
+                        push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    };
+    let to = split(body.get("to"));
+    let cc = split(body.get("cc"));
+    if to.is_empty() {
+        return ApiResponse::fail("收件人不能为空");
+    }
+    let html = body["html"].as_bool().unwrap_or(false);
+    let subject = if subject.is_empty() {
+        "（无主题）".to_string()
+    } else {
+        subject
+    };
+    let pwd = acc.password.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        smtp_send(&acc, &pwd, &to, &cc, &subject, &text, html)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("发信线程异常：{e}")));
+    match r {
+        Ok(_) => ApiResponse::ok(json!({ "ok": true })),
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
+/* ---------------- 模块元数据 ---------------- */
+
+pub struct MailModule;
+
+impl MailModule {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[async_trait]
+impl WorkModule for MailModule {
+    fn meta(&self) -> ModuleMeta {
+        ModuleMeta {
+            key: "mail".into(),
+            title: "MD 邮箱".into(),
+            description: "用邮箱账号密码登录，直接在系统里收发信：收件箱按关键字搜、点开读全文、\
+                          写完就发。IMAP 收、SMTP 发的服务器地址和端口登录时自己填，收件发件各管\
+                          各的加密方式。账号密码只存在本机。"
+                .into(),
+            icon: "mail".into(),
+            version: "0.1.0".into(),
+            inputs: vec![],
+            has_demo: false,
+            subtitle: Some("MD Mail".into()),
+            category: Some("沟通协作".into()),
+            icon_bg: Some("cyan".into()),
+            meta_left: Some("本地保存账号，密码可选记住".into()),
+            meta_right: None,
+            status_dot: Some(true),
+        }
+    }
+
+    async fn run(
+        &self,
+        _input: Value,
+        _ctx: &ModuleContext,
+    ) -> Result<Value, ModuleError> {
+        Err(ModuleError::InvalidInput(
+            "邮箱模块走专属界面，不走通用表单".into(),
+        ))
+    }
+}

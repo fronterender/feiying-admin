@@ -127,7 +127,7 @@ async fn main() {
     if !explicit_root {
         migrate_to_data_root();
     }
-    let state = AppState::new(AppConfig::default());
+    let state = AppState::new(AppConfig::load());
 
     // 监听地址：默认所有服务都绑 0.0.0.0，局域网 / 其他机器可直接访问；
     // 只想本机使用时设 PLATFORM_HOST=127.0.0.1
