@@ -277,7 +277,7 @@ function lmDiagText(d, kind) {
   const L = [];
   const t = new Date();
   const p2 = (n) => String(n).padStart(2, "0");
-  L.push(`=== 理文${kind || ""}诊断 v4.57 ===`);
+  L.push(`=== 理文${kind || ""}诊断 v4.58 ===`);
   L.push(
     `时间: ${t.getFullYear()}-${p2(t.getMonth() + 1)}-${p2(t.getDate())} ` +
       `${p2(t.getHours())}:${p2(t.getMinutes())}:${p2(t.getSeconds())}`
@@ -294,6 +294,14 @@ function lmDiagText(d, kind) {
         ` pwdVia=${dr.pwdVia || ""} org=${dr.org || ""} orgPicked=${dr.orgPicked} method=${dr.method || ""}`
     );
   }
+  const st = Array.isArray(d.steps) ? d.steps : [];
+  const pwStep = st.find((x) => x && (x.pwCount !== undefined || x.pw));
+  if (pwStep) {
+    const pc = pwStep.pwCount !== undefined ? pwStep.pwCount : (pwStep.pw && pwStep.pw.count);
+    const pv = pwStep.pwVisible !== undefined ? pwStep.pwVisible : (pwStep.pw && pwStep.pw.visible);
+    if (pc !== undefined) L.push(`密码框: 共 ${pc} 个，可见 ${pv === undefined ? "?" : pv} 个`);
+  }
+  if (Array.isArray(d.pageHint) && d.pageHint.length) L.push(`页面提示: ${d.pageHint.join(" / ")}`);
   if (Array.isArray(d.pageErrors) && d.pageErrors.length) L.push(`页面报错: ${d.pageErrors.join(" / ")}`);
   if (d.btn && d.btn.text) {
     L.push(`登录按钮: <${String(d.btn.tag || "").toLowerCase()}> "${d.btn.text}"` +
@@ -327,10 +335,13 @@ function lmDiagText(d, kind) {
     L.push("--- 步骤 ---");
     steps.forEach((s, i) => {
       const kv = [];
-      ["url", "title", "submitUrl", "status", "via", "reason", "account", "pwdLen", "org", "orgPicked",
+      ["url", "title", "submitUrl", "status", "via", "reason", "account", "pwdLen", "pwdVia", "pwCount",
+       "pwVisible", "ready", "state", "hint", "pw", "org", "orgPicked",
        "method", "menuState", "frameUrl", "rows", "kind", "message", "browser", "clicked"].forEach((k) => {
         const v = s[k];
-        if (v !== undefined && v !== null && v !== "") kv.push(`${k}=${v}`);
+        if (v === undefined || v === null || v === "") return;
+        const txt = typeof v === "object" ? JSON.stringify(v) : v;
+        kv.push(`${k}=${txt}`);
       });
       L.push(`${i + 1}. ${s.step || ""} ok=${s.ok === undefined ? "-" : s.ok} ms=${s.ms === undefined ? "" : s.ms} ${kv.join(" ")}`.trim());
     });

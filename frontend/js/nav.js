@@ -110,6 +110,7 @@ const NAV_PAGE_ALIAS = {
   log: "logs",
   light: "light",
   liman: "liman",
+  pdf: "pdf",
   tools: "tools",
   credentials: "credentials",
 };
@@ -138,6 +139,7 @@ function switchSquare() {
   document.getElementById("content").classList.remove("audit-mode");
   document.getElementById("content").classList.remove("log-mode");
   document.getElementById("content").classList.remove("authz-mode");
+  document.getElementById("content").classList.remove("pdf-mode");
   navSetPath(null);
   view = "square";
   currentModule = null;
@@ -155,6 +157,7 @@ function openModule(key) {
   currentModule = key;
   document.getElementById("content").classList.remove("log-mode");
   document.getElementById("content").classList.remove("authz-mode");
+  document.getElementById("content").classList.remove("pdf-mode");
   renderSideNav();
   renderTopModule(m);
   if (key === "audit_app") renderAudit(m);
@@ -170,6 +173,7 @@ function openModule(key) {
   else if (key === "log") renderLogs(m);
   else if (key === "light") renderLight(m);
   else if (key === "liman") renderLiman(m);
+  else if (key === "pdf") renderPdf(m);
   else renderWork(m);
   navSetPath(key);
 }

@@ -40,6 +40,7 @@ impl Default for AppConfig {
                 "ai_usage".to_string(),
                 "light".to_string(),
                 "liman".to_string(),
+                "pdf".to_string(),
             ],
             ai: AiConfig::default(),
         }

@@ -391,7 +391,8 @@ fn js_str(s: &str) -> String {
 /// 以前只认「IT服务支持」会误判成“账号密码错”）。登录页还残留密码框才算失败。
 const HOME_JS: &str = r#"(() => {
   const href = location.href || '';
-  const pw = document.querySelector('input[type=password]');
+  const PWS = [...document.querySelectorAll('input[type=password]')];
+  const pw = PWS.find(i => i.offsetParent !== null) || PWS[0] || null;
   const txt = (document.body && document.body.innerText) || '';
   const menu = /基础服务支持|IT服务支持|工单|提单/.test(txt);
   const frame = [...document.querySelectorAll('iframe')]
@@ -427,7 +428,8 @@ const PAGE_ERR_JS: &str = r#"(() => {
 /// 密码框和登录按钮都可见、文档加载完成。比只看 readyState 靠谱得多。
 const LOGIN_READY_JS: &str = r#"(() => {
   const vis = (el) => !!(el && el.offsetParent !== null);
-  const pw = document.querySelector('input[type=password]');
+  const PWS = [...document.querySelectorAll('input[type=password]')];
+  const pw = PWS.find(i => i.offsetParent !== null) || PWS[0] || null;
   if (document.readyState !== 'complete') return '';
   if (!vis(pw)) return '';
   const txt = ((document.body && document.body.innerText) || '');
@@ -442,7 +444,8 @@ const LOGIN_READY_JS: &str = r#"(() => {
 const LOGIN_SUBMIT_JS: &str = r#"(() => {
   const vis = (el) => !!(el && el.offsetParent !== null);
   const T = (el) => ((el && (el.innerText || el.value || el.textContent)) || '').replace(/\s+/g, '');
-  const pw = document.querySelector('input[type=password]');
+  const PWS = [...document.querySelectorAll('input[type=password]')];
+  const pw = PWS.find(i => i.offsetParent !== null) || PWS[0] || null;
   const out = { ok: false, pwdLen: pw ? (pw.value || '').length : -1 };
   if (pw && out.pwdLen <= 0) { out.reason = '密码框是空的，密码没输入进去'; return out; }
   const form = (pw && (pw.form || pw.closest('form'))) || null;
@@ -476,7 +479,8 @@ const LOGIN_SUBMIT_JS: &str = r#"(() => {
 
 /// 密码框里到底有几个字符（用于确认键盘输入真的落进去了）。
 const PWD_LEN_JS: &str = r#"(() => {
-  const p = document.querySelector('input[type=password]');
+  const all = [...document.querySelectorAll('input[type=password]')];
+  const p = all.find(i => i.offsetParent !== null) || all[0] || null;
   return p ? (p.value || '').length : -1;
 })()"#;
 
@@ -551,8 +555,12 @@ fn build_login_prep_js(account: &str, org: &str) -> String {
     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
   }};
 
-  const pw = document.querySelector('input[type=password]');
+  const PWS = [...document.querySelectorAll('input[type=password]')];
+  const pw = PWS.find(i => i.offsetParent !== null) || PWS[0] || null;
   if (!pw) {{ out.reason = '页面上没有密码框（可能还没跳到登录页）'; return out; }}
+  out.pwCount = PWS.length;
+  out.pwVisible = (pw.offsetParent !== null);
+  if (!out.pwVisible) note('密码框不可见（共 ' + PWS.length + ' 个），可能填到了隐藏框');
 
   const inputs = [...document.querySelectorAll('input')].filter(vis);
   const orgBox = inputs.find(i => /组织|公司|org|company/i.test(
@@ -643,6 +651,12 @@ fn build_login_prep_js(account: &str, org: &str) -> String {
   }} catch (e) {{}}
   out.pwdFocus = (document.activeElement === pw);
   if (!out.pwdFocus) note('密码框没拿到焦点');
+  try {{
+    const r = pw.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {{
+      out.pwRect = {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+    }}
+  }} catch (e) {{}}
 
   // 验证码：无头方式过不去，必须明确写出来
   const cap = [...document.querySelectorAll('input')].some(i =>
@@ -682,6 +696,55 @@ fn build_login_prep_js(account: &str, org: &str) -> String {
 /// 只登录、不查单：登录成功后顺手点进「IT服务支持 → 基础服务支持」，
 /// 把页面内容抓回来（标题、地址、菜单、正文、iframe、输入框、截图）。
 /// 给「开始登录」按钮做调试用 —— 用户要能看见系统里到底拿到了什么。
+/// 页面自己的校验提示（点登录后不通过时，往往只在前端弹一句，不发请求）。
+const PAGE_HINT_JS: &str = r#"(() => {
+  const t = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
+  const hits = [];
+  ['密码不能为空', '请输入密码', '密码错误', '账号不能为空', '请输入账号', '验证码不能为空', '请输入验证码']
+    .forEach(k => { if (t.indexOf(k) >= 0) hits.push(k); });
+  return hits;
+})()"#;
+
+async fn read_pwd_len(cdp: &mut Cdp) -> i64 {
+    cdp.eval(PWD_LEN_JS)
+        .await
+        .ok()
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-1)
+}
+
+/// 清空密码框（只动可见的那个）并重新聚焦。
+async fn clear_pwd(cdp: &mut Cdp) -> Result<(), String> {
+    let js = r#"(() => {
+  const all = [...document.querySelectorAll('input[type=password]')];
+  const p = all.find(i => i.offsetParent !== null) || all[0];
+  if (!p) return -1;
+  const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(p), 'value');
+  if (d && d.set) d.set.call(p, ''); else p.value = '';
+  p.dispatchEvent(new Event('input', { bubbles: true }));
+  p.focus();
+  return 0;
+})()"#;
+    cdp.eval(js).await?;
+    Ok(())
+}
+
+/// 逐字符真实按键。比 insertText 更“像人”：会产出 keydown/keyup，
+/// 只监听键盘事件的自研校验也能吃到。
+async fn type_text(cdp: &mut Cdp, text: &str) -> Result<(), String> {
+    for ch in text.chars() {
+        let one = ch.to_string();
+        cdp.call(
+            "Input.dispatchKeyEvent",
+            json!({ "type": "keyDown", "text": one, "unmodifiedText": one }),
+        )
+        .await?;
+        cdp.call("Input.dispatchKeyEvent", json!({ "type": "keyUp" }))
+            .await?;
+    }
+    Ok(())
+}
+
 /// 补一次真实鼠标点击：有些框架只认真实指针事件，JS 的 `.click()` 会被忽略。
 async fn click_point(cdp: &mut Cdp, x: f64, y: f64) -> Result<(), String> {
     cdp.call(
@@ -725,11 +788,22 @@ async fn open_login_page(
     }
     // 框架到齐后再等一拍：首屏接口、动画、事件绑定都可能还没完
     tokio::time::sleep(Duration::from_millis(1500)).await;
+    let pw = cdp
+            .eval(
+                r#"(() => {
+  const all = [...document.querySelectorAll('input[type=password]')];
+  const vis = all.filter(i => i.offsetParent !== null);
+  return { count: all.length, visible: vis.length };
+})()"#,
+            )
+            .await
+            .unwrap_or(Value::Null);
     steps.push(json!({
         "step": "打开登录页",
         "url": cdp.eval("location.href").await.unwrap_or(Value::Null),
         "title": cdp.eval("document.title").await.unwrap_or(Value::Null),
         "ready": ready,
+        "pw": pw,
         "ms": t0.elapsed().as_millis() as u64,
     }));
     Ok(())
@@ -766,25 +840,34 @@ async fn perform_login(
         }));
     }
 
-    // 密码：优先 CDP 真实键盘输入（受控组件最稳），长度不对再退回原生 setter
-    let mut pwd_via = "keyboard";
-    if prep.get("pwdFocus").and_then(|x| x.as_bool()).unwrap_or(false) {
-        let _ = cdp
-            .call("Input.insertText", json!({ "text": password }))
-            .await;
-    } else {
-        pwd_via = "focus-lost";
+    // 先真实点一下密码框拿到焦点（页面里可能有隐藏的密码框，JS focus 不一定抢得到）
+    if let Some(rect) = prep.get("pwRect") {
+        let (x, y) = (
+            rect.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            rect.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        );
+        if x > 0.0 && y > 0.0 {
+            let _ = click_point(cdp, x, y).await;
+        }
     }
-    let mut pwd_len = cdp
-        .eval(PWD_LEN_JS)
-        .await
-        .ok()
-        .and_then(|v| v.as_i64())
-        .unwrap_or(-1);
+
+    // 密码：insertText → 逐字符按键 → 原生 setter，三档兜底
+    let _ = cdp
+        .call("Input.insertText", json!({ "text": password }))
+        .await;
+    let mut pwd_via = "keyboard";
+    let mut pwd_len = read_pwd_len(cdp).await;
+    if pwd_len != want_len {
+        let _ = clear_pwd(cdp).await;
+        let _ = type_text(cdp, password).await;
+        pwd_len = read_pwd_len(cdp).await;
+        pwd_via = "keys";
+    }
     if pwd_len != want_len {
         let js = format!(
             r#"(() => {{
-  const p = document.querySelector('input[type=password]');
+  const all = [...document.querySelectorAll('input[type=password]')];
+  const p = all.find(i => i.offsetParent !== null) || all[0];
   if (!p) return -1;
   const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(p), 'value');
   if (d && d.set) d.set.call(p, {pwd}); else p.value = {pwd};
@@ -813,6 +896,8 @@ async fn perform_login(
         "account": draft.get("account").cloned().unwrap_or(Value::Null),
         "pwdLen": pwd_len,
         "pwdVia": pwd_via,
+        "pwCount": prep.get("pwCount").cloned().unwrap_or(Value::Null),
+        "pwVisible": prep.get("pwVisible").cloned().unwrap_or(Value::Null),
         "org": draft.get("org").cloned().unwrap_or(Value::Null),
         "orgPicked": draft.get("orgPicked").cloned().unwrap_or(Value::Null),
         "method": draft.get("method").cloned().unwrap_or(Value::Null),
@@ -836,7 +921,6 @@ async fn perform_login(
         }));
     }
 
-    // 点完等 2 秒：还停在登录页就补一次真实鼠标点击
     tokio::time::sleep(Duration::from_millis(2000)).await;
     let mut state = cdp
         .eval(HOME_JS)
@@ -844,6 +928,51 @@ async fn perform_login(
         .ok()
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .unwrap_or_default();
+    let mut hints = cdp.eval(PAGE_HINT_JS).await.unwrap_or(Value::Null);
+
+    // 页面自己喊「密码不能为空」= 密码没进模型，清空重敲再提交一次
+    let pwd_empty = hints
+        .as_array()
+        .map(|a| a.iter().any(|v| v.as_str().unwrap_or("").contains("密码")))
+        .unwrap_or(false);
+    if state != "home" && pwd_empty {
+        let _ = clear_pwd(cdp).await;
+        if let Some(rect) = prep.get("pwRect") {
+            let (x, y) = (
+                rect.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                rect.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            );
+            if x > 0.0 && y > 0.0 {
+                let _ = click_point(cdp, x, y).await;
+            }
+        }
+        let _ = type_text(cdp, password).await;
+        let len2 = read_pwd_len(cdp).await;
+        let _ = cdp.eval(LOGIN_SUBMIT_JS).await;
+        steps.push(json!({
+            "step": "页面判密码为空，重敲密码并再提交",
+            "ok": len2 == want_len,
+            "pwdLen": len2,
+            "hint": hints.clone(),
+            "ms": t0.elapsed().as_millis() as u64,
+        }));
+        pwd_len = len2;
+        pwd_via = "keys-retry";
+        if let Some(obj) = draft.as_object_mut() {
+            obj.insert("pwdLen".into(), json!(pwd_len));
+            obj.insert("pwdVia".into(), json!(pwd_via));
+        }
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        state = cdp
+            .eval(HOME_JS)
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        hints = cdp.eval(PAGE_HINT_JS).await.unwrap_or(Value::Null);
+    }
+
+    // 还停在登录页：补一次真实鼠标点击按钮
     if state != "home" {
         if let (Some(x), Some(y)) = (
             btn.get("x").and_then(|v| v.as_f64()),
@@ -878,6 +1007,7 @@ async fn perform_login(
         "step": "登录结果",
         "ok": login_ok,
         "state": state,
+        "hint": hints.clone(),
         "url": cdp.eval("location.href").await.unwrap_or(Value::Null),
         "ms": t0.elapsed().as_millis() as u64,
     }));
@@ -895,11 +1025,13 @@ async fn perform_login(
         "draft": draft,
         "netLog": net,
         "pageErrors": page_errors,
+        "pageHint": hints,
         "captcha": prep.get("captcha").cloned().unwrap_or(Value::Null),
         "notes": prep.get("notes").cloned().unwrap_or(Value::Null),
         "btn": btn,
     }))
 }
+
 
 
 pub async fn login_probe(
@@ -938,26 +1070,35 @@ pub async fn login_probe(
         let state = lg.get("state").and_then(|x| x.as_str()).unwrap_or("");
         let shot = cdp.screenshot().await;
         let snap = cdp.eval(SNAP_TOP_JS).await.unwrap_or(Value::Null);
-        let msg = if lg.get("stage").and_then(|x| x.as_str()) == Some("login-form") {
+        let page_hint = lg.get("pageHint").cloned().unwrap_or(Value::Null);
+        let hint_txt = page_hint
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("、"))
+            .unwrap_or_default();
+        let msg: String = if lg.get("stage").and_then(|x| x.as_str()) == Some("login-form") {
             lg.get("message")
                 .and_then(|x| x.as_str())
                 .unwrap_or("登录表单没提交成功")
+                .to_string()
         } else if state == "login" {
             if !org_picked {
-                "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」"
+                "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」".to_string()
             } else if lg.get("captcha").and_then(|x| x.as_bool()).unwrap_or(false) {
-                "登录没通过：登录页有验证码，无头方式过不去"
+                "登录没通过：登录页有验证码，无头方式过不去".to_string()
+            } else if !hint_txt.is_empty() {
+                format!("登录没通过：页面提示「{hint_txt}」")
             } else {
-                "账号或密码没通过，页面还停在登录页"
+                "账号或密码没通过，页面还停在登录页".to_string()
             }
         } else {
-            "登录后没看到系统首页"
+            "登录后没看到系统首页".to_string()
         };
         return Ok(json!({
             "ok": false, "engine": "browser",
             "stage": lg.get("stage").cloned().unwrap_or(json!("login")),
             "message": msg,
             "state": lg.get("state").cloned().unwrap_or(Value::Null),
+            "pageHint": lg.get("pageHint").cloned().unwrap_or(Value::Null),
             "pageErrors": lg.get("pageErrors").cloned().unwrap_or(Value::Null),
             "netLog": lg.get("netLog").cloned().unwrap_or(Value::Null),
             "btn": lg.get("btn").cloned().unwrap_or(Value::Null),
@@ -1133,26 +1274,35 @@ pub async fn run(
         .unwrap_or(true);
     if !login_ok {
         let state = lg.get("state").and_then(|x| x.as_str()).unwrap_or("");
-        let msg = if lg.get("stage").and_then(|x| x.as_str()) == Some("login-form") {
+        let page_hint = lg.get("pageHint").cloned().unwrap_or(Value::Null);
+        let hint_txt = page_hint
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("、"))
+            .unwrap_or_default();
+        let msg: String = if lg.get("stage").and_then(|x| x.as_str()) == Some("login-form") {
             lg.get("message")
                 .and_then(|x| x.as_str())
                 .unwrap_or("登录表单没提交成功")
+                .to_string()
         } else if state == "login" {
             if !org_picked {
-                "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」"
+                "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」".to_string()
             } else if lg.get("captcha").and_then(|x| x.as_bool()).unwrap_or(false) {
-                "登录没通过：登录页有验证码，无头方式过不去"
+                "登录没通过：登录页有验证码，无头方式过不去".to_string()
+            } else if !hint_txt.is_empty() {
+                format!("登录没通过：页面提示「{hint_txt}」")
             } else {
-                "账号或密码没通过，页面还停在登录页"
+                "账号或密码没通过，页面还停在登录页".to_string()
             }
         } else {
-            "登录后没看到系统首页"
+            "登录后没看到系统首页".to_string()
         };
         return Ok(json!({
             "ok": false, "engine": "browser",
             "stage": lg.get("stage").cloned().unwrap_or(json!("login")),
             "message": msg,
             "state": lg.get("state").cloned().unwrap_or(Value::Null),
+            "pageHint": lg.get("pageHint").cloned().unwrap_or(Value::Null),
             "pageErrors": lg.get("pageErrors").cloned().unwrap_or(Value::Null),
             "netLog": lg.get("netLog").cloned().unwrap_or(Value::Null),
             "btn": lg.get("btn").cloned().unwrap_or(Value::Null),

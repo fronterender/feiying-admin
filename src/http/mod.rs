@@ -87,6 +87,7 @@ pub fn router(state: AppState) -> Router {
     let api = blessing_routes(api);
     let api = light_routes(api);
     let api = liman_routes(api);
+    let api = pdf_routes(api);
     let api = api.with_state(state);
 
     // 前后端分离：允许本机任意来源（独立端口 / file://）直接调用接口。
@@ -209,6 +210,59 @@ fn liman_routes(r: Router<AppState>) -> Router<AppState> {
 
 #[cfg(not(feature = "liman"))]
 fn liman_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+
+#[cfg(feature = "pdf")]
+fn pdf_routes(r: Router<AppState>) -> Router<AppState> {
+    use axum::extract::DefaultBodyLimit;
+    r.route(
+        "/api/modules/pdf/upload",
+        post(crate::modules::pdf::upload),
+    )
+    .route("/api/modules/pdf/files", get(crate::modules::pdf::files))
+    .route(
+        "/api/modules/pdf/project",
+        post(crate::modules::pdf::create_project),
+    )
+    .route(
+        "/api/modules/pdf/project/:id",
+        axum::routing::put(crate::modules::pdf::rename_project),
+    )
+    .route(
+        "/api/modules/pdf/doc/:id/file",
+        post(crate::modules::pdf::upload_into),
+    )
+    .route(
+        "/api/modules/pdf/file/:id",
+        get(crate::modules::pdf::download).delete(crate::modules::pdf::remove),
+    )
+    .route(
+        "/api/modules/pdf/annots/:id",
+        get(crate::modules::pdf::get_annots).put(crate::modules::pdf::put_annots),
+    )
+    .route(
+        "/api/modules/pdf/export/:id",
+        get(crate::modules::pdf::export_annotated),
+    )
+    .route(
+        "/api/modules/pdf/docx-edit/:id",
+        get(crate::modules::pdf::get_docx_edit).put(crate::modules::pdf::put_docx_edit),
+    )
+    .route(
+        "/api/modules/pdf/version/:id",
+        post(crate::modules::pdf::upload_version)
+            .delete(crate::modules::pdf::discard_version),
+    )
+    .route(
+        "/api/modules/pdf/version/:id/commit",
+        post(crate::modules::pdf::commit_version),
+    )
+    .layer(DefaultBodyLimit::max(200 * 1024 * 1024))
+}
+
+#[cfg(not(feature = "pdf"))]
+fn pdf_routes(r: Router<AppState>) -> Router<AppState> {
     r
 }
 

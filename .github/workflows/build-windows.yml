@@ -16,6 +16,7 @@ name: Build Windows EXE
 #      ai_usage    AI 用量
 #      logs        日志检索
 #      stubs       占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
+#      pdf         PDF 批注
 #      all         全量（上面七个）
 #
 #  ★ SINGLE_FILE：true = 前端编进 exe，产物只有一个 platform.exe
@@ -36,7 +37,7 @@ on:
 
 env:
   # ★★★ 改这一行就行 ★★★
-  MODULE: liman
+  MODULE: pdf
   # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用（默认）
   #   改成 false 则出「platform.exe + frontend\」两件套，改前端不用重编
   SINGLE_FILE: true

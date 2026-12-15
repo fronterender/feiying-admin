@@ -14,6 +14,7 @@
 # 可用模块名（也等于 Cargo feature 名）：
 #   light      飞书灯控
 #   liman      理文提单（LM 账号登录 + 自带 MCP 服务）
+#   pdf        PDF 批注（仿 WPS 划词高亮 + 引线批注）
 #   blessing   祝福卡片
 #   audit_app  应用审计
 #   file_view  文件查看
@@ -41,12 +42,13 @@ for arg in "$@"; do
   esac
 done
 
-ALL_MODULES="light liman blessing audit_app file_view ai_usage logs stubs"
+ALL_MODULES="light liman pdf blessing audit_app file_view ai_usage logs stubs"
 
 zh_name() {
   case "$1" in
     light) echo "飞书灯控" ;;
     liman) echo "理文提单" ;;
+    pdf) echo "PDF 批注" ;;
     blessing) echo "祝福卡片" ;;
     audit_app) echo "应用审计" ;;
     file_view) echo "文件查看" ;;

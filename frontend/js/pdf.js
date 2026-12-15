@@ -1,0 +1,2996 @@
+/* =========================================================
+   PDF 批注 —— 仿 WPS「批注」模式
+   pdf.js 渲染页面 + 透明文本层，划词即高亮，右侧虚线引到批注卡。
+   批注坐标存归一化比例（0~1），所以缩放后仍然对得上。
+   ========================================================= */
+
+const PDFV = {
+  lib: null,          // pdfjsLib
+  doc: null,          // PDFDocumentProxy
+  cur: null,          // 当前文档 {id, name, size}
+  annots: [],         // 全部批注（本系统写的）
+  fileAnnots: [],     // PDF 文件里自带的批注（WPS / Adobe 加的，只读）
+  pages: {},          // 页码 -> {sheet, width, height}
+  zoom: 1.15,
+  tool: "annot",      // 只有批注这一种标注方式
+  annotMode: true,    // 批注模式：选中文字直接写批注
+  hideAnnots: false,
+  side: false,
+  author: localStorage.getItem("pd-author") || "李延平",
+  docxIns: {},         // 本地插入：{ rid: [{ pos, text, at }] }
+  docxComments: [],    // 本地批注：[{ id, rid, start, end, text, quote, author, at }]
+  docxCaret: null,     // 光标：{ rid, pos, afterIns }
+  docxTypingAt: 0,
+  saveTimer: 0,
+  rendering: false,
+  pageNo: 1,
+  demoPlaced: false,
+  files: [],          // 文档列表（含 versions / current / pending）
+  ver: 1,             // 当前打开的版本号
+  pending: null,      // 待确认版本 {v, size, at}
+  viewVer: null,      // 正在查看的历史版本（null = 当前版本）
+  readonly: false,    // 查看历史版本时只读
+  cmp: false,         // 是否处在比对视图
+  cmpA: null,         // 比对左（旧版本）PDFDocumentProxy
+  cmpB: null,         // 比对右（待确认）PDFDocumentProxy
+  cmpZoom: 1,
+  diff: [],           // 差异块
+};
+
+/* ---------------- 页面骨架 ---------------- */
+
+function renderPdf() {
+  const content = document.getElementById("content");
+  content.classList.add("pdf-mode");
+  content.innerHTML = `
+  <div class="pd-root">
+    <div class="pd-home" id="pd-home">
+      <div class="pd-home-hd">
+        <b>项目</b><span class="pd-home-n" id="pd-home-n"></span>
+        <div class="pd-spacer"></div>
+        <button class="pd-tool primary" onclick="pdNewProject()">新建项目</button>
+      </div>
+      <div class="pd-home-list" id="pd-home-list"></div>
+      <input type="file" id="pd-first-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnFirstFile(this)">
+    </div>
+    <div class="pd-work" id="pd-work" style="display:none">
+    <div class="pd-bar">
+      <button class="pd-tool" onclick="pdBackHome()" title="返回项目列表">
+        <svg viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg>
+        项目
+      </button>
+      <button class="pd-tool" onclick="pdPickVersion()" title="把这份文档的新版本文档传上来，比对后保存为下一版">
+        <svg viewBox="0 0 24 24"><path d="M12 16.4V4.6"/><path d="M8 8.6l4-4 4 4"/><path d="M4.6 19.4h14.8"/></svg>
+        上传新版本
+      </button>
+      <input type="file" id="pd-ver-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnVersionFile(this)">
+      <span class="pd-ver" id="pd-ver" style="display:none" onclick="pdVerMenu()" title="切换版本查看">v1</span>
+      <div class="pd-vermenu" id="pd-vermenu" style="display:none">
+        <div class="pd-vermenu-hd">历史版本</div>
+        <div id="pd-vermenu-list"></div>
+      </div>
+      <span class="pd-name" id="pd-name">未打开文件</span>
+      <span class="pd-fname" id="pd-fname"></span>
+      <div class="pd-gap"></div>
+      <div class="pd-pager">
+        <button class="pd-tool" onclick="pdGoto(PDFV.pageNo-1)" title="上一页">‹</button>
+        <input id="pd-pageno" value="1" onchange="pdGoto(parseInt(this.value,10))">
+        <span>/ <b id="pd-pagetotal">1</b></span>
+        <button class="pd-tool" onclick="pdGoto(PDFV.pageNo+1)" title="下一页">›</button>
+      </div>
+      <div class="pd-gap"></div>
+      <div class="pd-zoom">
+        <button class="pd-tool" onclick="pdZoom(-1)">−</button>
+        <span class="pd-zoom-val" id="pd-zoomval">115%</span>
+        <button class="pd-tool" onclick="pdZoom(1)">+</button>
+      </div>
+      <div class="pd-gap"></div>
+      <button class="pd-tool on" id="pd-t-annot" onclick="pdTool('annot')" title="开启后选中文字即可写批注">
+        <svg viewBox="0 0 24 24"><path d="M20 12.5V19a1.6 1.6 0 0 1-1.6 1.6H5.6A1.6 1.6 0 0 1 4 19V5.6A1.6 1.6 0 0 1 5.6 4h6.9"/><path d="M15.6 4.4l4 4-7 7H8.6v-4l7-7z"/></svg>
+        批注模式
+      </button>
+      <button class="pd-tool" id="pd-t-cm" onclick="pdDocxAddComment()" title="选中正文里的文字，给它写一条批注">
+        <svg viewBox="0 0 24 24"><path d="M4 5.4h16v11.2H12l-4.4 3.4v-3.4H4z"/><path d="M8.4 9.4h7.2M8.4 12.6h4.6"/></svg>
+        加批注
+      </button>
+      <button class="pd-tool" id="pd-t-hide" onclick="pdToggleHide()" title="显示/隐藏全部批注">
+        <svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg>
+        隐藏批注
+      </button>
+      <button class="pd-tool" id="pd-t-side" onclick="pdToggleSide()" title="批注管理">
+        <svg viewBox="0 0 24 24"><path d="M4 5.6h16M4 12h10M4 18.4h7"/></svg>
+        <span id="pd-side-lbl">批注管理</span> <b id="pd-count" style="font-weight:600">0</b>
+      </button>
+      <div class="pd-spacer"></div>
+      <button class="pd-tool pd-who" id="pd-who" onclick="pdEditAuthor()" title="审阅人姓名：批注和删除修订都记在这个名字下，点击可改"></button>
+      <button class="pd-tool" onclick="pdExportPdf()" title="导出带批注的 PDF（WPS 打开即见）">
+        <svg viewBox="0 0 24 24"><path d="M12 3.6v11"/><path d="M8 10.6l4 4 4-4"/><path d="M4.6 17v2.4h14.8V17"/></svg>
+        导出
+      </button>
+    </div>
+    <div class="pd-verbar" id="pd-verbar" style="display:none">
+      <b id="pd-verbar-t">待确认新版本</b>
+      <span id="pd-verbar-s"></span>
+      <div class="pd-spacer"></div>
+      <button class="pd-tool" onclick="pdCompare()" id="pd-b-cmp">比对差异</button>
+      <button class="pd-tool primary" onclick="pdCommitVersion()" id="pd-b-save">保存为新版本</button>
+      <button class="pd-tool" onclick="pdDiscardVersion()">放弃</button>
+    </div>
+    <div class="pd-body">
+      <div class="pd-stage" id="pd-stage" onscroll="pdOnScroll()">
+        <div class="pd-empty" id="pd-empty">
+          <div class="ic">PDF</div>
+          <b>这个项目还没有 PDF</b>
+          <div class="sub">传一份 PDF 进来，之后每次换版都可以比对</div>
+          <button class="pd-tool primary" onclick="pdUploadFirst(PDFV.cur && PDFV.cur.id)">上传 PDF</button>
+        </div>
+        <div class="pd-doc" id="pd-doc" style="display:none"></div>
+      </div>
+      <aside class="pd-side" id="pd-side">
+        <div class="pd-side-hd"><span id="pd-side-title">批注管理</span> <span class="n" id="pd-side-n">0 条</span>
+          <button class="x" onclick="pdToggleSide(false)" title="收起">✕</button></div>
+        <div class="pd-side-q-wrap" id="pd-side-q-wrap">
+          <input class="pd-side-q" id="pd-side-q" placeholder="按关键字筛选批注和修订" oninput="pdFilterSide()">
+        </div>
+        <div id="pd-side-draft"></div>
+        <div class="pd-list" id="pd-list"></div>
+      </aside>
+      <div class="pd-cmp" id="pd-cmp" style="display:none">
+        <div class="pd-cmp-col">
+          <div class="pd-cmp-hd"><b id="pd-cmp-a-t">旧版本</b><span id="pd-cmp-a-s"></span></div>
+          <div class="pd-cmp-scroll" id="pd-cmp-a" onscroll="pdSyncScroll('a')"></div>
+        </div>
+        <div class="pd-cmp-col">
+          <div class="pd-cmp-hd"><b id="pd-cmp-b-t">新版本</b><span id="pd-cmp-b-s"></span></div>
+          <div class="pd-cmp-scroll" id="pd-cmp-b" onscroll="pdSyncScroll('b')"></div>
+        </div>
+        <aside class="pd-diff" id="pd-diff">
+          <div class="pd-diff-hd">
+            内容差异 <span id="pd-diff-n">0 处</span>
+            <button class="x" onclick="pdCloseCompare()" title="退出比对">✕</button>
+          </div>
+          <div class="pd-diff-list" id="pd-diff-list"></div>
+        </aside>
+      </div>
+    </div>
+    </div>
+  </div>`;
+  pdInitLib();
+  PDFV.cur = null;
+  pdShowHome();
+  pdLoadFiles().then(pdRenderHome);
+}
+
+/* ---------------- pdf.js ---------------- */
+
+function pdInitLib() {
+  if (PDFV.lib || typeof pdfjsLib === "undefined") return;
+  pdfjsLib.GlobalWorkerOptions.workerSrc = "/vendor/pdfjs/pdf.worker.min.js";
+  PDFV.lib = pdfjsLib;
+}
+
+/* ---------------- 项目列表（第一层：项目 → 一份 PDF → 多个版本） ---------------- */
+
+function pdShowHome() {
+  const home = document.getElementById("pd-home");
+  const work = document.getElementById("pd-work");
+  if (home) home.style.display = "";
+  if (work) work.style.display = "none";
+}
+
+function pdShowWork() {
+  const home = document.getElementById("pd-home");
+  const work = document.getElementById("pd-work");
+  if (home) home.style.display = "none";
+  if (work) work.style.display = "";
+}
+
+function pdBackHome() {
+  pdCloseCompare(true);
+  PDFV.activeId = "";
+  PDFV.cur = null;
+  PDFV.doc = null;
+  PDFV.annots = [];
+  PDFV.pages = {};
+  PDFV.pending = null;
+  pdShowWork();
+  pdShowHome();
+  pdLoadFiles().then(pdRenderHome);
+}
+
+async function pdRenderHome() {
+  const list = document.getElementById("pd-home-list");
+  const cnt = document.getElementById("pd-home-n");
+  if (!list) return;
+  const files = PDFV.files || [];
+  if (cnt) cnt.textContent = files.length ? files.length + " 个" : "";
+  if (!files.length) {
+    list.innerHTML = `<div class="pd-home-empty">
+      <b>还没有项目</b>
+      <div>先建项目，再把这个项目的 PDF 传进来。一个项目一份 PDF、一条版本线。</div>
+      <button class="pd-tool primary" onclick="pdNewProject()">新建项目</button>
+    </div>`;
+    return;
+  }
+  list.innerHTML = files.map((f) => {
+    const has = (f.versions || []).length > 0;
+    const kb = Math.round((f.size || 0) / 1024);
+    const fresh = !has && !!f.pending; // 刚上传、还没点「保存」
+    const sub = has || fresh
+      ? `${escapeHtml(f.pdf_name || "未命名.pdf")} · ${kb} KB · ${pdShortTime(f.updated)} · 批注 ${f.annots || 0} 条`
+      : `还没上传 PDF · 创建于 ${pdShortTime(f.updated)}`;
+    return `<div class="pd-proj" onclick="pdOpenProject('${f.id}')">
+      <div class="pd-proj-hd">
+        <b class="pd-proj-name">${escapeHtml(f.name || "未命名项目")}</b>
+        ${has ? `<span class="pd-ver">v${f.current || 1}</span>` : (fresh ? `<span class="pd-proj-tag warn">待保存</span>` : `<span class="pd-proj-tag">待上传</span>`)}
+        ${has && f.pending ? `<span class="pd-proj-tag warn">待确认 v${f.pending.v}</span>` : ""}
+        <div class="pd-spacer"></div>
+        <button class="pd-proj-act" onclick="event.stopPropagation();pdRenameProject('${f.id}')">改名</button>
+        <button class="pd-proj-act danger" onclick="event.stopPropagation();pdDelProject('${f.id}')">删除</button>
+      </div>
+      <div class="pd-proj-sub">${f.kind === "docx" ? "Word · " : ""}${sub}</div>
+    </div>`;
+  }).join("");
+}
+
+async function pdNewProject() {
+  const raw = prompt("项目名（一个项目放一份 PDF）");
+  if (raw === null) return;
+  const name = raw.trim();
+  if (!name) { pdToast("项目名不能为空"); return; }
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/project", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name }),
+    });
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "创建失败"); return; }
+    await pdLoadFiles();
+    pdRenderHome();
+    pdToast("建好了，点卡片上传 PDF");
+  } catch (e) {
+    pdToast("创建失败：" + e.message);
+  }
+}
+
+function pdOpenProject(id) {
+  const f = (PDFV.files || []).find((x) => x.id === id);
+  if (!f) { pdToast("项目不见了，回列表刷新一下"); return; }
+  // 有 pending 说明文件已经传上来了（只是还没点保存），直接打开预览
+  if (!(f.versions || []).length && !f.pending) { pdUploadFirst(id); return; }
+  pdShowWork();
+  pdOpenDoc(id, f.name, false);
+}
+
+/** 项目还没有 PDF：选一个文件，作为这个项目的 v1。 */
+function pdUploadFirst(id) {
+  PDFV.firstFor = id;
+  const el = document.getElementById("pd-first-file");
+  if (el) { el.value = ""; el.click(); }
+}
+
+function pdAcceptable(f) {
+  if (!f) return false;
+  const n = String(f.name || "").toLowerCase();
+  if (n.endsWith(".doc")) return false;
+  return n.endsWith(".pdf") || n.endsWith(".docx");
+}
+
+async function pdOnFirstFile(input) {
+  const f = input && input.files && input.files[0];
+  const id = PDFV.firstFor;
+  PDFV.firstFor = null;
+  if (input) input.value = "";
+  if (!f || !id) return;
+  if (!pdAcceptable(f)) { pdToast("只支持 PDF 和 Word（.docx）；老的 .doc 请先在 Word 里另存为 .docx"); return; }
+  if (f.size > 200 * 1024 * 1024) { pdToast("文件超过 200MB"); return; }
+  pdToast("上传中…");
+  try {
+    const r = await fetch(
+      API_BASE + "/api/modules/pdf/doc/" + id + "/file?name=" + encodeURIComponent(f.name),
+      { method: "POST", headers: { "Content-Type": "application/pdf" }, body: f },
+    );
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "上传失败"); return; }
+    await pdLoadFiles();
+    const meta = (PDFV.files || []).find((x) => x.id === id);
+    pdShowWork();
+    pdOpenDoc(id, meta ? meta.name : "项目", false);
+    pdToast("已上传：" + f.name);
+  } catch (e) {
+    pdToast("上传失败：" + e.message);
+  }
+}
+
+async function pdRenameProject(id) {
+  const f = (PDFV.files || []).find((x) => x.id === id);
+  const raw = prompt("新的项目名", f ? f.name : "");
+  if (raw === null) return;
+  const name = raw.trim();
+  if (!name) { pdToast("项目名不能为空"); return; }
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/project/" + id, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name }),
+    });
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "改名失败"); return; }
+    await pdLoadFiles();
+    pdRenderHome();
+    pdToast("已改名");
+  } catch (e) {
+    pdToast("改名失败：" + e.message);
+  }
+}
+
+async function pdDelProject(id) {
+  const f = (PDFV.files || []).find((x) => x.id === id);
+  if (!confirm("删除项目「" + ((f && f.name) || "") + "」？PDF 和历史版本都会被删掉，不能恢复。")) return;
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/file/" + id, { method: "DELETE" });
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "删除失败"); return; }
+    await pdLoadFiles();
+    pdRenderHome();
+    pdToast("已删除");
+  } catch (e) {
+    pdToast("删除失败：" + e.message);
+  }
+}
+
+/* ---------------- 项目列表 / 打开文档 ---------------- */
+
+async function pdLoadFiles() {
+  try {
+    const res = await fetch(API_BASE + "/api/modules/pdf/files");
+    const j = await res.json();
+    if (j.success) PDFV.files = j.data.files || [];
+  } catch (e) { /* 服务未起时忽略 */ }
+}
+
+function pdShowEmpty() {
+  const e = document.getElementById("pd-empty");
+  const d = document.getElementById("pd-doc");
+  if (e) e.style.display = "";
+  if (d) d.style.display = "none";
+}
+
+async function pdOpenDoc(id, name, fresh, viewVer) {
+  pdCloseCompare(true);
+  const empty = document.getElementById("pd-empty");
+  const docEl = document.getElementById("pd-doc");
+  if (empty) empty.style.display = "none";
+  if (docEl) { docEl.style.display = ""; docEl.innerHTML = ""; }
+  PDFV.pages = {};
+  PDFV.annots = [];
+  PDFV.docxModel = null;
+  PDFV.diff = null;
+  const meta = (PDFV.files || []).find((f) => f.id === id);
+  const pdfName = (meta && meta.pdf_name) || "";
+  PDFV.cur = { id: id, name: name, pdfName: pdfName };
+  PDFV.kind = (meta && meta.kind) === "docx" ? "docx" : "pdf";
+  // 换文档就把侧栏的筛选词清掉，免得上一篇的关键字把这一篇的批注全过滤没了
+  const _sq = document.getElementById("pd-side-q");
+  if (_sq) {
+    _sq.value = "";
+    _sq.placeholder = PDFV.kind === "docx" ? "按关键字筛选批注和修订" : "按关键字筛选批注（内容 / 作者 / 页码）";
+  }
+  const curV = (meta && meta.current) || 1;
+  PDFV.viewVer = viewVer && viewVer !== curV ? viewVer : null;
+  PDFV.readonly = !!PDFV.viewVer;
+  PDFV.ver = PDFV.viewVer || curV;
+  PDFV.pending = (meta && meta.pending) || null;
+  // 还没点过「保存」的项目：文件只在 pending 位，current = 0
+  PDFV.unsaved = !!(meta && meta.pending && !meta.current);
+  PDFV.pageNo = 1;
+  PDFV.demoPlaced = false;
+  localStorage.setItem("pd-last", id);
+  const nm = document.getElementById("pd-name");
+  if (nm) { nm.textContent = name; nm.title = name; }
+  const fn = document.getElementById("pd-fname");
+  if (fn) {
+    fn.textContent = pdfName;
+    fn.title = pdfName;
+    fn.style.display = pdfName ? "" : "none";
+  }
+  const tb = document.querySelector(".pd-bar");
+  if (tb) {
+    tb.classList.toggle("dx-mode", PDFV.kind === "docx");
+    tb.classList.toggle("readonly", !!PDFV.readonly);
+  }
+  pdSyncWho();
+  pdVerBadge();
+  pdVerBar();
+  pdHideLabel();
+  pdSetLoading(true);
+  try {
+    if (PDFV.kind === "docx") {
+      await pdOpenDocxView();
+    } else {
+      pdInitLib();
+      if (!PDFV.lib) throw new Error("pdf.js 没加载起来");
+      const src = PDFV.unsaved ? "pending" : PDFV.ver;
+      PDFV.doc = await PDFV.lib.getDocument({ url: API_BASE + "/api/modules/pdf/file/" + id + "?v=" + src }).promise;
+      document.getElementById("pd-pagetotal").textContent = PDFV.doc.numPages;
+      await pdLoadAnnots(id);
+      await pdRenderAll();
+    }
+    if (fresh) pdToast("已打开：" + name);
+  } catch (e) {
+    pdToast("打开失败：" + (e && e.message ? e.message : e));
+    pdShowEmpty();
+  } finally {
+    pdSetLoading(false);
+  }
+}
+
+/* ---------------- Word（.docx）预览 ---------------- */
+
+async function pdFetchBytes(id, v) {
+  const r = await fetch(API_BASE + "/api/modules/pdf/file/" + id + "?v=" + v);
+  if (!r.ok) throw new Error("读取文件失败（" + r.status + "）");
+  return r.arrayBuffer();
+}
+
+async function pdLoadDocxEdits() {
+  if (!PDFV.cur) return;
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + PDFV.cur.id);
+    const j = await r.json();
+    if (j.success && j.data) {
+      if (j.data.edits) PDFV.docxEdits = j.data.edits;
+      if (j.data.ins) PDFV.docxIns = j.data.ins;
+      if (Array.isArray(j.data.comments)) PDFV.docxComments = j.data.comments;
+    }
+  } catch (e) { /* 没有就当成空 */ }
+}
+
+let _docxSaveTimer = null;
+function pdSaveDocxEdits() {
+  if (!PDFV.cur) return;
+  clearTimeout(_docxSaveTimer);
+  _docxSaveTimer = setTimeout(async () => {
+    try {
+      await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + PDFV.cur.id, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          edits: PDFV.docxEdits,
+          ins: PDFV.docxIns,
+          comments: PDFV.docxComments || [],
+          author: PDFV.author,
+        }),
+      });
+    } catch (e) { /* 断网时静默 */ }
+  }, 500);
+}
+
+/* ---------------- 审阅人（批注 / 删除修订的署名） ---------------- */
+
+const PD_WHO_ICON =
+  '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.4"/><path d="M5.4 20c0-3.4 3-5.6 6.6-5.6s6.6 2.2 6.6 5.6"/></svg>';
+
+function pdSyncWho() {
+  const b = document.getElementById("pd-who");
+  if (!b || b.querySelector("input")) return;
+  let t = document.getElementById("pd-who-t");
+  if (!t) {
+    b.innerHTML = PD_WHO_ICON + '<span id="pd-who-t"></span>';
+    t = document.getElementById("pd-who-t");
+  }
+  t.textContent = PDFV.author || "审阅人";
+  b.title = "审阅人：" + (PDFV.author || "") + "\n批注和删除修订都记在这个名字下，点击可改";
+}
+
+function pdEditAuthor() {
+  const b = document.getElementById("pd-who");
+  if (!b || b.querySelector("input")) return;
+  const old = PDFV.author || "";
+  b.textContent = "";
+  b.innerHTML = PD_WHO_ICON;
+  const inp = document.createElement("input");
+  inp.className = "pd-who-in";
+  inp.maxLength = 24;
+  inp.value = old;
+  inp.placeholder = "审阅人姓名";
+  b.appendChild(inp);
+  b.classList.add("editing");
+  inp.focus();
+  inp.select();
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    const v = save ? String(inp.value || "").trim().slice(0, 24) : old;
+    PDFV.author = v || old || "李延平";
+    try { localStorage.setItem("pd-author", PDFV.author); } catch (e) { /* 隐私模式忽略 */ }
+    b.classList.remove("editing");
+    b.innerHTML = PD_WHO_ICON + '<span id="pd-who-t"></span>';
+    pdSyncWho();
+    // 已有的删除标记重新落一次，让服务端记录的署名也跟上
+    if (save && PDFV.kind === "docx" && PDFV.cur && Object.keys(PDFV.docxEdits || {}).length) pdSaveDocxEdits();
+    if (save) pdToast("审阅人已改为：" + PDFV.author);
+  };
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+    e.stopPropagation();
+  });
+  inp.addEventListener("blur", () => finish(true));
+}
+
+function pdRenderDocxAgain() {
+  const box = document.getElementById("pd-doc");
+  if (!box || !PDFV.docxModel) return;
+  // 重渲染会把整篇 DOM 换掉，先记住焦点在这儿，否则打完一个字焦点就丢了
+  const ae = document.activeElement;
+  const hadFocus = !!(ae && ae.closest && ae.closest("#pd-doc"));
+  const out = DOCX.render(box, PDFV.docxModel, PDFV.docxEdits, PDFV.docxIns, PDFV.author, PDFV.docxComments);
+  if (PDFV.hideAnnots) out.wrap.classList.add("dx-hide");
+  pdDocxEditable();
+  if (hadFocus) pdDocxPlaceCaret(PDFV.docxCaret);
+  if (PDFV.side) pdRenderSideWord(true);
+  const cnt = document.getElementById("pd-count");
+  if (cnt) {
+    try { cnt.textContent = String(pdSideWordCollect().length); }
+    catch (e) { cnt.textContent = String(out.count); }
+  }
+}
+
+function pdOffsetIn(el, container, offset) {
+  const r = document.createRange();
+  r.selectNodeContents(el);
+  try { r.setEnd(container, offset); } catch (e) { return (el.textContent || "").length; }
+  return r.toString().length;
+}
+
+/** 选中正文里的一段文字，按 Delete：就地标成删除（红删除线），并记到服务端 */
+function pdDocxDeleteSelection() {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!paper) return false;
+  const range = sel.getRangeAt(0);
+  if (!paper.contains(range.startContainer) && !paper.contains(range.endContainer)) return false;
+
+  const edits = PDFV.docxEdits || (PDFV.docxEdits = {});
+  const snap = JSON.stringify({ edits: JSON.parse(JSON.stringify(edits)), ins: PDFV.docxIns || {} });
+  let firstRid = -1, firstPos = 0;
+  let touched = 0;
+  for (const el of paper.querySelectorAll(".dx-r")) {
+    if (el.getAttribute("data-deldoc") === "1") continue;
+    if (!range.intersectsNode(el)) continue;
+    const rid = Number(el.getAttribute("data-rid"));
+    const src = pdDocxRunSrc(rid);
+    if (!rid || !src.length) continue;
+    const box = document.createRange();
+    box.selectNodeContents(el);
+    const coversStart = range.compareBoundaryPoints(Range.START_TO_START, box) <= 0;
+    const coversEnd = range.compareBoundaryPoints(Range.END_TO_END, box) >= 0;
+    const s = coversStart ? 0 : pdDocxShowToModel(rid, pdOffsetIn(el, range.startContainer, range.startOffset)).pos;
+    if (firstRid < 0) { firstRid = rid; firstPos = s; }
+    const e = coversEnd ? src.length : pdDocxShowToModel(rid, pdOffsetIn(el, range.endContainer, range.endOffset)).pos;
+    if (e <= s) continue;
+    (edits[rid] || (edits[rid] = [])).push([s, e, new Date().toISOString()]);
+    touched++;
+  }
+  if (!touched) return false;
+  if (!Array.isArray(PDFV.docxHist)) PDFV.docxHist = [];
+  PDFV.docxHist.push(snap);
+  PDFV.docxTypingAt = 0;
+  if (PDFV.docxHist.length > 40) PDFV.docxHist.shift();
+  sel.removeAllRanges();
+  if (firstRid > 0) PDFV.docxCaret = { rid: firstRid, pos: firstPos, afterIns: false };
+  pdRenderDocxAgain();
+  pdSaveDocxEdits();
+  pdToast("已删除（红删除线），导出后在 Word/WPS 里也是修订");
+  return true;
+}
+
+/* ---------------- Word：直接在正文里新增内容（插入修订） ---------------- */
+
+function pdDocxEditable() {
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!paper) return;
+  if (PDFV.kind === "docx" && !PDFV.hideAnnots && !PDFV.readonly) {
+    paper.setAttribute("contenteditable", "true");
+    paper.setAttribute("spellcheck", "false");
+  } else {
+    paper.removeAttribute("contenteditable");
+    paper.removeAttribute("spellcheck");
+  }
+}
+
+function pdDocxRunSrc(rid) {
+  const m = PDFV.docxModel;
+  if (!m || !m.runText) return "";
+  return m.runText.get(Number(rid)) || "";
+}
+
+/** 这个 run 现在应该显示成什么样（插入的加上、被删的仍留着） */
+function pdDocxShown(rid) {
+  const src = pdDocxRunSrc(rid);
+  const cuts = (PDFV.docxEdits || {})[rid] || [];
+  const adds = (PDFV.docxIns || {})[rid] || [];
+  return DOCX.layoutRun(src, cuts, adds).map((x) => x.t).join("");
+}
+
+/** 显示出来的第 disp 个字 → 原文里的位置 */
+function pdDocxShowToModel(rid, disp) {
+  const src = pdDocxRunSrc(rid);
+  const parts = DOCX.layoutRun(
+    src,
+    (PDFV.docxEdits || {})[rid] || [],
+    (PDFV.docxIns || {})[rid] || [],
+  );
+  let acc = 0, model = 0;
+  for (const p of parts) {
+    const len = p.t.length;
+    if (disp <= acc + len) {
+      if (p.k === "ins") return { pos: model, afterIns: true };
+      return { pos: model + (disp - acc), afterIns: false };
+    }
+    acc += len;
+    if (p.k !== "ins") model += len;
+  }
+  return { pos: model, afterIns: true };
+}
+
+function pdDocxSpot(el, node, off) {
+  const rr = document.createRange();
+  rr.selectNodeContents(el);
+  let disp = 0;
+  try { rr.setEnd(node, off); disp = rr.toString().length; } catch (e) { return null; }
+  const rid = Number(el.getAttribute("data-rid"));
+  if (!rid) return null;
+  const m = pdDocxShowToModel(rid, disp);
+  return { rid, pos: m.pos, afterIns: m.afterIns };
+}
+
+function pdDocxCaretFromSelection() {
+  const sel = window.getSelection();
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!sel || !sel.rangeCount || !paper) return null;
+  const r = sel.getRangeAt(0);
+  if (!paper.contains(r.startContainer)) return null;
+  const host = r.startContainer.nodeType === 3 ? r.startContainer.parentElement : r.startContainer;
+  const el = host && host.closest ? host.closest(".dx-r") : null;
+  if (el) return pdDocxSpot(el, r.startContainer, r.startOffset);
+  const runs = [...paper.querySelectorAll(".dx-r")];
+  if (!runs.length) return null;
+  const next = runs.find((x) => x.compareDocumentPosition(r.startContainer) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const pick = next || runs[runs.length - 1];
+  return { rid: Number(pick.getAttribute("data-rid")), pos: 0, afterIns: false };
+}
+
+function pdDocxCaretDom(el, pos, afterIns) {
+  // 先单独找 pos 这个位置上的插入片段：afterIns 时要把光标放到插入文字的末尾，
+  // 不能等到主循环里按原文长度判断，否则永远停在插入片段的前面（打完字光标跳回开头）
+  if (afterIns) {
+    const wk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let counted0 = 0, n0 = null;
+    while ((n0 = wk.nextNode())) {
+      const isIns0 = !!(n0.parentElement && n0.parentElement.closest(".dx-ins"));
+      if (isIns0) {
+        if (counted0 === pos) return [n0, n0.nodeValue.length];
+        continue;
+      }
+      counted0 += n0.nodeValue.length;
+    }
+  }
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let counted = 0, node = null, head = null;
+  while ((node = walker.nextNode())) {
+    const isIns = !!(node.parentElement && node.parentElement.closest(".dx-ins"));
+    const len = node.nodeValue.length;
+    if (isIns) continue;
+    if (len > 0 && counted + len >= pos) return [node, pos - counted];
+    counted += len;
+    if (!head && counted === pos) head = [node, len];
+  }
+  if (head) return head;
+  return [el, el.childNodes.length];
+}
+
+function pdDocxPlaceCaret(c) {
+  if (!c) return;
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (paper && paper.getAttribute("contenteditable") === "true" && document.activeElement !== paper) {
+    paper.focus({ preventScroll: true });
+  }
+  const el = document.querySelector(`#pd-doc .dx-r[data-rid="${c.rid}"]`);
+  if (!el) return;
+  const spot = pdDocxCaretDom(el, c.pos | 0, !!c.afterIns);
+  if (!spot) return;
+  try {
+    const sel = window.getSelection();
+    const r = document.createRange();
+    r.setStart(spot[0], spot[1]);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  } catch (e) { /* 位置失效就算了 */ }
+}
+
+function pdDocxPushUndo() {
+  if (!Array.isArray(PDFV.docxHist)) PDFV.docxHist = [];
+  const now = Date.now();
+  // 连续打字算一步，别一下攒出几十步
+  if (PDFV.docxTypingAt && now - PDFV.docxTypingAt < 1200) return;
+  PDFV.docxHist.push(JSON.stringify({
+    edits: JSON.parse(JSON.stringify(PDFV.docxEdits || {})),
+    ins: JSON.parse(JSON.stringify(PDFV.docxIns || {})),
+  }));
+  if (PDFV.docxHist.length > 60) PDFV.docxHist.shift();
+  PDFV.docxTypingAt = now;
+}
+
+function pdDocxInsertText(text) {
+  const c = PDFV.docxCaret;
+  if (!c || !text) return false;
+  const rid = Number(c.rid);
+  if (!rid) return false;
+  const src = pdDocxRunSrc(rid);
+  const pos = Math.max(0, Math.min(src.length, c.pos | 0));
+  pdDocxPushUndo();
+  const ins = PDFV.docxIns || (PDFV.docxIns = {});
+  const arr = ins[rid] || (ins[rid] = []);
+  const hit = arr.find((x) => (x.pos | 0) === pos);
+  if (hit) hit.text += text;
+  else arr.push({ pos, text, at: new Date().toISOString() });
+  PDFV.docxCaret = { rid, pos, afterIns: true };
+  pdRenderDocxAgain();
+  pdDocxPlaceCaret(PDFV.docxCaret);
+  pdSaveDocxEdits();
+  return true;
+}
+
+function pdDocxBackspace() {
+  const c = PDFV.docxCaret;
+  if (!c) return;
+  const rid = Number(c.rid);
+  const arr = (PDFV.docxIns || {})[rid] || [];
+  const hit = arr.find((x) => (x.pos | 0) === (c.pos | 0) && x.text);
+  if (hit) {
+    pdDocxPushUndo();
+    hit.text = hit.text.slice(0, -1);
+    if (!hit.text) {
+      const list = PDFV.docxIns[rid];
+      list.splice(list.indexOf(hit), 1);
+      if (!list.length) delete PDFV.docxIns[rid];
+    }
+    PDFV.docxCaret = { rid, pos: c.pos | 0, afterIns: true };
+    pdRenderDocxAgain();
+    pdDocxPlaceCaret(PDFV.docxCaret);
+    pdSaveDocxEdits();
+    return;
+  }
+  if ((c.pos | 0) <= 0) return;
+  const delEl = document.querySelector(`#pd-doc .dx-r[data-rid="${rid}"]`);
+  if (delEl && delEl.getAttribute("data-deldoc") === "1") return;   // 文档里本来就删掉了，别再叠一层
+  pdDocxPushUndo();
+  const edits = PDFV.docxEdits || (PDFV.docxEdits = {});
+  (edits[rid] || (edits[rid] = [])).push([c.pos - 1, c.pos, new Date().toISOString()]);
+  PDFV.docxCaret = { rid, pos: (c.pos | 0) - 1, afterIns: false };
+  pdRenderDocxAgain();
+  pdDocxPlaceCaret(PDFV.docxCaret);
+  pdSaveDocxEdits();
+}
+
+function pdDocxDeleteForward() {
+  const c = PDFV.docxCaret;
+  if (!c) return;
+  const rid = Number(c.rid);
+  const arr = (PDFV.docxIns || {})[rid] || [];
+  const hit = arr.find((x) => (x.pos | 0) === (c.pos | 0) && x.text);
+  if (hit) {
+    pdDocxPushUndo();
+    hit.text = hit.text.slice(1);
+    if (!hit.text) {
+      const list = PDFV.docxIns[rid];
+      list.splice(list.indexOf(hit), 1);
+      if (!list.length) delete PDFV.docxIns[rid];
+    }
+    PDFV.docxCaret = { rid, pos: c.pos | 0, afterIns: true };
+    pdRenderDocxAgain();
+    pdDocxPlaceCaret(PDFV.docxCaret);
+    pdSaveDocxEdits();
+    return;
+  }
+  const src = pdDocxRunSrc(rid);
+  if ((c.pos | 0) >= src.length) return;
+  const delEl = document.querySelector(`#pd-doc .dx-r[data-rid="${rid}"]`);
+  if (delEl && delEl.getAttribute("data-deldoc") === "1") return;
+  pdDocxPushUndo();
+  const edits = PDFV.docxEdits || (PDFV.docxEdits = {});
+  (edits[rid] || (edits[rid] = [])).push([c.pos, c.pos + 1, new Date().toISOString()]);
+  PDFV.docxCaret = { rid, pos: c.pos | 0, afterIns: false };
+  pdRenderDocxAgain();
+  pdDocxPlaceCaret(PDFV.docxCaret);
+  pdSaveDocxEdits();
+}
+
+/** 浏览器把字插进 DOM 之后：跟模型比一比，把多出来的字记成插入修订 */
+function pdDocxAfterInput() {
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!paper) return;
+  const spot = pdDocxCaretFromSelection();
+  const c = spot || PDFV.docxCaret;
+  if (!c) return;
+  const el = paper.querySelector(`.dx-r[data-rid="${c.rid}"]`);
+  if (!el) return;
+  const actual = el.textContent || "";
+  const expected = pdDocxShown(c.rid);
+  if (actual === expected) return;
+  const minLen = Math.min(actual.length, expected.length);
+  let p = 0;
+  while (p < minLen && actual[p] === expected[p]) p++;
+  let suf = 0;
+  while (suf < minLen - p && actual[actual.length - 1 - suf] === expected[expected.length - 1 - suf]) suf++;
+  const added = actual.slice(p, actual.length - suf);
+  const gone = expected.slice(p, expected.length - suf);
+  if (!added && !gone) return;
+  if (!added) {
+    // 只少不多（输入法里的退格之类）：按原样恢复
+    pdRenderDocxAgain();
+    pdDocxPlaceCaret(PDFV.docxCaret);
+    return;
+  }
+  const base = pdDocxShowToModel(c.rid, p);
+  // 选中一段直接打字 = 替换：被覆盖的原文标成删除
+  if (gone) {
+    const tail = pdDocxShowToModel(c.rid, expected.length - suf);
+    if (tail.pos > base.pos) {
+      pdDocxPushUndo();
+      const edits = PDFV.docxEdits || (PDFV.docxEdits = {});
+      (edits[c.rid] || (edits[c.rid] = [])).push([base.pos, tail.pos, new Date().toISOString()]);
+    }
+  }
+  PDFV.docxCaret = { rid: c.rid, pos: base.pos, afterIns: base.afterIns };
+  pdDocxInsertText(added);
+}
+
+/* ---------------- 悬停看修订是谁改的（仿 WPS 提示） ---------------- */
+
+function pdTipShow(el) {
+  let tip = document.getElementById("dx-tip");
+  if (!tip) {
+    tip = document.createElement("div");
+    tip.id = "dx-tip";
+    tip.className = "dx-tip";
+    document.body.appendChild(tip);
+  }
+  const kind = el.classList.contains("dx-ins") ? "插入" : "删除";
+  const who = el.getAttribute("data-who") || PDFV.author || "审阅人";
+  const at = el.getAttribute("data-at") || "";
+  const when = at ? DOCX.fmtDate(at) : "";
+  tip.innerHTML =
+    `<div class="dx-tip-h"><b>${escapeHtml(who)}</b>${when ? " " + escapeHtml(when) : ""} ${kind}:</div>` +
+    `<div class="dx-tip-b">${escapeHtml(el.textContent || "")}</div>`;
+  tip.style.display = "block";
+  const r = el.getBoundingClientRect();
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  let left = r.left;
+  if (left + tw > window.innerWidth - 12) left = window.innerWidth - tw - 12;
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + th > window.innerHeight - 8) top = Math.max(8, r.top - th - 6);
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+}
+
+function pdTipHide() {
+  const tip = document.getElementById("dx-tip");
+  if (tip) tip.style.display = "none";
+}
+
+function pdCmTipShow(el) {
+  const id = (el.getAttribute("data-cm") || "").split(",")[0].trim();
+  if (!id) return;
+  const mine = (PDFV.docxComments || []).find((c) => c.id === id);
+  const c = mine || ((PDFV.docxModel && PDFV.docxModel.comments && PDFV.docxModel.comments.get(String(id))) || null);
+  if (!c) return;
+  let tip = document.getElementById("dx-tip");
+  if (!tip) {
+    tip = document.createElement("div");
+    tip.id = "dx-tip";
+    tip.className = "dx-tip";
+    document.body.appendChild(tip);
+  }
+  const who = c.author || PDFV.author || "审阅人";
+  const at = c.at || c.date || "";
+  const when = at ? DOCX.fmtDate(at) : "";
+  tip.innerHTML =
+    `<div class="dx-tip-h"><b>${escapeHtml(who)}</b>${when ? " " + escapeHtml(when) : ""} 批注:</div>` +
+    `<div class="dx-tip-b">${escapeHtml(c.text || "（无内容）")}</div>`;
+  tip.style.display = "block";
+  const r = el.getBoundingClientRect();
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  let left = r.left;
+  if (left + tw > window.innerWidth - 12) left = window.innerWidth - tw - 12;
+  left = Math.max(8, left);
+  let top = r.bottom + 6;
+  if (top + th > window.innerHeight - 8) top = Math.max(8, r.top - th - 6);
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+}
+
+document.addEventListener("mouseover", (e) => {
+  if (PDFV.kind !== "docx") return;
+  const t = e.target;
+  const cmr = t && t.closest ? t.closest(".dx-cmr") : null;
+  if (cmr && !t.closest(".dx-ins, .dx-del")) { pdCmTipShow(cmr); return; }
+  const hit = t && t.closest ? t.closest(".dx-ins, .dx-del") : null;
+  if (hit) pdTipShow(hit);
+  else pdTipHide();
+}, true);
+document.addEventListener("scroll", pdTipHide, true);
+
+document.addEventListener("selectionchange", () => {
+  if (PDFV.kind !== "docx" || !PDFV.docxModel) return;
+  const c = pdDocxCaretFromSelection();
+  if (c) PDFV.docxCaret = c;
+  if (PDFV.hideAnnots) return;
+  const tip = document.getElementById("dx-tip");
+  if (tip && tip.style.display === "block") {
+    const t = window.getSelection();
+    if (!t || !t.anchorNode) pdTipHide();
+  }
+});
+
+document.addEventListener("beforeinput", (e) => {
+  if (PDFV.kind !== "docx") return;
+  const t = e.target;
+  if (!t || !t.closest || !t.closest("#pd-doc .dx-paper")) return;
+  const it = e.inputType || "";
+  if (e.isComposing && it.indexOf("Composition") >= 0) return;   // 输入法组字放行
+  if (it === "insertParagraph" || it === "insertLineBreak" || it.indexOf("format") === 0) {
+    e.preventDefault();
+    return;
+  }
+  if (it === "insertFromPaste" || it === "insertFromDrop" || it === "insertFromPasteAsQuotation") {
+    e.preventDefault();
+    const txt = e.dataTransfer ? (e.dataTransfer.getData("text/plain") || "") : "";
+    if (txt) pdDocxInsertText(txt.replace(/\r/g, "").replace(/\n+/g, " "));
+    return;
+  }
+  if (it.indexOf("delete") === 0) {
+    e.preventDefault();
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) { pdDocxDeleteSelection(); return; }
+    const c = pdDocxCaretFromSelection() || PDFV.docxCaret;
+    if (!c) return;
+    PDFV.docxCaret = c;
+    if (it === "deleteWordBackward" || it === "deleteSoftLineBackward") pdDocxBackspace();
+    else if (it === "deleteContentBackward") pdDocxBackspace();
+    else pdDocxDeleteForward();
+  }
+}, true);
+
+document.addEventListener("input", (e) => {
+  if (PDFV.kind !== "docx" || e.isComposing) return;
+  const t = e.target;
+  if (!t || !t.closest || !t.closest("#pd-doc .dx-paper")) return;
+  pdDocxAfterInput();
+}, true);
+
+// 输入法整句上屏时，input 事件都发生在组字期间（isComposing=true）被跳过，
+// 组字结束浏览器不会再补一次 input，字就只在 DOM 里、没进修订记录。这里补吸收一次。
+document.addEventListener("compositionend", (e) => {
+  if (PDFV.kind !== "docx" || !PDFV.docxModel) return;
+  const t = e.target;
+  if (!t || !t.closest || !t.closest("#pd-doc .dx-paper")) return;
+  setTimeout(() => { if (PDFV.kind === "docx" && PDFV.docxModel) pdDocxAfterInput(); }, 0);
+}, true);
+
+// 点到正文外面（工具栏、批注栏）也算说完一句话，把 DOM 里还没记账的字收进模型
+document.addEventListener("focusout", (e) => {
+  if (PDFV.kind !== "docx" || !PDFV.docxModel) return;
+  const t = e.target;
+  if (!t || !t.closest || !t.closest("#pd-doc .dx-paper")) return;
+  setTimeout(() => {
+    const ae = document.activeElement;
+    if (ae && ae.closest && ae.closest("#pd-doc")) return;
+    if (PDFV.kind === "docx") pdDocxSweepDom();
+  }, 0);
+}, true);
+
+function pdDocxUndo() {
+  if (!PDFV.docxHist || !PDFV.docxHist.length) { pdToast("没有可撤销的修改"); return; }
+  let snap = {};
+  try { snap = JSON.parse(PDFV.docxHist.pop()); } catch (e) { snap = {}; }
+  if (snap && (snap.edits !== undefined || snap.ins !== undefined)) {
+    PDFV.docxEdits = snap.edits || {};
+    PDFV.docxIns = snap.ins || {};
+  } else {
+    PDFV.docxEdits = snap || {};   // 旧格式：只有 edits
+    PDFV.docxIns = {};
+  }
+  PDFV.docxTypingAt = 0;
+  pdRenderDocxAgain();
+  pdSaveDocxEdits();
+  pdToast("已撤销");
+}
+
+/** 导出前兜底：万一有输入没被 input 事件捕获（DOM 里有、模型里没有），先吸收进模型 */
+function pdDocxSweepDom() {
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!paper || !PDFV.docxModel) return 0;
+  let n = 0;
+  for (const el of paper.querySelectorAll(".dx-r")) {
+    const rid = Number(el.getAttribute("data-rid"));
+    if (!rid || el.getAttribute("data-deldoc") === "1") continue;
+    const actual = el.textContent || "";
+    const expected = pdDocxShown(rid);
+    if (actual === expected) continue;
+    const minLen = Math.min(actual.length, expected.length);
+    let p = 0;
+    while (p < minLen && actual[p] === expected[p]) p++;
+    let suf = 0;
+    while (suf < minLen - p && actual[actual.length - 1 - suf] === expected[expected.length - 1 - suf]) suf++;
+    const added = actual.slice(p, actual.length - suf);
+    const gone = expected.slice(p, expected.length - suf);
+    const src = pdDocxRunSrc(rid);
+    if (added) {
+      const pos = Math.max(0, Math.min(src.length, pdDocxShowToModel(rid, p).pos | 0));
+      const ins = PDFV.docxIns || (PDFV.docxIns = {});
+      const arr = ins[rid] || (ins[rid] = []);
+      const hit = arr.find((x) => (x.pos | 0) === pos);
+      if (hit) hit.text += added;
+      else arr.push({ pos, text: added, at: new Date().toISOString() });
+      n++;
+    }
+    if (gone) {
+      const a = pdDocxShowToModel(rid, p).pos;
+      const b = pdDocxShowToModel(rid, expected.length - suf).pos;
+      if (b > a) {
+        const edits = PDFV.docxEdits || (PDFV.docxEdits = {});
+        (edits[rid] || (edits[rid] = [])).push([a, b, new Date().toISOString()]);
+        n++;
+      }
+    }
+  }
+  if (n) {
+    pdRenderDocxAgain();
+    pdSaveDocxEdits();
+  }
+  return n;
+}
+
+/** 导出：把界面上的删除写成 Word 的 w:del 修订，WPS 打开能看到修订 */
+async function pdExportDocxFile() {
+  if (!PDFV.cur) return;
+  try {
+    pdDocxSweepDom();
+    const v = PDFV.unsaved ? "pending" : PDFV.ver;
+    const buf = PDFV.docxBuf || (await pdFetchBytes(PDFV.cur.id, v));
+    const bytes = await DOCX.exportBytes(buf, PDFV.docxEdits || {}, PDFV.author, PDFV.docxIns || {}, PDFV.docxComments || []);
+    const blob = new Blob([bytes], {
+      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = ((PDFV.cur.pdfName || "文档").replace(/\.docx$/i, "") || "文档") + "-带修订.docx";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    pdToast("已导出：WPS 里「显示标记」能看到删除/插入修订和批注");
+  } catch (e) {
+    pdToast("导出失败：" + (e && e.message ? e.message : e));
+  }
+}
+
+function pdCountRevisions(model) {
+  let ins = 0, del = 0;
+  for (const b of model.blocks) {
+    if (b.type !== "p") continue;
+    for (const r of b.runs) {
+      if (r.k === "ins") ins++;
+      else if (r.k === "del") del++;
+    }
+  }
+  return { ins, del };
+}
+
+async function pdOpenDocxView() {
+  if (!PDFV.cur) return;
+  const v = PDFV.unsaved ? "pending" : PDFV.ver;
+  const buf = await pdFetchBytes(PDFV.cur.id, v);
+  PDFV.docxBuf = buf;
+  const model = await DOCX.load(buf);
+  PDFV.docxModel = model;
+  PDFV.docxEdits = {};
+  PDFV.docxIns = {};
+  PDFV.docxComments = [];
+  PDFV.docxCaret = null;
+  PDFV.docxHist = [];
+  if (!PDFV.readonly) await pdLoadDocxEdits();
+  // 上次留下的删除：Ctrl+Z 一次撤回到原稿（栈里先放一个空状态）
+  if (Object.keys(PDFV.docxEdits || {}).length || Object.keys(PDFV.docxIns || {}).length) {
+    PDFV.docxHist.push(JSON.stringify({ edits: {}, ins: {} }));
+  }
+  const box = document.getElementById("pd-doc");
+  if (box) { box.style.display = ""; box.innerHTML = ""; }
+  const out = DOCX.render(box, model, PDFV.docxEdits, PDFV.docxIns, PDFV.author, PDFV.docxComments);
+  if (PDFV.hideAnnots) out.wrap.classList.add("dx-hide");
+  pdDocxEditable();
+  const rev = pdCountRevisions(model);
+  PDFV.docxRev = rev;
+  if (!PDFV.side) pdToggleSide(true); else pdRenderSide();
+  const cnt = document.getElementById("pd-count");
+  if (cnt) {
+    try { cnt.textContent = String(pdSideWordCollect().length); }
+    catch (e) { cnt.textContent = String(out.count); }
+  }
+  const total = document.getElementById("pd-pagetotal");
+  if (total) total.textContent = "1";
+}
+
+/* ---------------- 版本徽标 / 待确认条 ---------------- */
+
+
+/* 版本下拉：列全部历史版本，点一个就只读查看它 */
+function pdVerMenu() {
+  const m = document.getElementById("pd-vermenu");
+  const btn = document.getElementById("pd-ver");
+  if (!m || !btn || PDFV.unsaved) return;
+  if (m.style.display !== "none") { m.style.display = "none"; return; }
+  const meta = (PDFV.files || []).find((f) => f.id === (PDFV.cur || {}).id);
+  if (!meta) return;
+  const curV = meta.current || 1;
+  const view = PDFV.viewVer || curV;
+  const rows = (meta.versions || []).slice().reverse().map((it) => {
+    const on = it.v === view;
+    const label = it.label ? '<span class="lb">' + escapeHtml(it.label) + "</span>" : "";
+    return '<div class="pd-vermenu-i' + (on ? " on" : "") + '" onclick="pdViewVer(' + it.v + ')">' +
+      "<b>v" + it.v + "</b>" +
+      '<span class="t">' + escapeHtml(pdShortTime(it.at)) + "</span>" +
+      label +
+      '<span class="tag">' + (it.v === curV ? "当前" : (on ? "正在查看" : "")) + "</span>" +
+      "</div>";
+  }).join("");
+  document.getElementById("pd-vermenu-list").innerHTML = rows || '<div class="pd-vermenu-i">还没有版本</div>';
+  const r = btn.getBoundingClientRect();
+  m.style.display = "";
+  m.style.left = Math.round(Math.min(r.left, window.innerWidth - 260)) + "px";
+  m.style.top = Math.round(r.bottom + 6) + "px";
+  setTimeout(() => document.addEventListener("click", pdVerMenuClose, { once: true }), 0);
+}
+
+function pdVerMenuClose() {
+  const m = document.getElementById("pd-vermenu");
+  if (m) m.style.display = "none";
+}
+
+async function pdViewVer(n) {
+  pdVerMenuClose();
+  if (!PDFV.cur) return;
+  const meta = (PDFV.files || []).find((f) => f.id === PDFV.cur.id);
+  if (!meta) return;
+  const curV = meta.current || 1;
+  const name = PDFV.cur.name;
+  if ((PDFV.viewVer || curV) === n && !(n === curV && !PDFV.viewVer)) return;
+  await pdOpenDoc(meta.id, name, false, n === curV ? null : n);
+  pdToast(n === curV ? "回到当前版本 v" + n : "正在查看 v" + n + "（只读，不会改动当前版本）");
+}
+
+function pdVerBadge() {
+  const el = document.getElementById("pd-ver");
+  if (!el) return;
+  if (!PDFV.cur) { el.style.display = "none"; return; }
+  el.style.display = "";
+  el.classList.toggle("ro", !!PDFV.readonly);
+  if (PDFV.unsaved) {
+    el.textContent = "待保存";
+    el.title = "新上传的文件，点「保存为 v1」才会成为一个版本";
+  } else if (PDFV.readonly) {
+    el.textContent = "v" + PDFV.ver + " ▾";
+    el.title = "只读查看历史版本 v" + PDFV.ver + "，点此切换";
+  } else {
+    el.textContent = "v" + PDFV.ver + " ▾";
+    el.title = "当前版本 v" + PDFV.ver + "，点此查看其它版本";
+  }
+}
+
+function pdVerBar() {
+  const bar = document.getElementById("pd-verbar");
+  if (!bar) return;
+  if (!PDFV.pending || !PDFV.cur) { bar.style.display = "none"; return; }
+  bar.style.display = "";
+  const t = document.getElementById("pd-verbar-t");
+  const s = document.getElementById("pd-verbar-s");
+  const first = !!PDFV.unsaved;
+  if (t) t.textContent = first ? "新上传的文件（尚未保存）" : "待确认新版本 v" + PDFV.pending.v;
+  if (s) {
+    const kb = Math.round((PDFV.pending.size || 0) / 1024);
+    s.textContent = kb + " KB · " + pdShortTime(PDFV.pending.at) + (first ? "，确认无误后保存为 v1" : "，比对确认后才会成为新版本");
+  }
+  const saveBtn = document.getElementById("pd-b-save");
+  if (saveBtn) saveBtn.textContent = first ? "保存为 v1" : "保存为新版本";
+  const cmpBtn = document.getElementById("pd-b-cmp");
+  if (cmpBtn) cmpBtn.style.display = first ? "none" : "";
+}
+
+function pdShortTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* ---------------- 上传新版本 / 提交 / 放弃 ---------------- */
+
+function pdPickVersion() {
+  if (!PDFV.cur) { pdToast("先打开一份文档"); return; }
+  const el = document.getElementById("pd-ver-file");
+  if (el) el.click();
+}
+
+async function pdOnVersionFile(input) {
+  const f = input && input.files && input.files[0];
+  if (!f || !PDFV.cur) return;
+  if (!pdAcceptable(f)) {
+    pdToast("只支持 PDF 和 Word（.docx）");
+    return;
+  }
+  if (PDFV.pending && !confirm("已有待确认的新版本，重新上传会覆盖它，继续？")) {
+    input.value = "";
+    return;
+  }
+  pdToast("上传新版本中…");
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id, {
+      method: "POST",
+      headers: { "Content-Type": "application/pdf" },
+      body: f,
+    });
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "上传失败"); return; }
+    input.value = "";
+    await pdLoadFiles();
+    const meta = (PDFV.files || []).find((x) => x.id === PDFV.cur.id);
+    PDFV.pending = (meta && meta.pending) || j.data.pending;
+    pdVerBar();
+    pdToast("新版本已就绪，点「比对差异」看看改了什么");
+  } catch (e) {
+    pdToast("上传失败：" + e.message);
+  }
+}
+
+async function pdCommitVersion() {
+  if (!PDFV.cur || !PDFV.pending) return;
+  if (!confirm("把待确认的内容保存为 v" + PDFV.pending.v + "？保存后成为当前版本。")) return;
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "/commit", { method: "POST" });
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "保存失败"); return; }
+    pdToast("已保存为 v" + j.data.current);
+    pdCloseCompare(true);
+    await pdLoadFiles();
+    await pdOpenDoc(PDFV.cur.id, PDFV.cur.name, false);
+  } catch (e) {
+    pdToast("保存失败：" + e.message);
+  }
+}
+
+async function pdDiscardVersion() {
+  if (!PDFV.cur || !PDFV.pending) return;
+  if (!confirm("放弃这个待确认的新版本？文件会被删除。")) return;
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id, { method: "DELETE" });
+    const j = await r.json();
+    if (!j.success) { pdToast(j.message || "取消失败"); return; }
+    PDFV.pending = null;
+    await pdLoadFiles();
+    pdCloseCompare(true);
+    pdVerBar();
+    pdToast("已放弃");
+  } catch (e) {
+    pdToast("取消失败：" + e.message);
+  }
+}
+
+async function pdLoadAnnots(id) {
+  PDFV.fileAnnots = [];
+  PDFV.fileDrop = [];
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/annots/" + id + "?v=" + (PDFV.ver || 1));
+    const j = await r.json();
+    if (j.success && Array.isArray(j.data.annots)) PDFV.annots = j.data.annots;
+    if (j.success && Array.isArray(j.data.fileDrop)) PDFV.fileDrop = j.data.fileDrop;
+  } catch (e) { PDFV.annots = []; }
+  pdCountRefresh();
+}
+
+/* ---------------- 渲染 ---------------- */
+
+function pdSetLoading(on) {
+  const stage = document.getElementById("pd-stage");
+  if (!stage) return;
+  let bar = stage.querySelector(".pd-loading");
+  if (on && !bar) {
+    bar = document.createElement("div");
+    bar.className = "pd-loading";
+    stage.appendChild(bar);
+  } else if (!on && bar) {
+    bar.remove();
+  }
+}
+
+async function pdRenderAll() {
+  const docEl = document.getElementById("pd-doc");
+  if (!docEl || !PDFV.doc) return;
+  PDFV.rendering = true;
+  docEl.innerHTML = "";
+  const stageW = document.getElementById("pd-stage").clientWidth;
+  // 首次进入按舞台宽度选一个舒服的缩放：整页能看全 + 右侧留批注轨
+  const p1 = await PDFV.doc.getPage(1);
+  const base = p1.getViewport({ scale: 1 });
+  const target = Math.min(base.width * 1.25, Math.max(520, stageW - 340));
+  PDFV.zoom = Math.max(0.5, Math.min(2.4, target / base.width));
+  pdZoomLabel();
+
+  for (let n = 1; n <= PDFV.doc.numPages; n++) {
+    const wrap = document.createElement("div");
+    wrap.className = "pd-sheet";
+    wrap.dataset.page = String(n);
+    wrap.innerHTML = `<canvas></canvas><div class="textLayer"></div><div class="pd-hl-layer"></div>
+      <svg class="pd-leads"><g></g></svg><div class="pd-cards"></div>`;
+    docEl.appendChild(wrap);
+    PDFV.pages[n] = { sheet: wrap };
+    await pdRenderPage(n);
+    await pdDrawPageAnnots(n);
+  }
+  pdLayoutDocWidth();
+  PDFV.rendering = false;
+  pdOnScroll();
+}
+
+async function pdRenderPage(n) {
+  const page = await PDFV.doc.getPage(n);
+  const viewport = page.getViewport({ scale: PDFV.zoom });
+  const rec = PDFV.pages[n];
+  if (!rec) return;
+  const sheet = rec.sheet;
+  const canvas = sheet.querySelector("canvas");
+  const textLayer = sheet.querySelector(".textLayer");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  sheet.classList.toggle("mode-annot", !!PDFV.annotMode);
+
+  sheet.style.width = viewport.width + "px";
+  sheet.style.height = viewport.height + "px";
+  canvas.width = Math.floor(viewport.width * dpr);
+  canvas.height = Math.floor(viewport.height * dpr);
+  canvas.style.width = viewport.width + "px";
+  canvas.style.height = viewport.height + "px";
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  try {
+    await page.render({
+      canvasContext: ctx,
+      viewport,
+      transform: dpr === 1 ? [1, 0, 0, 1, 0, 0] : [dpr, 0, 0, dpr, 0, 0],
+    }).promise;
+  } catch (e) {
+    sheet.dataset.err = String((e && e.message) || e);
+    console.error("pd render", e);
+  }
+
+  textLayer.innerHTML = "";
+  textLayer.style.width = viewport.width + "px";
+  textLayer.style.height = viewport.height + "px";
+  try {
+    const tc = await page.getTextContent();
+    const task = PDFV.lib.renderTextLayer({
+      textContentSource: tc,
+      textContent: tc,
+      container: textLayer,
+      viewport,
+      textDivs: [],
+    });
+    if (task && task.promise) await task.promise;
+  } catch (e) { /* 文本层失败不影响看图 */ }
+
+  rec.width = viewport.width;
+  rec.height = viewport.height;
+  await pdLoadPdfAnnots(n, page, viewport);
+}
+
+/* ---------------- 文件里自带的批注（WPS / Adobe 加过的高亮、便签） ---------------- */
+
+/** 本系统写的批注 + PDF 文件里自带的批注，界面上一视同仁地显示 */
+function pdAllAnnots() {
+  const drop = PDFV.fileDrop || [];
+  const fa = (PDFV.fileAnnots || []).filter((a) => !a.fkey || drop.indexOf(a.fkey) < 0);
+  return [].concat(PDFV.annots || [], fa);
+}
+
+/* 删除 PDF 文件里自带的批注：记进 fileDrop，界面隐藏，导出时从 /Annots 里摘掉 */
+function pdDeleteFileAnnot(fkey, id) {
+  if (!fkey) { pdToast("这条批注缺少定位信息，删不了"); return; }
+  PDFV.fileDrop = PDFV.fileDrop || [];
+  if (PDFV.fileDrop.indexOf(fkey) >= 0) return;
+  PDFV.fileDrop.push(fkey);
+  pdPushHist({ type: "undrop", key: fkey });
+  if (PDFV.activeId === id) PDFV.activeId = "";
+  pdDrawAllAnnots();
+  if (PDFV.side) pdRenderSide();
+  pdScheduleSave();
+  pdToast("已删除这条文件批注，导出后在 WPS 里也没有了");
+}
+
+/** 文件批注的稳定键：页号 + 类型 + 原始 /Rect（保留 1 位小数），
+ *  前端隐藏和 Rust 导出时删 /Annots 用的是同一个键。 */
+function pdFileAnnotKey(page, sub, rect) {
+  const r = (Array.isArray(rect) ? rect : []).slice(0, 4)
+    .map((v) => (Math.round(Number(v) * 10) / 10).toFixed(1));
+  return page + "|" + sub + "|" + r.join(",");
+}
+
+function pdPdfAnnotDate(v) {
+  if (!v) return "";
+  const m = /^D:(\d{4})(\d{2})(\d{2})(\d{2})?(\d{2})?/.exec(String(v));
+  if (!m) return String(v);
+  return m[1] + "-" + m[2] + "-" + m[3] + (m[4] ? " " + m[4] + ":" + (m[5] || "00") : "");
+}
+
+async function pdLoadPdfAnnots(n, page, viewport) {
+  let list = [];
+  try {
+    list = (await page.getAnnotations({ intent: "display" })) || [];
+  } catch (e) { return; }
+  const keep = ["Highlight", "Underline", "StrikeOut", "Squiggly", "Text", "FreeText",
+                "Ink", "Square", "Circle", "Stamp", "Caret"];
+  const W = viewport.width, H = viewport.height;
+  const out = [];
+  list.forEach((a, i) => {
+    if (!a || keep.indexOf(a.subtype) < 0) return;
+    const boxes = [];
+    const qp = a.quadPoints;
+    if (Array.isArray(qp) && qp.length >= 8) {
+      for (let k = 0; k + 7 < qp.length; k += 8) {
+        const xs = [qp[k], qp[k + 2], qp[k + 4], qp[k + 6]];
+        const ys = [qp[k + 1], qp[k + 3], qp[k + 5], qp[k + 7]];
+        boxes.push([Math.min.apply(null, xs), Math.min.apply(null, ys),
+                    Math.max.apply(null, xs), Math.max.apply(null, ys)]);
+      }
+    } else if (Array.isArray(a.rect) && a.rect.length === 4) {
+      boxes.push(a.rect);
+    }
+    const rects = [];
+    boxes.forEach((r) => {
+      let v = null;
+      try { v = viewport.convertToViewportRectangle(r); } catch (e) { return; }
+      if (!v) return;
+      rects.push({
+        left: Math.min(v[0], v[2]), top: Math.min(v[1], v[3]),
+        right: Math.max(v[0], v[2]), bottom: Math.max(v[1], v[3]),
+        width: Math.abs(v[2] - v[0]), height: Math.abs(v[3] - v[1]),
+      });
+    });
+    const norm = pdNormRects(rects, { left: 0, top: 0, width: W, height: H });
+    if (!norm.length) return;
+    const note = ((a.contentsObj && a.contentsObj.str) || a.contents || "").trim();
+    const who = ((a.titleObj && a.titleObj.str) || a.title || "").trim();
+    const col = Array.isArray(a.color) && a.color.length >= 3
+      ? "rgb(" + a.color.map((x) => Math.round(x * 255)).join(",") + ")" : "";
+    out.push({
+      id: "fa" + n + "_" + i,
+      page: n,
+      rects: norm,
+      text: "",
+      note: note,
+      author: who || "文件批注",
+      time: pdPdfAnnotDate(a.modificationDate || a.modDate),
+      fileAnnot: true,
+      sub: a.subtype,
+      color: col,
+      fkey: pdFileAnnotKey(n, a.subtype, a.rect),
+    });
+  });
+  PDFV.fileAnnots = (PDFV.fileAnnots || []).filter((x) => x.page !== n).concat(out);
+  pdCountText();
+}
+
+/** 只改数字，不重排页面（加载每页批注后调，避免反复 fitWidth） */
+function pdCountText() {
+  const n = pdAllAnnots().length;
+  const c = document.getElementById("pd-count");
+  const s = document.getElementById("pd-side-n");
+  if (c) c.textContent = n;
+  if (s) s.textContent = n + " 条";
+  if (PDFV.side) pdRenderSide();
+}
+
+function pdLayoutDocWidth() {
+  const docEl = document.getElementById("pd-doc");
+  if (!docEl) return;
+  const first = PDFV.pages[1];
+  if (!first || !first.width) return;
+  docEl.style.width = (first.width + 300) + "px";
+}
+
+/* ---------------- 批注绘制 ---------------- */
+
+/** 把逐字符的小矩形并成整行：pdf.js 对子集字体的 PDF 会一个字符一个 rect，
+ *  不合并的话高亮会变成一串小方块，卡片也找不到合适的锚点。 */
+function pdMergeRects(rects) {
+  const lines = [];
+  rects.slice()
+    .sort((a, b) => (a.top - b.top) || (a.left - b.left))
+    .forEach((r) => {
+      const line = lines.find((l) => Math.abs(l.top - r.top) < Math.max(2.5, r.height * 0.5));
+      if (line) {
+        line.left = Math.min(line.left, r.left);
+        line.right = Math.max(line.right, r.right);
+        line.height = Math.max(line.height, r.height);
+      } else {
+        lines.push({ top: r.top, left: r.left, right: r.right, height: r.height });
+      }
+    });
+  return lines.map((l) => ({
+    left: l.left,
+    top: l.top,
+    width: Math.max(1, l.right - l.left),
+    height: Math.max(1, l.height),
+  }));
+}
+
+function pdNormRects(rects, pageRect) {
+  rects = pdMergeRects(rects);
+  return rects.map((r) => ({
+    x: (r.left - pageRect.left) / pageRect.width,
+    y: (r.top - pageRect.top) / pageRect.height,
+    w: r.width / pageRect.width,
+    h: r.height / pageRect.height,
+  }));
+}
+
+function pdDrawPageAnnots(n) {
+  const rec = PDFV.pages[n];
+  if (!rec) return;
+  const sheet = rec.sheet;
+  const hlLayer = sheet.querySelector(".pd-hl-layer");
+  const cards = sheet.querySelector(".pd-cards");
+  const svgG = sheet.querySelector(".pd-leads g");
+  hlLayer.innerHTML = "";
+  cards.innerHTML = "";
+  svgG.innerHTML = "";
+  if (PDFV.hideAnnots) { svgG.style.display = "none"; return; }
+  svgG.style.display = "";
+
+  const W = rec.width || 0;
+  const H = rec.height || 0;
+  if (!W || !H) return;
+  const list = pdAllAnnots().filter((a) => a.page === n).sort((a, b) => pdTop(a) - pdTop(b));
+
+  // 卡片按真实高度依次避让：先建出来量高度，再从上往下排，避免后一条盖住前一条的按钮
+  const built = list
+    .filter((a) => a.note || a.draft)
+    .map((a) => {
+      const el = pdCardEl(a, 0);
+      cards.appendChild(el);
+      return { a, el };
+    });
+  const yOf = {};
+  let cursor = 6;
+  built.forEach(({ a, el }) => {
+    const top = pdTop(a) * H;
+    const y = Math.max(top - 10, cursor);
+    el.style.top = y + "px";
+    yOf[a.id] = y;
+    cursor = y + el.offsetHeight + 10;
+  });
+
+  list.forEach((a) => {
+    const y = yOf[a.id] || 0;
+    // 高亮
+    (a.rects || []).forEach((r) => {
+      const d = document.createElement("div");
+      d.className = "pd-hl" + (PDFV.activeId === a.id ? " active" : "");
+      d.style.left = r.x * W + "px";
+      d.style.top = r.y * H + "px";
+      d.style.width = Math.max(1, r.w * W) + "px";
+      d.style.height = Math.max(1, r.h * H) + "px";
+      d.dataset.id = a.id;
+      if (a.fileAnnot) {
+        d.classList.add("from-file");
+        if (["Ink", "Square", "Circle", "Line"].indexOf(a.sub) >= 0) d.classList.add("stroke");
+        if (a.color) { d.style.background = a.color; d.style.opacity = "0.38"; }
+      }
+      d.onclick = (ev) => { ev.stopPropagation(); pdOpenCard(a.id); };
+      hlLayer.appendChild(d);
+    });
+
+    // 没有内容的纯高亮：不画卡片、不画引线
+    if (!a.note && !a.draft) return;
+
+    const first = (a.rects || [])[0];
+    if (!first) return;
+    const ax = (first.x + first.w) * W;
+    const ay = first.y * H + (first.h * H) / 2;
+    const cx = W + 26;
+    const cy = y + 20;
+
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", `M ${ax.toFixed(1)} ${ay.toFixed(1)} H ${(W + 8).toFixed(1)} L ${cx.toFixed(1)} ${cy.toFixed(1)}`);
+    svgG.appendChild(p);
+    const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    c.setAttribute("cx", ax.toFixed(1));
+    c.setAttribute("cy", ay.toFixed(1));
+    c.setAttribute("r", "2.1");
+    svgG.appendChild(c);
+  });
+
+  const svg = sheet.querySelector(".pd-leads");
+  svg.setAttribute("width", W + 300);
+  svg.setAttribute("height", H);
+  cards.style.height = H + "px";
+}
+
+function pdTop(a) {
+  const r = (a.rects || [])[0];
+  return r ? r.y : 0;
+}
+
+function pdCardEl(a, y) {
+  const el = document.createElement("div");
+  el.className = "pd-card" + (a.fileAnnot ? " from-file" : "") + (PDFV.activeId === a.id ? " active" : "");
+  el.style.top = y + "px";
+  el.dataset.id = a.id;
+  const time = a.time || "";
+  const who = a.author || "我";
+  el.innerHTML = `
+    <div class="pd-card-hd">
+      <span class="pd-avatar">${escapeHtml(who.slice(0, 1))}</span>
+      <span class="pd-card-who">${escapeHtml(who)}</span>
+      <span class="pd-card-time">${escapeHtml(time)}</span>
+      ${a.fileAnnot ? `<span class="pd-card-tag">来自文件</span>` : ""}
+      <button class="pd-card-del" title="删除批注" onclick="event.stopPropagation();${
+        a.fileAnnot ? `pdDeleteFileAnnot('${a.fkey || ""}','${a.id}')` : `pdDelete('${a.id}')`
+      }">✕</button>
+    </div>
+    <div class="pd-card-body" ${a.draft ? 'style="display:none"' : ""}>${escapeHtml(a.note || "")}</div>
+    ${a.draft ? `<textarea placeholder="写批注…" oninput="pdDraftInput('${a.id}',this.value)"
+        onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){pdCommit('${a.id}')}"></textarea>
+      <div class="pd-card-ft">
+        <button class="pd-mini" onclick="pdDiscard('${a.id}')">取消</button>
+        <button class="pd-mini primary" onclick="pdCommit('${a.id}')">批注</button>
+      </div>` : ""}
+    ${a.text ? `<div class="pd-card-quote">${escapeHtml(a.text)}</div>` : ""}`;
+  el.onclick = () => { PDFV.activeId = a.id; pdDrawAllAnnots(); };
+  if (a.draft) {
+    setTimeout(() => {
+      const ta = el.querySelector("textarea");
+      if (ta) ta.focus();
+    }, 30);
+  }
+  return el;
+}
+
+function pdDrawAllAnnots() {
+  Object.keys(PDFV.pages).forEach((n) => pdDrawPageAnnots(parseInt(n, 10)));
+  pdCountRefresh();
+}
+
+/* ---------------- 划词 → 高亮 / 批注 ---------------- */
+
+function pdOnMouseUp() {
+  if (!PDFV.doc || PDFV.rendering || !PDFV.annotMode) return;
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+  const range = sel.getRangeAt(0);
+  if (!range.toString().trim()) return;
+
+  // 选区所在页：取起点最近的 .pd-sheet
+  let node = range.startContainer;
+  if (node.nodeType === 3) node = node.parentNode;
+  const sheet = node && node.closest ? node.closest(".pd-sheet") : null;
+  if (!sheet) return;
+  const pageNo = parseInt(sheet.dataset.page, 10);
+  const pageRect = sheet.getBoundingClientRect();
+  const rects = [...range.getClientRects()]
+    .filter((r) => r.width > 1 && r.height > 1)
+    .filter((r) => r.left >= pageRect.left - 4 && r.right <= pageRect.right + 4
+                && r.top >= pageRect.top - 4 && r.bottom <= pageRect.bottom + 4);
+  if (!rects.length) return;
+
+  // 允许多条草稿并存：草稿不落盘，刷新即消失，没必要互相打断
+
+  const text = range.toString().replace(/\s+/g, " ").trim().slice(0, 300);
+  if (!text) return;
+
+  pdAddAnnot(pageNo, pdNormRects(rects, pageRect), text);
+  sel.removeAllRanges();
+}
+
+function pdAddAnnot(pageNo, normRects, text) {
+  // 上一张还没写字的草稿：连同它的高亮一起收走，不给留第二张空卡
+  PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
+  const a = {
+    id: "a" + Date.now().toString(36) + Math.floor(Math.random() * 99),
+    page: pageNo,
+    rects: normRects,
+    text,
+    note: "",
+    author: PDFV.author,
+    time: pdNow(),
+    draft: true,
+  };
+  PDFV.annots.push(a);
+  pdPushHist({ type: "add", a: a });
+  PDFV.activeId = a.id;
+  pdDrawAllAnnots();
+  if (a.draft) pdFocusCard(a.id);
+  if (!a.draft) pdScheduleSave();
+  return a;
+}
+
+// 卡片可能在纸张右侧、视口外：滚进来并把光标放进输入框
+function pdFocusCard(id) {
+  const ta = document.querySelector(`.pd-card[data-id="${id}"] textarea`);
+  if (!ta) return;
+  ta.scrollIntoView({ block: "nearest", inline: "nearest" });
+  ta.focus();
+}
+
+function pdDraftInput(id, v) {
+  const a = PDFV.annots.find((x) => x.id === id);
+  if (a) a.note = v;
+}
+
+function pdCommit(id) {
+  const a = PDFV.annots.find((x) => x.id === id);
+  if (!a) return;
+  const ta = document.querySelector(`.pd-card[data-id="${id}"] textarea`);
+  if (ta) a.note = ta.value.trim();
+  if (!a.note) { pdDiscard(id); return; }
+  delete a.draft;
+  a.time = pdNow();
+  PDFV.activeId = a.id;
+  pdDrawAllAnnots();
+  pdScheduleSave();
+  pdToast("已添加批注");
+}
+
+function pdDiscard(id) {
+  PDFV.annots = PDFV.annots.filter((x) => x.id !== id);
+  if (PDFV.activeId === id) PDFV.activeId = "";
+  pdDrawAllAnnots();
+  pdScheduleSave();
+}
+
+// 撤销栈：只记「加一条」「删一条」，Cmd/Ctrl+Z 回退最近一步
+function pdPushHist(op) {
+  if (PDFV.undoing) return;
+  PDFV.hist = PDFV.hist || [];
+  PDFV.hist.push(op);
+  if (PDFV.hist.length > 50) PDFV.hist.shift();
+}
+
+function pdUndo() {
+  const op = (PDFV.hist || []).pop();
+  if (!op) { pdToast("没有可撤销的操作"); return; }
+  PDFV.undoing = true;
+  if (op.type === "undrop") {
+    PDFV.fileDrop = (PDFV.fileDrop || []).filter((k) => k !== op.key);
+    pdToast("已恢复这条文件批注");
+  } else if (op.type === "add") {
+    PDFV.annots = PDFV.annots.filter((x) => x.id !== op.a.id);
+    if (PDFV.activeId === op.a.id) PDFV.activeId = "";
+    pdToast("已撤销这次标注");
+  } else {
+    const arr = PDFV.annots.slice();
+    arr.splice(Math.min(op.idx, arr.length), 0, op.a);
+    PDFV.annots = arr;
+    PDFV.activeId = op.a.id;
+    pdToast("已恢复");
+  }
+  PDFV.undoing = false;
+  pdDrawAllAnnots();
+  if (PDFV.side) pdRenderSide();
+  pdScheduleSave();
+}
+
+function pdDelete(id) {
+  if (PDFV.readonly) { pdToast("正在查看历史版本，不能修改批注"); return; }
+  const idx = PDFV.annots.findIndex((x) => x.id === id);
+  const a = idx >= 0 ? PDFV.annots[idx] : null;
+  const hadNote = !!(a && a.note);
+  if (a) pdPushHist({ type: "del", a: JSON.parse(JSON.stringify(a)), idx });
+  PDFV.annots = PDFV.annots.filter((x) => x.id !== id);
+  if (PDFV.activeId === id) PDFV.activeId = "";
+  pdDrawAllAnnots();
+  if (PDFV.side) pdRenderSide();
+  pdScheduleSave();
+  pdToast(hadNote ? "已删除批注" : "已取消高亮");
+}
+
+function pdOpenCard(id) {
+  const a = pdAllAnnots().find((x) => x.id === id);
+  if (!a) return;
+  PDFV.activeId = id;
+  // 文件里自带的批注只能看，不改
+  if (!a.fileAnnot && (PDFV.annotMode || a.draft)) a.draft = true;
+  pdDrawAllAnnots();
+  pdRenderSide();
+}
+
+/* ---------------- 工具条状态 ---------------- */
+
+function pdTool(t) {
+  if (t !== "annot") return;
+  PDFV.annotMode = !PDFV.annotMode;
+  const an = document.getElementById("pd-t-annot");
+  if (an) an.classList.toggle("on", PDFV.annotMode);
+  pdToast(PDFV.annotMode ? "批注模式：选中文字直接写批注" : "已关闭批注，可以自由复制文字");
+  Object.values(PDFV.pages).forEach((p) => {
+    if (p.sheet) p.sheet.classList.toggle("mode-annot", PDFV.annotMode);
+  });
+}
+
+function pdHideLabel() {
+  const btn = document.getElementById("pd-t-hide");
+  if (!btn || !btn.lastChild) return;
+  const word = PDFV.kind === "docx";
+  btn.lastChild.textContent = PDFV.hideAnnots
+    ? (word ? "显示标记" : "显示批注")
+    : (word ? "隐藏标记" : "隐藏批注");
+}
+
+function pdToggleHide() {
+  PDFV.hideAnnots = !PDFV.hideAnnots;
+  const btn = document.getElementById("pd-t-hide");
+  if (btn) btn.classList.toggle("on", PDFV.hideAnnots);
+  pdHideLabel();
+  if (PDFV.kind === "docx") {
+    // Word：隐藏标记 = 只看最终稿（删除的文字、批注气泡一起收起来）
+    const wrap = document.querySelector("#pd-doc .dx-wrap");
+    if (wrap) wrap.classList.toggle("dx-hide", PDFV.hideAnnots);
+    pdDocxEditable();
+    return;
+  }
+  pdDrawAllAnnots();
+}
+
+function pdToggleSide(force) {
+  PDFV.side = typeof force === "boolean" ? force : !PDFV.side;
+  const side = document.getElementById("pd-side");
+  const btn = document.getElementById("pd-t-side");
+  if (side) side.classList.toggle("open", PDFV.side);
+  if (btn) btn.classList.toggle("on", PDFV.side);
+  if (PDFV.side) {
+    pdRenderSide();
+  }
+  setTimeout(pdFitWidth, 80);
+}
+
+/* 一条批注是否命中关键字：内容、批注原文、作者、页码、来源 */
+function pdAnnotHit(a, q) {
+  const hay = [
+    a.note || "",
+    a.text || "",
+    a.author || "",
+    "p" + (a.page || ""),
+    "第" + (a.page || "") + "页",
+    a.fileAnnot ? "文件" : "本系统",
+  ].join(" ").toLowerCase();
+  return hay.indexOf(q) >= 0;
+}
+
+function pdRenderSide() {
+  const list = document.getElementById("pd-list");
+  if (!list) return;
+  if (PDFV.kind === "docx") { pdRenderSideWord(); return; }
+  // 从 Word 切回 PDF：把审阅栏还原成批注列表
+  const t0 = document.getElementById("pd-side-title");
+  if (t0) t0.textContent = "批注管理";
+  const lb = document.getElementById("pd-side-lbl");
+  if (lb) lb.textContent = "批注管理";
+  const qw0 = document.getElementById("pd-side-q-wrap");
+  if (qw0) qw0.style.display = "";
+  const qi = document.getElementById("pd-side-q");
+  if (qi) qi.placeholder = "按关键字筛选批注（内容 / 作者 / 页码）";
+  const dr0 = document.getElementById("pd-side-draft");
+  if (dr0) dr0.innerHTML = "";
+  const all = pdAllAnnots()
+    .slice()
+    .sort((a, b) => (a.page - b.page) || (pdTop(a) - pdTop(b)));
+  const q = (((qi || {}).value) || "").trim().toLowerCase();
+  const items = q ? all.filter((a) => pdAnnotHit(a, q)) : all;
+  const sn0 = document.getElementById("pd-side-n");
+  if (sn0) sn0.textContent = q ? items.length + " / " + all.length + " 条" : all.length + " 条";
+  if (!all.length) {
+    list.innerHTML = `<div class="pd-empty-list">还没有批注<br>选中文字即可添加</div>`;
+    return;
+  }
+  if (!items.length) {
+    list.innerHTML = `<div class="pd-empty-list">没有匹配「${escapeHtml(q)}」的批注</div>`;
+    return;
+  }
+  list.innerHTML = items.map((a) => `
+    <div class="pd-item ${PDFV.activeId === a.id ? "active" : ""}" onclick="pdJump('${a.id}')">
+      <div class="pd-item-hd">
+        <span class="pd-item-page">P${a.page}</span>
+        <span class="pd-item-who">${escapeHtml(a.author || "")}</span>
+        <span class="pd-item-time">${escapeHtml(a.time || "")}</span>
+        ${a.fileAnnot ? `<span class="pd-item-tag">文件</span>` : ""}
+        <button class="pd-item-del" title="删除" onclick="event.stopPropagation();${
+          a.fileAnnot ? `pdDeleteFileAnnot('${a.fkey || ""}','${a.id}')` : `pdDelete('${a.id}')`
+        }">✕</button>
+      </div>
+      <div class="pd-item-txt">${escapeHtml(a.note || (a.draft ? "（未填写内容）" : "（纯高亮）"))}</div>
+      ${a.text ? `<div class="pd-item-quote">${escapeHtml(a.text)}</div>` : ""}
+    </div>`).join("");
+}
+
+/* ---------------- Word：右侧审阅栏（批注 + 修订，可筛选） ---------------- */
+
+let _sideWordData = [];
+
+function pdSideWordCollect() {
+  const out = [];
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!paper) return out;
+  // 批注：文档自带（comments.xml）+ 本系统新加的，按正文出现顺序列出
+  const cmById = new Map();
+  const model = PDFV.docxModel;
+  if (model && model.comments) {
+    model.comments.forEach((c, k) => {
+      cmById.set(String(k), { who: c.author || "", at: c.date || "", text: c.text || "", mine: false });
+    });
+  }
+  for (const c of PDFV.docxComments || []) {
+    cmById.set(String(c.id), { who: c.author || PDFV.author || "", at: c.at || "", text: c.text || "", mine: true });
+  }
+  const cmEl = new Map();   // 批注 id -> 正文里的元素（用于跳转/悬停）
+  const cmOrder = [];
+  document.querySelectorAll("#pd-doc .dx-cmr, #pd-doc .dx-anchor").forEach((el) => {
+    (el.getAttribute("data-cm") || "").split(",").forEach((raw) => {
+      const id = raw.trim();
+      if (!id) return;
+      if (!cmEl.has(id)) cmEl.set(id, el);
+      if (!cmOrder.includes(id)) cmOrder.push(id);
+    });
+  });
+  const cmIds = cmOrder.concat([...cmById.keys()].filter((id) => !cmOrder.includes(id)));
+  for (const id of cmIds) {
+    const c = cmById.get(id);
+    if (!c) continue;
+    out.push({
+      kind: "cm",
+      who: c.who,
+      time: DOCX.fmtDate(c.at),
+      text: c.text,
+      cm: id,
+      mine: c.mine,
+      el: cmEl.get(id) || null,
+    });
+  }
+  // 修订：按文档顺序把删除 / 插入片段列出来
+  paper.querySelectorAll(".dx-del, .dx-ins").forEach((el) => {
+    out.push({
+      kind: el.classList.contains("dx-del") ? "del" : "ins",
+      who: el.getAttribute("data-who") || "",
+      time: DOCX.fmtDate(el.getAttribute("data-at") || "") || "",
+      text: el.textContent || "",
+      el,
+    });
+  });
+  return out;
+}
+
+function pdRenderSideWord(keepDraft) {
+  const list = document.getElementById("pd-list");
+  if (!list) return;
+  const title = document.getElementById("pd-side-title");
+  if (title) title.textContent = "批注与修订";
+  const lbl = document.getElementById("pd-side-lbl");
+  if (lbl) lbl.textContent = "审阅";
+  const qw = document.getElementById("pd-side-q-wrap");
+  if (qw) qw.style.display = "";
+  if (!keepDraft) pdRenderCmDraft();
+
+  _sideWordData = pdSideWordCollect();
+  const q = ((document.getElementById("pd-side-q") || {}).value || "").trim().toLowerCase();
+  const rows = _sideWordData
+    .map((x, i) => ({ ...x, i }))
+    .filter((x) => {
+      if (!q) return true;
+      const tag = x.kind === "cm" ? "批注" : x.kind === "del" ? "删除" : "插入";
+      return ((x.text || "") + " " + (x.who || "") + " " + tag).toLowerCase().indexOf(q) >= 0;
+    });
+
+  const nAll = _sideWordData.length;
+  const sn = document.getElementById("pd-side-n");
+  if (sn) sn.textContent = q ? rows.length + " / " + nAll + " 条" : nAll + " 条";
+  const c = document.getElementById("pd-count");
+  if (c) c.textContent = String(nAll);
+
+  if (!rows.length) {
+    list.innerHTML = `<div class="pd-empty-list">${q ? "没有匹配的批注或修订" : "还没有批注和修订<br>选中正文里的文字，点「加批注」"}</div>`;
+    return;
+  }
+  list.innerHTML = rows.map((x) => {
+    const tag = x.kind === "cm" ? "批注" : x.kind === "del" ? "删除" : "插入";
+    const cls = x.kind === "cm" ? "cm" : x.kind === "del" ? "del" : "ins";
+    x.el.dataset.side = "s" + x.i;
+    return `<div class="pd-item pd-item-k-${cls}" onclick="pdJumpSide(${x.i})">
+      <div class="pd-item-hd">
+        <span class="pd-tag ${cls}">${tag}</span>
+        <span class="pd-item-who">${escapeHtml(x.who || "")}</span>
+        <span class="pd-item-time">${escapeHtml(x.time || "")}</span>
+      </div>
+      <div class="pd-item-txt">${escapeHtml(x.text || "（无内容）")}</div>
+    </div>`;
+  }).join("");
+}
+
+function pdFilterSide() {
+  if (PDFV.kind === "docx") pdRenderSideWord(true);
+  else pdRenderSide();
+}
+
+function pdJumpSide(i) {
+  const it = _sideWordData[i];
+  if (!it) return;
+  if (!it.el && it.cm) {
+    it.el = document.querySelector('#pd-doc [data-cm*="' + it.cm + '"]');
+  }
+  if (!it.el) return;
+  it.el.scrollIntoView({ block: "center", behavior: "smooth" });
+  it.el.classList.add("dx-flash");
+  setTimeout(() => it.el.classList.remove("dx-flash"), 1600);
+}
+
+/* 选中文字 → 加一条批注（右侧出输入框） */
+
+function pdRenderCmDraft() {
+  const box = document.getElementById("pd-side-draft");
+  if (!box) return;
+  const d = PDFV.docxCmDraft;
+  if (!d) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="pd-cm-draft">
+      <div class="pd-cm-quote">${escapeHtml(d.quote || "")}</div>
+      <textarea id="pd-cm-input" placeholder="写批注…"></textarea>
+      <div class="pd-cm-ft">
+        <button class="pd-mini" onclick="pdDocxCommentCancel()">取消</button>
+        <button class="pd-mini primary" onclick="pdDocxCommentSave()">批注</button>
+      </div>
+    </div>`;
+  const ta = document.getElementById("pd-cm-input");
+  if (ta) {
+    ta.focus();
+    ta.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") pdDocxCommentSave();
+      else if (e.key === "Escape") pdDocxCommentCancel();
+      e.stopPropagation();
+    });
+  }
+}
+
+function pdDocxAddComment() {
+  if (PDFV.readonly) { pdToast("正在查看历史版本，不能加批注"); return; }
+  if (PDFV.kind !== "docx" || !PDFV.docxModel) { pdToast("只有 Word 文档能加批注"); return; }
+  const sel = window.getSelection();
+  const paper = document.querySelector("#pd-doc .dx-paper");
+  if (!paper) return;
+  if (!sel || sel.isCollapsed || !sel.rangeCount) { pdToast("先在正文里选中要批注的文字"); return; }
+  const range = sel.getRangeAt(0);
+  if (!paper.contains(range.startContainer) || !paper.contains(range.endContainer)) {
+    pdToast("先在正文里选中文字");
+    return;
+  }
+  const hits = [];
+  for (const el of paper.querySelectorAll(".dx-r")) {
+    if (!el.getAttribute("data-rid")) continue;
+    if (!range.intersectsNode(el)) continue;
+    const rid = Number(el.getAttribute("data-rid"));
+    const src = pdDocxRunSrc(rid);
+    if (!src.length) continue;
+    const box = document.createRange();
+    box.selectNodeContents(el);
+    const coversStart = range.compareBoundaryPoints(Range.START_TO_START, box) <= 0;
+    const coversEnd = range.compareBoundaryPoints(Range.END_TO_END, box) >= 0;
+    const s = coversStart ? 0 : pdDocxShowToModel(rid, pdOffsetIn(el, range.startContainer, range.startOffset)).pos;
+    const e = coversEnd ? src.length : pdDocxShowToModel(rid, pdOffsetIn(el, range.endContainer, range.endOffset)).pos;
+    if (e > s) hits.push({ rid, s, e });
+  }
+  if (!hits.length) { pdToast("这段文字没法批注（表格或图片里暂时不支持）"); return; }
+  const quote = range.toString().replace(/\s+/g, " ").trim().slice(0, 300);
+  PDFV.docxCmDraft = { hits, quote };
+  pdToggleSide(true);
+  pdRenderCmDraft();
+  sel.removeAllRanges();
+}
+
+function pdDocxCommentCancel() {
+  PDFV.docxCmDraft = null;
+  pdRenderCmDraft();
+}
+
+function pdDocxCommentSave() {
+  const ta = document.getElementById("pd-cm-input");
+  const text = ((ta && ta.value) || "").trim();
+  const d = PDFV.docxCmDraft;
+  if (!d || !d.hits || !d.hits.length) { PDFV.docxCmDraft = null; pdRenderCmDraft(); return; }
+  if (!text) { pdToast("写点批注内容再保存"); if (ta) ta.focus(); return; }
+  const h = d.hits[0];
+  const last = d.hits[d.hits.length - 1];
+  const endPos = h.rid === last.rid ? last.e : h.e;
+  const dup = (PDFV.docxComments || []).find(
+    (c) => Number(c.rid) === h.rid && Number(c.start) === h.s && Number(c.end) === endPos);
+  if (dup) {
+    dup.text = text;
+    dup.quote = d.quote;
+    dup.author = PDFV.author;
+    dup.at = new Date().toISOString();
+    PDFV.docxCmDraft = null;
+    pdRenderDocxAgain();
+    pdSaveDocxEdits();
+    pdRenderCmDraft();
+    pdRenderSideWord(true);
+    pdToast("这处已有批注，已更新内容");
+    return;
+  }
+  const id = "c" + Date.now().toString(36) + Math.floor(Math.random() * 89 + 10);
+  (PDFV.docxComments || (PDFV.docxComments = [])).push({
+    id,
+    rid: h.rid,
+    start: h.s,
+    end: h.rid === last.rid ? last.e : h.e,
+    text,
+    quote: d.quote,
+    author: PDFV.author,
+    at: new Date().toISOString(),
+  });
+  PDFV.docxCmDraft = null;
+  pdRenderDocxAgain();
+  pdSaveDocxEdits();
+  pdRenderCmDraft();
+  pdRenderSideWord(true);
+  pdToast("批注已加上");
+}
+
+document.addEventListener("click", (e) => {
+  const b = e.target && e.target.closest ? e.target.closest(".dx-b-del") : null;
+  if (!b) return;
+  e.stopPropagation();
+  const id = b.getAttribute("data-cm");
+  PDFV.docxComments = (PDFV.docxComments || []).filter((c) => c.id !== id);
+  pdRenderDocxAgain();
+  pdSaveDocxEdits();
+  pdRenderSideWord(true);
+  pdToast("批注已删除");
+}, true);
+
+function pdJump(id) {
+  const a = pdAllAnnots().find((x) => x.id === id);
+  if (!a) return;
+  PDFV.activeId = id;
+  const rec = PDFV.pages[a.page];
+  if (rec) {
+    const y = pdTop(a) * (rec.height || 800) - 80;
+    document.getElementById("pd-stage").scrollTo({ top: rec.sheet.offsetTop + y, behavior: "smooth" });
+  }
+  pdDrawAllAnnots();
+  pdRenderSide();
+  const hl = document.querySelector(`.pd-hl[data-id="${id}"]`);
+  if (hl) { hl.classList.add("flash"); setTimeout(() => hl.classList.remove("flash"), 1900); }
+}
+
+function pdCountRefresh() {
+  pdCountText();
+  setTimeout(pdFitWidth, 80);
+}
+
+function pdOnScroll() {
+  const stage = document.getElementById("pd-stage");
+  if (!stage || !PDFV.doc) return;
+  const top = stage.scrollTop + 80;
+  let cur = 1;
+  Object.keys(PDFV.pages).forEach((n) => {
+    const rec = PDFV.pages[n];
+    if (rec && rec.sheet && rec.sheet.offsetTop <= top) cur = parseInt(n, 10);
+  });
+  PDFV.pageNo = cur;
+  const inp = document.getElementById("pd-pageno");
+  if (inp && document.activeElement !== inp) inp.value = cur;
+}
+
+function pdGoto(n) {
+  if (!PDFV.doc) return;
+  const p = Math.max(1, Math.min(PDFV.doc.numPages, n || 1));
+  const rec = PDFV.pages[p];
+  if (rec && rec.sheet) {
+    document.getElementById("pd-stage").scrollTo({ top: rec.sheet.offsetTop - 16, behavior: "smooth" });
+  }
+}
+
+async function pdRerender() {
+  if (!PDFV.doc) return;
+  PDFV.rendering = true;
+  for (let n = 1; n <= PDFV.doc.numPages; n++) {
+    await pdRenderPage(n);
+    await pdDrawPageAnnots(n);
+  }
+  pdLayoutDocWidth();
+  PDFV.rendering = false;
+}
+
+async function pdZoom(dir) {
+  if (!PDFV.doc || PDFV.rendering) return;
+  const old = PDFV.zoom;
+  PDFV.zoom = Math.max(0.4, Math.min(3, old * (dir > 0 ? 1.15 : 1 / 1.15)));
+  if (Math.abs(PDFV.zoom - old) < 0.001) return;
+  pdZoomLabel();
+  const stage = document.getElementById("pd-stage");
+  const keep = stage.scrollTop / Math.max(1, stage.scrollHeight);
+  await pdRerender();
+  stage.scrollTop = keep * stage.scrollHeight;
+  pdOnScroll();
+}
+
+/** 舞台变窄/变宽（开关批注面板、窗口缩放）时，自动选一个「纸张 + 批注轨」都放得下的缩放。 */
+async function pdFitWidth() {
+  if (!PDFV.doc || PDFV.rendering || PDFV.cmp) return;
+  const stage = document.getElementById("pd-stage");
+  if (!stage) return;
+  if (!stage.clientWidth) return;
+  const base = (await PDFV.doc.getPage(1)).getViewport({ scale: 1 }).width;
+  const target = Math.max(360, Math.min(base * 1.3, stage.clientWidth - 352));
+  const z = Math.max(0.4, Math.min(2.4, target / base));
+  if (Math.abs(z - PDFV.zoom) < 0.03) return;
+  PDFV.zoom = z;
+  pdZoomLabel();
+  await pdRerender();
+}
+
+function pdZoomLabel() {
+  const el = document.getElementById("pd-zoomval");
+  if (el) el.textContent = Math.round(PDFV.zoom * 100) + "%";
+}
+
+
+/* ---------------- 导出 XFDF（WPS / Adobe 可导入） ---------------- */
+
+// 选中一条高亮后，Delete / Backspace 直接取消
+document.addEventListener("keydown", (e) => {
+  if (!document.querySelector(".pd-root")) return;
+  const tag = ((e.target && e.target.tagName) || "").toLowerCase();
+  if (tag === "input" || tag === "textarea") return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    if (PDFV.kind === "docx") pdDocxUndo();
+    else pdUndo();
+    return;
+  }
+  if (e.key === "Escape") {
+    const sel = window.getSelection();
+    if (sel) sel.removeAllRanges();
+    if (PDFV.activeId) {
+      PDFV.activeId = "";
+      pdDrawAllAnnots();
+      if (PDFV.side) pdRenderSide();
+    }
+    return;
+  }
+  if (e.key === "Delete" || e.key === "Backspace") {
+    if (PDFV.kind === "docx") {
+      if (pdDocxDeleteSelection()) e.preventDefault();
+      return;
+    }
+    if (PDFV.activeId) {
+      e.preventDefault();
+      pdDelete(PDFV.activeId);
+    }
+  }
+});
+
+// 点到别处（纸张空白、正文、工具栏）就取消选中：让下一次拖选干净开始
+document.addEventListener("mousedown", (e) => {
+  const work = document.getElementById("pd-work");
+  if (!work || work.style.display === "none" || !PDFV.activeId) return;
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest(".pd-hl") || t.closest(".pd-card")
+      || t.closest(".pd-item") || t.closest(".pd-side") || t.closest(".pd-toolbar")
+      || t.closest(".pd-verbar") || t.closest(".pd-pending")) return;
+  PDFV.activeId = "";
+  pdDrawAllAnnots();
+  if (PDFV.side) pdRenderSide();
+});
+
+/** 导出「带批注的 PDF」：后端把 sidecar 批注写成标准 /Highlight 注解挂进 /Annots。 */
+async function pdExportPdf() {
+  if (PDFV.unsaved) { pdToast("先点「保存为 v1」再导出"); return; }
+  if (PDFV.kind === "docx") { await pdExportDocxFile(); return; }
+  if (!PDFV.cur) { pdToast("先打开一份 PDF"); return; }
+  if (!PDFV.annots.filter((a) => !a.draft).length) { pdToast("还没有批注可导出"); return; }
+  pdToast("正在生成带批注的 PDF…");
+  try {
+    await pdSaveNow();
+    if (PDFV.saveTimer) { clearTimeout(PDFV.saveTimer); PDFV.saveTimer = 0; }
+    const r = await fetch(API_BASE + "/api/modules/pdf/export/" + PDFV.cur.id + "?v=" + (PDFV.ver || 1));
+    const ct = r.headers.get("content-type") || "";
+    if (!r.ok || ct.indexOf("json") >= 0) {
+      const j = await r.json().catch(() => ({}));
+      pdToast(j.message || "导出失败");
+      return;
+    }
+    const blob = await r.blob();
+    const name = (PDFV.cur.pdfName || PDFV.cur.name || "未命名.pdf").replace(/\.pdf$/i, "");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name + "-带批注.pdf";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    pdToast("已导出带批注的 PDF，WPS 打开就能看到");
+  } catch (e) {
+    pdToast("导出失败：" + (e && e.message ? e.message : e));
+  }
+}
+
+/* ---------------- 保存 / 导出 ---------------- */
+
+function pdScheduleSave() {
+  pdCountRefresh();
+  clearTimeout(PDFV.saveTimer);
+  PDFV.saveTimer = setTimeout(pdSaveNow, 600);
+}
+
+async function pdSaveNow() {
+  if (!PDFV.cur || PDFV.readonly) return;
+  const payload = PDFV.annots
+    .filter((a) => !a.draft)
+    .map((a) => ({ id: a.id, page: a.page, rects: a.rects, text: a.text, note: a.note, author: a.author, time: a.time }));
+  try {
+    const r = await fetch(API_BASE + "/api/modules/pdf/annots/" + PDFV.cur.id + "?v=" + (PDFV.ver || 1), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ annots: payload, fileDrop: PDFV.fileDrop || [] }),
+    });
+    const j = await r.json();
+    if (!j.success) pdToast(j.message || "保存失败");
+  } catch (e) { /* 断网时静默 */ }
+}
+
+
+/* ---------------- 版本比对（只比文字，不比批注） ---------------- */
+
+async function pdCompare() {
+  if (!PDFV.cur) { pdToast("先打开一份文档"); return; }
+  if (!PDFV.pending) { pdToast("先上传一个新版本"); return; }
+  if (PDFV.kind === "docx") { pdCompareDocx(); return; }
+  pdInitLib();
+  const cmp = document.getElementById("pd-cmp");
+  const stage = document.getElementById("pd-stage");
+  const side = document.getElementById("pd-side");
+  if (cmp) cmp.style.display = "";
+  if (stage) stage.style.display = "none";
+  if (side) side.style.display = "none";
+  PDFV.cmp = true;
+  PDFV.cmpRev = null;
+  const at = document.getElementById("pd-cmp-a-t");
+  const bt = document.getElementById("pd-cmp-b-t");
+  if (at) at.textContent = "旧版本 v" + PDFV.ver + "（当前）";
+  if (bt) bt.textContent = "新版本 v" + PDFV.pending.v + "（待确认）";
+  pdToast("正在比对…");
+  try {
+    const url = API_BASE + "/api/modules/pdf/file/" + PDFV.cur.id + "?v=";
+    const [a, b] = await Promise.all([
+      PDFV.lib.getDocument({ url: url + PDFV.ver }).promise,
+      PDFV.lib.getDocument({ url: url + "pending" }).promise,
+    ]);
+    PDFV.cmpA = a;
+    PDFV.cmpB = b;
+    const as = document.getElementById("pd-cmp-a-s");
+    const bs = document.getElementById("pd-cmp-b-s");
+    if (as) as.textContent = a.numPages + " 页";
+    if (bs) bs.textContent = b.numPages + " 页";
+    await pdRenderCmp();
+    const [ta, tb] = await Promise.all([pdExtractText(a), pdExtractText(b)]);
+    PDFV.diff = pdBuildDiff(ta, tb);
+    pdRenderDiff();
+    pdToast(PDFV.diff.length ? "找到 " + PDFV.diff.length + " 处内容差异" : "两份内容一致");
+  } catch (e) {
+    pdToast("比对失败：" + (e && e.message ? e.message : e));
+  }
+}
+
+/* Word 的比对：两栏各自渲染一版，差异列表还是走同一套文本 diff */
+async function pdCompareDocx() {
+  const cmp = document.getElementById("pd-cmp");
+  const stage = document.getElementById("pd-stage");
+  const side = document.getElementById("pd-side");
+  if (cmp) cmp.style.display = "";
+  if (stage) stage.style.display = "none";
+  if (side) side.style.display = "none";
+  PDFV.cmp = true;
+  const at = document.getElementById("pd-cmp-a-t");
+  const bt = document.getElementById("pd-cmp-b-t");
+  if (at) at.textContent = "旧版本 v" + PDFV.ver + "（当前）";
+  if (bt) bt.textContent = "新版本 v" + PDFV.pending.v + "（待确认）";
+  pdToast("正在比对…");
+  try {
+    const [ba, bb] = await Promise.all([
+      pdFetchBytes(PDFV.cur.id, PDFV.ver),
+      pdFetchBytes(PDFV.cur.id, "pending"),
+    ]);
+    const [ma, mb] = await Promise.all([DOCX.load(ba), DOCX.load(bb)]);
+    pdRenderCmpDocx(ma, mb);
+    // 比对用「看到的文字」：旧版里被划掉的字也保留，
+    // 否则会把旧版自己删掉的字算成新版本「新增」，两头对不上。
+    const ta = { text: DOCX.blocksText(ma.blocks, { final: false }).join("\n"), marks: [{ page: 0, start: 0 }] };
+    const tb = { text: DOCX.blocksText(mb.blocks, { final: false }).join("\n"), marks: [{ page: 0, start: 0 }] };
+    PDFV.cmpRev = { del: pdRevTexts(ma), ins: pdRevTexts(mb, "ins") };
+    PDFV.diff = pdBuildDiff(ta, tb).map((d) => ({ ...d, page: 0 }));
+    pdRenderDiff();
+    pdToast(PDFV.diff.length ? "找到 " + PDFV.diff.length + " 处内容差异" : "两份内容一致");
+  } catch (e) {
+    pdToast("比对失败：" + (e && e.message ? e.message : e));
+  }
+}
+
+function pdRenderCmpDocx(ma, mb) {
+  const host = document.getElementById("pd-cmp");
+  const colW = Math.max(300, (host ? host.clientWidth - 268 - 32 : 700) / 2);
+  for (const [key, model] of [["a", ma], ["b", mb]]) {
+    const box = document.getElementById("pd-cmp-" + key);
+    if (!box) continue;
+    box.innerHTML = "";
+    const holder = document.createElement("div");
+    holder.className = "dx-cmp-scale";
+    box.appendChild(holder);
+    const out = DOCX.render(holder, model);
+    const k = Math.min(1, (colW - 10) / 794);
+    out.wrap.style.transform = "scale(" + k + ")";
+    holder.style.height = Math.ceil(out.paper.offsetHeight * k) + "px";
+    const s = document.getElementById("pd-cmp-" + key + "-s");
+    if (s) s.textContent = "Word · " + model.blocks.filter((b) => b.type === "p").length + " 段";
+  }
+}
+
+function pdCloseCompare(silent) {
+  if (!PDFV.cmp) return;
+  PDFV.cmp = false;
+  PDFV.cmpA = null;
+  PDFV.cmpB = null;
+  PDFV.cmpRev = null;
+  const cmp = document.getElementById("pd-cmp");
+  const stage = document.getElementById("pd-stage");
+  const side = document.getElementById("pd-side");
+  if (cmp) { cmp.style.display = "none"; }
+  if (stage) stage.style.display = "";
+  if (side) side.style.display = "";
+  ["pd-cmp-a", "pd-cmp-b"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = "";
+  });
+  if (!silent) pdToast("已退出比对");
+}
+
+async function pdRenderCmp() {
+  const host = document.getElementById("pd-cmp");
+  if (!host) return;
+  const colW = Math.max(300, (host.clientWidth - 268 - 32) / 2);
+  const p1 = await PDFV.cmpA.getPage(1);
+  const base = p1.getViewport({ scale: 1 });
+  PDFV.cmpZoom = Math.max(0.35, Math.min(1.4, (colW - 28) / base.width));
+  for (const key of ["a", "b"]) {
+    const doc = key === "a" ? PDFV.cmpA : PDFV.cmpB;
+    const box = document.getElementById("pd-cmp-" + key);
+    if (!box || !doc) continue;
+    box.innerHTML = "";
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const vp = page.getViewport({ scale: PDFV.cmpZoom });
+      const wrap = document.createElement("div");
+      wrap.className = "pd-cmp-page";
+      wrap.dataset.page = String(n);
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.floor(vp.width));
+      cv.height = Math.max(1, Math.floor(vp.height));
+      wrap.appendChild(cv);
+      const tag = document.createElement("div");
+      tag.className = "pd-cmp-tag";
+      tag.textContent = "第 " + n + " 页";
+      wrap.appendChild(tag);
+      box.appendChild(wrap);
+      await page.render({ canvasContext: cv.getContext("2d"), viewport: vp }).promise;
+    }
+  }
+}
+
+function pdSyncScroll(from) {
+  const a = document.getElementById("pd-cmp-a");
+  const b = document.getElementById("pd-cmp-b");
+  if (!a || !b) return;
+  const src = from === "a" ? a : b;
+  const dst = from === "a" ? b : a;
+  const sa = src.scrollHeight - src.clientHeight;
+  const da = dst.scrollHeight - dst.clientHeight;
+  if (sa <= 0 || da <= 0) return;
+  dst.scrollTop = (src.scrollTop / sa) * da;
+}
+
+async function pdExtractText(doc) {
+  let text = "";
+  const marks = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const page = await doc.getPage(n);
+    const tc = await page.getTextContent();
+    const rows = [];
+    tc.items.forEach((it) => {
+      if (!it.str || !it.str.trim()) return;
+      const y = it.transform[5];
+      const h = Math.abs(it.transform[3]) || 10;
+      let row = rows.find((r) => Math.abs(r.y - y) < Math.max(3, h * 0.5));
+      if (!row) { row = { y: y, parts: [] }; rows.push(row); }
+      row.parts.push({ x: it.transform[4], s: it.str });
+    });
+    rows.sort((p, q) => q.y - p.y);
+    marks.push({ page: n, start: text.length });
+    rows.forEach((r) => {
+      r.parts.sort((p, q) => p.x - q.x);
+      let s = "";
+      r.parts.forEach((p) => { s += p.s; });
+      // NFKC：PDF 里有些字取到康熙部首码位（⼈ / ⽉），归一成正常汉字
+      s = s.normalize("NFKC").replace(/\s+/g, "");
+      // 页码会随版本变，直接抠掉这段，而不是整行丢掉——页脚有时会和标题挤在一行
+      s = s.replace(/第?\d+[页⻚]\/?共\d+[页⻚]/g, "").replace(/^\d+\/\d+$/, "");
+      if (s) text += s;
+    });
+  }
+  return { text: text, marks: marks };
+}
+
+
+/** Myers 差分（diff-match-patch 的 bisect 实现），返回 [[0,同],[-1,删],[1,增]] 序列。 */
+function pdDiffMain(a, b) {
+  if (a === b) return a ? [[0, a]] : [];
+  if (!a.length) return [[1, b]];
+  if (!b.length) return [[-1, a]];
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  let j = 0;
+  while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+  const pre = a.slice(0, i);
+  const suf = j ? a.slice(a.length - j) : "";
+  const mid = pdDiffBisect(a.slice(i, a.length - j), b.slice(i, b.length - j));
+  const out = [];
+  if (pre) out.push([0, pre]);
+  for (let k = 0; k < mid.length; k++) out.push(mid[k]);
+  if (suf) out.push([0, suf]);
+  return out;
+}
+
+function pdDiffBisect(a, b) {
+  const n = a.length;
+  const m = b.length;
+  const maxD = Math.ceil((n + m) / 2);
+  const off = maxD;
+  const len = 2 * maxD + 2;
+  const v1 = new Int32Array(len).fill(-1);
+  const v2 = new Int32Array(len).fill(-1);
+  v1[off + 1] = 0;
+  v2[off + 1] = 0;
+  const delta = n - m;
+  const front = delta % 2 !== 0;
+  let k1start = 0;
+  let k1end = 0;
+  let k2start = 0;
+  let k2end = 0;
+  for (let d = 0; d < maxD; d++) {
+    for (let k1 = -d + k1start; k1 <= d - k1end; k1 += 2) {
+      const k1off = off + k1;
+      let x1 = (k1 === -d || (k1 !== d && v1[k1off - 1] < v1[k1off + 1])) ? v1[k1off + 1] : v1[k1off - 1] + 1;
+      let y1 = x1 - k1;
+      while (x1 < n && y1 < m && a[x1] === b[y1]) { x1++; y1++; }
+      v1[k1off] = x1;
+      if (x1 > n) k1end += 2;
+      else if (y1 > m) k1start += 2;
+      else if (front) {
+        const k2off = off + delta - k1;
+        if (k2off >= 0 && k2off < len && v2[k2off] !== -1) {
+          const x2 = n - v2[k2off];
+          if (x1 >= x2) return pdDiffSplit(a, b, x1, y1);
+        }
+      }
+    }
+    for (let k2 = -d + k2start; k2 <= d - k2end; k2 += 2) {
+      const k2off = off + k2;
+      let x2 = (k2 === -d || (k2 !== d && v2[k2off - 1] < v2[k2off + 1])) ? v2[k2off + 1] : v2[k2off - 1] + 1;
+      let y2 = x2 - k2;
+      while (x2 < n && y2 < m && a[n - x2 - 1] === b[m - y2 - 1]) { x2++; y2++; }
+      v2[k2off] = x2;
+      if (x2 > n) k2end += 2;
+      else if (y2 > m) k2start += 2;
+      else if (!front) {
+        const k1off = off + delta - k2;
+        if (k1off >= 0 && k1off < len && v1[k1off] !== -1) {
+          const x1 = v1[k1off];
+          const y1 = off + x1 - k1off;
+          if (x1 >= n - x2) return pdDiffSplit(a, b, x1, y1);
+        }
+      }
+    }
+  }
+  return [[-1, a], [1, b]];
+}
+
+function pdDiffSplit(a, b, x, y) {
+  return pdDiffMain(a.slice(0, x), b.slice(0, y)).concat(pdDiffMain(a.slice(x), b.slice(y)));
+}
+
+/** 字符级差异块：{pos, del, add} */
+function pdDiffGroups(a, b) {
+  const ops = pdDiffMain(a, b);
+  const groups = [];
+  let pos = 0;
+  let i = 0;
+  while (i < ops.length) {
+    if (ops[i][0] === 0) { pos += ops[i][1].length; i++; continue; }
+    const at = pos;
+    let dels = "";
+    let adds = "";
+    while (i < ops.length && ops[i][0] !== 0) {
+      if (ops[i][0] === -1) { dels += ops[i][1]; pos += ops[i][1].length; }
+      else { adds += ops[i][1]; }
+      i++;
+    }
+    groups.push({ pos: at, del: dels, add: adds });
+  }
+  return groups;
+}
+
+/** 字符级差异块，同时记住它在两版里的位置。
+ *  换行只是段落划分，不算内容改动（段数变了不该冒出一条差异）。 */
+function pdDiffGroupsBoth(a, b) {
+  const ops = pdDiffMain(a, b);
+  const out = [];
+  let pa = 0;
+  let pb = 0;
+  let i = 0;
+  while (i < ops.length) {
+    if (ops[i][0] === 0) { pa += ops[i][1].length; pb += ops[i][1].length; i++; continue; }
+    const sA = pa;
+    const sB = pb;
+    let dels = "";
+    let adds = "";
+    while (i < ops.length && ops[i][0] !== 0) {
+      if (ops[i][0] === -1) { dels += ops[i][1]; pa += ops[i][1].length; }
+      else { adds += ops[i][1]; pb += ops[i][1].length; }
+      i++;
+    }
+    const del = dels.replace(/\n/g, "");
+    const add = adds.replace(/\n/g, "");
+    if (!del && !add) continue;          // 纯换行差异，丢掉
+    if (del && del === add) continue;    // 抖动，等于没改
+    out.push({ startA: sA, endA: pa, startB: sB, endB: pb, del: del, add: add });
+  }
+  return out;
+}
+
+/** 只把「同一处替换」的两段并起来：中间最多隔 1 个字，再多就是两处改动，各列一条。 */
+function pdDiffMergeNear(a, b, groups) {
+  const out = [];
+  groups.forEach((g) => {
+    const last = out[out.length - 1];
+    if (last) {
+      const gapA = g.startA - last.endA;
+      const gapB = g.startB - last.endB;
+      const bothRepl = last.del && last.add && g.del && g.add;
+      const tight = gapA === 0 && gapB === 0;
+      if ((tight || (bothRepl && gapA <= 1 && gapB <= 1)) && gapA >= 0 && gapB >= 0) {
+        last.del += a.slice(last.endA, g.startA) + g.del;
+        last.add += b.slice(last.endB, g.startB) + g.add;
+        last.endA = g.endA;
+        last.endB = g.endB;
+        return;
+      }
+    }
+    out.push({ startA: g.startA, endA: g.endA, startB: g.startB, endB: g.endB, del: g.del, add: g.add });
+  });
+  return out;
+}
+
+function pdPageOf(marks, pos) {
+  let page = 1;
+  for (let i = 0; i < marks.length; i++) {
+    if (pos >= marks[i].start) page = marks[i].page;
+  }
+  return page;
+}
+
+function pdClip(t, max) {
+  const lim = max || 70;
+  const s = (t || "").trim();
+  if (!s) return "";
+  return s.length > lim ? s.slice(0, lim - 1) + "…" : s;
+}
+
+/** 取一组段落里自带修订的文字（旧版被划掉的字），用来解释「为什么正文有红线」。 */
+function pdRevTexts(model, kind) {
+  const want = kind || "del";
+  const out = [];
+  const one = (p) => {
+    let s = "";
+    (p.runs || []).forEach((r) => { if (r.k === want && r.t) s += r.t; });
+    if (s.trim()) out.push(s);
+  };
+  (model.blocks || []).forEach((b) => {
+    if (b.type === "p") one(b);
+    else if (b.type === "table") b.rows.forEach((row) => row.forEach((cell) => cell.forEach(one)));
+  });
+  return out;
+}
+
+/** 第 pos 个字落在第几段（按换行数），用于定位。 */
+function pdSegOf(text, pos) {
+  let n = 1;
+  for (let i = 0; i < pos && i < text.length; i++) if (text[i] === "\n") n++;
+  return n;
+}
+
+function pdBuildDiff(ta, tb) {
+  const A = ta.text || "";
+  const B = tb.text || "";
+  const hasLine = A.indexOf("\n") >= 0 || B.indexOf("\n") >= 0;
+  const groups = pdDiffMergeNear(A, B, pdDiffGroupsBoth(A, B));
+  const PRE = 14;
+  const POST = 10;
+  // 上下文不跨段：段落边界在哪就断在哪，否则一条改动会带到隔壁段的字
+  const back = (t, pos) => {
+    const seg = t.slice(Math.max(0, pos - PRE), pos);
+    const k = seg.lastIndexOf("\n");
+    if (k >= 0) return { s: seg.slice(k + 1), cut: false };
+    return { s: seg, cut: pos > PRE };
+  };
+  const fore = (t, pos) => {
+    const seg = t.slice(pos, pos + POST);
+    const k = seg.indexOf("\n");
+    if (k >= 0) return { s: seg.slice(0, k), cut: false };
+    return { s: seg, cut: pos + POST < t.length };
+  };
+  return groups.map((g) => {
+    const bA = back(A, g.startA);
+    const fA = fore(A, g.endA);
+    const bB = back(B, g.startB);
+    const fB = fore(B, g.endB);
+    return {
+      kind: g.del && g.add ? "mod" : (g.add ? "add" : "del"),
+      page: pdPageOf(ta.marks || [], g.startA),
+      seg: hasLine ? pdSegOf(A, g.startA) : 0,
+      segB: hasLine ? pdSegOf(B, g.startB) : 0,
+      oldText: g.del,
+      newText: g.add,
+      beforeA: (bA.cut ? "…" : "") + bA.s,
+      afterA: fA.s + (fA.cut ? "…" : ""),
+      beforeB: (bB.cut ? "…" : "") + bB.s,
+      afterB: fB.s + (fB.cut ? "…" : ""),
+    };
+  });
+}
+
+function pdRenderDiff() {
+  const list = document.getElementById("pd-diff-list");
+  const cnt = document.getElementById("pd-diff-n");
+  if (!list) return;
+  const items = PDFV.diff || [];
+  if (cnt) cnt.textContent = items.length + " 处";
+  if (!items.length) {
+    list.innerHTML = '<div class="pd-diff-empty">两份文档的内容一致<br><span>批注不参与比对</span></div>';
+    return;
+  }
+  const nd = items.filter((d) => d.kind === "del").length;
+  const na = items.filter((d) => d.kind === "add").length;
+  const nm = items.filter((d) => d.kind === "mod").length;
+  const parts = [];
+  if (nm) parts.push("修改 " + nm);
+  if (nd) parts.push("删除 " + nd);
+  if (na) parts.push("新增 " + na);
+  const rev = PDFV.cmpRev || null;
+  const revNote = rev && rev.del.length
+    ? '<div class="pd-diff-note">旧版本自带 ' + rev.del.length + " 处删除修订（" +
+      rev.del.map((t) => pdClip(t, 10)).join("、") + "），是旧版文件里就有的，不算版本差异</div>"
+    : "";
+  const sum = '<div class="pd-diff-sum">新版本共 ' + items.length + " 处改动（" + parts.join(" · ") + "），点任一条定位</div>" + revNote;
+  list.innerHTML = sum + items.map((d, i) => {
+    const cls = d.kind === "mod" ? "mod" : d.kind === "add" ? "add" : "del";
+    const head = d.kind === "mod" ? "修改" : d.kind === "add" ? "新增" : "删除";
+    const where = d.page ? "第 " + d.page + " 页" : (d.seg ? "第 " + d.seg + " 段" : "全文");
+    const oldRow = d.oldText
+      ? '<div class="pd-diff-line del"><b>旧</b>' + escapeHtml(d.beforeA) + "<mark>" + escapeHtml(pdClip(d.oldText, 120)) + "</mark>" + escapeHtml(d.afterA) + "</div>"
+      : '<div class="pd-diff-line ctx"><b>旧</b>' + escapeHtml(d.beforeA + d.afterA) + "</div>";
+    const newRow = d.newText
+      ? '<div class="pd-diff-line add"><b>新</b>' + escapeHtml(d.beforeB) + "<mark>" + escapeHtml(pdClip(d.newText, 120)) + "</mark>" + escapeHtml(d.afterB) + "</div>"
+      : '<div class="pd-diff-line ctx"><b>新</b>' + escapeHtml(d.beforeB + d.afterB) + "</div>";
+    return '<div class="pd-diff-item ' + cls + '" onclick="pdJumpDiff(' + i + ')">' +
+      '<div class="pd-diff-h"><span class="t ' + cls + '">' + head + '</span><span class="p">' + where + " · " + (i + 1) + "/" + items.length + "</span></div>" +
+      oldRow + newRow +
+      "</div>";
+  }).join("");
+}
+
+/** 点差异条目：PDF 跳到那一页，Word 滚到那一段并闪一下。 */
+function pdJumpDiff(i) {
+  const d = (PDFV.diff || [])[i];
+  if (!d) return;
+  if (d.page) { pdJumpCmpPage(d.page); return; }
+  ["a", "b"].forEach((k) => {
+    const box = document.getElementById("pd-cmp-" + k);
+    if (!box) return;
+    const seg = k === "a" ? d.seg : (d.segB || d.seg);
+    if (!seg) return;
+    const el = box.querySelectorAll(".dx-p")[seg - 1];
+    if (!el) return;
+    const r1 = el.getBoundingClientRect();
+    const r2 = box.getBoundingClientRect();
+    box.scrollTo({ top: box.scrollTop + (r1.top - r2.top) - 24, behavior: "smooth" });
+    el.classList.remove("dx-flash");
+    void el.offsetWidth;
+    el.classList.add("dx-flash");
+    setTimeout(() => el.classList.remove("dx-flash"), 1600);
+  });
+}
+
+function pdJumpCmpPage(n) {
+  ["a", "b"].forEach((k) => {
+    const box = document.getElementById("pd-cmp-" + k);
+    if (!box) return;
+    const el = box.querySelector('.pd-cmp-page[data-page="' + n + '"]');
+    if (el) box.scrollTo({ top: el.offsetTop - 10, behavior: "smooth" });
+  });
+}
+
+function pdNow() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+let pdToastTimer = 0;
+function pdToast(msg) {
+  let el = document.getElementById("pd-toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "pd-toast";
+    el.className = "pd-toast";
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.style.display = "";
+  clearTimeout(pdToastTimer);
+  pdToastTimer = setTimeout(() => { el.style.display = "none"; }, 2000);
+}
+
+/* ---------------- 事件绑定 ---------------- */
+
+document.addEventListener("mouseup", (e) => {
+  if (!document.querySelector(".pd-root")) return;
+  if (e.target && e.target.closest && e.target.closest(".pd-side, .pd-bar, .pd-proj")) return;
+  setTimeout(pdOnMouseUp, 10);
+});
+
+(function pdDrag() {
+  document.addEventListener("dragover", (e) => {
+    const stage = document.getElementById("pd-stage");
+    if (!stage) return;
+    const inStage = stage.contains(e.target);
+    if (!inStage) return;
+    e.preventDefault();
+    stage.classList.add("dragover");
+  });
+  document.addEventListener("dragleave", (e) => {
+    const stage = document.getElementById("pd-stage");
+    if (!stage) return;
+    if (e.target === stage) stage.classList.remove("dragover");
+  });
+  document.addEventListener("drop", (e) => {
+    const stage = document.getElementById("pd-stage");
+    if (!stage || !stage.contains(e.target)) return;
+    e.preventDefault();
+    stage.classList.remove("dragover");
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) pdOnVersionFile({ files: [f], value: "" });
+  });
+})();
+
+
+/* ---------------- 拖框选择：从空白、字间拖出一个框，命中的字都算选中 ---------------- */
+let pdMarq = null;
+
+function pdMarqClear() {
+  if (pdMarq && pdMarq.sheet) {
+    const box = pdMarq.sheet.querySelector(".pd-marquee");
+    if (box) box.remove();
+  }
+  pdMarq = null;
+}
+
+document.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  const work = document.getElementById("pd-work");
+  if (!work || work.style.display === "none" || !PDFV.doc) return;
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest(".pd-card") || t.closest(".pd-side") || t.closest(".pd-toolbar")) return;
+  const sheet = t.closest(".pd-sheet");
+  if (!sheet) return;
+  // 从字形上起拖交给浏览器原生选词；从空白、字间起拖才走框选
+  if (t.closest(".textLayer span")) { pdMarq = null; return; }
+  const r = sheet.getBoundingClientRect();
+  pdMarq = { sheet, pageRect: r, x0: e.clientX - r.left, y0: e.clientY - r.top, moved: false, box: null };
+});
+
+document.addEventListener("mousemove", (e) => {
+  if (!pdMarq) return;
+  const r = pdMarq.pageRect;
+  const x = Math.max(0, Math.min(r.width, e.clientX - r.left));
+  const y = Math.max(0, Math.min(r.height, e.clientY - r.top));
+  if (!pdMarq.moved && Math.abs(x - pdMarq.x0) < 3 && Math.abs(y - pdMarq.y0) < 3) return;
+  pdMarq.moved = true;
+  let box = pdMarq.sheet.querySelector(".pd-marquee");
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "pd-marquee";
+    pdMarq.sheet.appendChild(box);
+  }
+  let left = Math.min(pdMarq.x0, x);
+  let top = Math.min(pdMarq.y0, y);
+  const w = Math.abs(x - pdMarq.x0);
+  let h = Math.abs(y - pdMarq.y0);
+  // 横向拖一条线时框会扁成 0 高，命中不了任何字：给一个最小高度，视觉上也看得见
+  if (h < 16) { top -= (16 - h) / 2; h = 16; }
+  if (w < 8) { left -= (8 - w) / 2; }
+  box.style.left = left + "px";
+  box.style.top = top + "px";
+  box.style.width = w + "px";
+  box.style.height = h + "px";
+  pdMarq.box = { left, top, w, h };
+});
+
+document.addEventListener("mouseup", () => {
+  if (!pdMarq) return;
+  const st = pdMarq;
+  pdMarqClear();
+  if (!st.moved || !st.box) return;
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed && sel.toString().trim()) return; // 原生选区优先
+  pdMarqueeToAnnot(st.sheet, st.box, st.pageRect);
+});
+
+function pdMarqueeToAnnot(sheet, box, pageRect) {
+  if (PDFV.rendering) return;
+  const hits = [];
+  let txt = "";
+  sheet.querySelectorAll(".textLayer span").forEach((sp) => {
+    const cr = sp.getBoundingClientRect();
+    const left = cr.left - pageRect.left;
+    const top = cr.top - pageRect.top;
+    const ix = Math.min(left + cr.width, box.left + box.w) - Math.max(left, box.left);
+    const iy = Math.min(top + cr.height, box.top + box.h) - Math.max(top, box.top);
+    if (ix > 1 && iy > 1 && cr.width > 0.5 && cr.height > 0.5) {
+      hits.push(cr);
+      txt += sp.textContent;
+    }
+  });
+  if (!hits.length) return;
+  const pageNo = parseInt(sheet.dataset.page, 10) || 1;
+  const clean = txt.replace(/[\u0000-\u001f]/g, "").replace(/\s+/g, " ").trim().slice(0, 300);
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  return pdAddAnnot(pageNo, pdNormRects(hits, pageRect), clean);
+}
+
+window.addEventListener("resize", () => {
+  if (!document.querySelector(".pd-root") || !PDFV.doc) return;
+  pdLayoutDocWidth();
+});

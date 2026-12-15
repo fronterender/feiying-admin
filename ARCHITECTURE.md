@@ -1766,3 +1766,731 @@ iframe 列表、列表页输入框与按钮、列表页正文、顶层正文、�
 - 29 passed（live_check 默认 ignore）；8899 已用新二进制重启，`/js/liman.js` 含 v4.57。
 
 **未验证项**：真机（Windows exe）仍需重新打包跑一次。若新版仍失败，诊断里现在能直接看到：`pwdVia`（密码怎么进去的）、`登录按钮`（点到哪个元素）、`登录接口`（服务端返回的 `code/message`）——按这三点即可判定是凭证问题、还是页面交互问题。
+
+## v4.58（理文登录：只认可见密码框 + 三档输入 + 空密码自愈）
+
+真机 v4.57 诊断的决定性信息有三条，指向同一个根因：
+
+- `pwdVia=setVal` + `密码框没拿到焦点` —— 真实键盘输入没落到框里；
+- 页面正文出现 **「密码不能为空」** —— 这是页面自己的表单校验，说明 Vue state 里密码是空的；
+- `--- 登录接口 ---` 里**只有** `getUserOrganizationList`（带出单位），**没有任何 `/login` 请求** —— 提交被前端校验拦住，请求根本没发出；
+- 另外 `打开登录页 ms=32234`（等满 30s 才“就绪”），说明 `LOGIN_READY_JS` 判就绪用的密码框选错了对象。
+
+结论：页面上不止一个 `input[type=password]`（「单点登入」区块里那个是隐藏的），`querySelector` 按文档顺序取到了隐藏框——密码填进隐藏框、就绪判断永远为假、可见框始终为空。
+
+改法：
+
+- **所有密码框选择统一改成「可见优先」**：`PWS.find(i => i.offsetParent !== null) || PWS[0]`，涉及 `LOGIN_READY_JS`、`LOGIN_SUBMIT_JS`、`PWD_LEN_JS`、prep 与 setVal 兜底共 5 处；prep 回传 `pwCount/pwVisible/pwRect`。
+- **密码输入改三档兜底**：真实鼠标点密码框坐标（`click_point`，用 `pwRect`）→ `Input.insertText` → 长度不符就清空后**逐字符 keyDown/keyUp**（`type_text`，能覆盖只监听键盘事件的自研校验）→ 仍不符才用原生 setter。`pwdVia` 记录 `keyboard / keys / setVal`。
+- **空密码自愈**：提交后 2s 若仍不在首页，且页面文本出现「密码不能为空 / 请输入密码」之类（`PAGE_HINT_JS`），就清空重敲密码再提交一次，`pwdVia=keys-retry`，再等 2.2s 复查。
+- **诊断增强**：`pageHint` 回传页面自己弹的校验文案；失败信息直接写「登录没通过：页面提示「密码不能为空」」；诊断文本新增 `密码框: 共 N 个，可见 M 个`、步骤里带 `ready/pwCount/pwVisible/pwdVia/hint`。
+- `open_login_page` 的步骤回传 `pw`（`{count, visible}`），一眼看出页面到底几个密码框。
+
+验证：`cargo check` / `cargo build` 通过；mock 流程测试 `pwdLen=6`、`pwdVia=keyboard`、`ready=true`、`pwCount=1`、`pwVisible=true`、`netLog` 有 `/api/login` 且 200；`cargo test` 29 passed；8899 已重启（pid 变更），`/js/liman.js` 含 v4.58，`/` 35 处 `?v=4.58`。
+
+**未验证项**：真机仍需重新打包 exe 跑一次。若仍失败，诊断里 `密码框: 共 N 个，可见 M 个` 与 `pageHint` 能直接区分两种情况——M=0（页面上没有可见密码框，选择器还要再改）或 `pageHint` 为空且 `netLog` 有 `/login`（那就是凭证真错）。
+
+## PDF 批注（仿 WPS「批注」模式）
+
+模块 key `pdf`，cargo feature `pdf`，前端入口 `?page=pdf`。
+
+**范围**：只做批注，不做 PDF 编辑。打开、翻页、缩放、划词高亮、批注卡、批注模式、隐藏批注、批注管理、导出。
+
+**渲染**：前端 `pdf.js 3.11.174`（`frontend/vendor/pdfjs/`，本地文件，不依赖 CDN，单文件 exe 也能用）。
+每页一个 `.pd-sheet`：底层 `<canvas>`（`devicePixelRatio` 上限 2，避免 4K 屏爆内存）+ 透明 `textLayer`（划词用）+ 高亮层 + 引线 SVG + 卡片容器。
+
+**坐标**：批注存的是**归一化比例**（0~1，相对页宽/页高），缩放、换设备都不会偏。
+`pdMergeRects` 先把 pdf.js 的逐字符矩形并成整行——子集字体的 PDF 会一个字符一个 rect，不合并高亮会变成一串小方块。
+
+**交互**：
+
+- 「高亮文本」：选中文字即加黄色高亮，不建卡片（纯标注）。
+- 「批注模式」：选中文字直接建卡并聚焦输入框，`Cmd/Ctrl+Enter` 提交。
+- 点已有高亮 → 展开/补写批注；右侧虚线引线从高亮右端连到卡片，卡片同一列自动避让。
+- 隐藏批注：高亮、卡片、引线一起隐藏（`PDFV.hideAnnots`）。
+- 批注管理：右侧 296px 面板，按页排序，点条目跳转并闪烁定位。
+- 开关面板 / 窗口变化时 `pdFitWidth()` 自动选缩放，保证「纸张 + 批注轨」都放得下。
+
+**存储**（sidecar，不动原 PDF）：
+
+- 文件：`<数据根>/.platform_data/pdf/{id}.pdf`，索引 `index.json`。
+- 批注：`{id}.annots.json`，结构 `[{id, page, rects[], text, note, author, time}]`。
+- 接口：`POST /upload?name=`（body 直接是字节）、`GET /files`、`GET /file/:id`、`DELETE /file/:id`、`GET|PUT /annots/:id`。
+- 单文件上限 200MB（`DefaultBodyLimit`），批注 JSON 20MB。
+- 选择 sidecar 而不是写 PDF 标注：原件不被改坏、签名不失效、一份 PDF 可以多轮批注；代价是「WPS/Adobe 直接打开看不到批注」，要那种效果得另做导出（写 `/Highlight`、`/Text` 标准 annotation）。
+
+**示例文档**：`frontend/vendor/sample.pdf`（Chrome `--print-to-pdf` 生成的中文两页文档），首次进入自动上传并打开，空库时也有东西可看。
+
+**截图验证的坑**：`chrome --headless --screenshot` 会卡在 `page.render()`——pdf.js 的分片渲染靠 `requestAnimationFrame`，无头环境的 rAF 不推进。`index.html` 里加了 `?pddebug=1` 时把 rAF 换成 `setTimeout` 的补丁；正式截图走 `scripts/shot_pdf_annot.py`（CDP + 真实等待），不要用 `--screenshot`。
+
+**验证**：`cargo check/build` 通过；截图 `shots/pdf-annot.png`（两行高亮 + 引线 + 卡片）、批注管理面板、模块广场卡片均正常；刷新后批注从 sidecar 读回。
+
+### 导出 XFDF（与 WPS / Adobe 互通）
+
+WPS 的「导入批注」只认 **FDF / XFDF**，不认 TXT，所以工具栏「导出批注」做成两项：XFDF（给阅读器）和 TXT（给人看）。
+
+转换要点：
+
+- **坐标系**：本模块存归一化比例（0~1，左上原点），XFDF 要 PDF 用户空间（pt、左下原点）。`pw = rec.width / zoom` 就是页面 pt 宽（A4 实测 594.96×841.92）。
+- **页码**：XFDF `page` 是 0 基，页面上是 1 基，导出时减 1。
+- **QuadPoints**：`coords` 必须是 8 个数，顺序 左上、右上、左下、右下；`rect` 是 `left,bottom,right,top`。
+- **日期**：`D:YYYYMMDDHHmmSS+08'00'`，带时区，否则 WPS 里时间会显示成 UTC。
+- **中文**：文件按 UTF-8 写，`<contents>` 直接放中文，需要做 XML 转义。
+
+已知限制：
+
+- 跨行批注会拆成多条 `<highlight>`（PDF 单条注释只有一组 QuadPoints，Adobe 自己也这么拆），内容重复。
+- 页面带 `/Rotate 90/180` 时坐标会偏——pdf.js 的 viewport 已经旋转，而 XFDF 要未旋转的页面空间，目前没做逆变换。
+- 只导高亮+内容，不导「引线卡片」——那是阅读器 UI，PDF 标准里没有。
+
+### v4.60（导出「带批注的 PDF」：WPS 打开即见，无需导入）
+
+XFDF 要用户手工「导入批注」多一步，v4.60 加了一条直接把批注写进 PDF 本体的路：工具栏「导出批注 ▾」第一项「带批注的 PDF」。
+
+实现（`src/modules/pdf.rs` 的 `export_annotated` / `build_annotated`，路由 `GET /api/modules/pdf/export/:id`）：
+
+1. 读原件字节 + sidecar 批注 JSON；
+2. `lopdf::Document::load_mem` 解析（加密/损坏直接报错，不产出半成品）；
+3. 每条批注生成两样东西：
+   - **高亮** `/Subtype /Highlight`：`/QuadPoints` 放**所有行的四边形**（每 8 个数一组），`/Rect` 取并集 → 跨行批注在 WPS 里是一条，不是两三条；`/C [1 0.839 0]` + `/CA 0.45`（#FFD600 半透明）；`/T` 作者、`/Contents` 批注内容、`/M` 日期、`/NM` 唯一名、`/F 4` 可打印；
+   - **红色虚线引线 + 右侧便签图标**：都画进页面内容流（`q … RG 1 w [3 2] 0 d … m … l S Q` 画线，黄色小矩形 + 三条白线画便签）。**便签是图形，不是注释**——早先写成 `/Subtype /Text` 注释，WPS 把它和高亮当成两条批注，一条批注显示成两个卡片。同页多条按纵向错开，不叠在一起。
+4. `doc.add_object()` 拿到对象 id，push 进页面字典的 `/Annots`（原来是间接引用也展开成直接数组）；
+5. `save_to()` 输出到内存，以 `application/pdf` + `Content-Disposition: attachment` 返回。
+
+关键细节：
+
+- **中文必须 UTF-16BE + BOM**（`Object::String(bytes, StringFormat::Hexadecimal)`），否则 WPS/Adobe 里是乱码。
+- **不写 `/AP` 外观流**：PDF 规范要求阅读器按 `/QuadPoints` + `/C` 自行绘制高亮，实测 Chrome(PDFium) 正常显示，因此不生成外观流。
+- **坐标**：`pw = CropBox 宽`，`x = x0 + r.x*pw`，`y = y0 + ph - (r.y+r.h)*ph`，即归一化比例 → 用户空间 pt。
+- **引线的坑（重要）**：Skia 生成的 PDF，页面内容流开头有一个**全局 `cm`**（`.24 0 0 -.24 0 841.92 cm`，0.24 倍缩放 + 垂直翻转），它不在 `q` 里，`Q` 撤不掉。`/Contents` 是数组时所有流按一条流拼接，追加的流会继承这个 CTM，直接按 pt 画线会缩到页面左上角。解决：`initial_ctm_inverse()` 解出首条流的 `cm` 求逆（这份文档是 `4.1667 0 0 -4.1667 0 3508`），追加流开头先 `Q Q Q Q` 清栈再乘这个逆矩阵，然后才用标准页面坐标画。若首条流不是以 `cm` 开头（cm 在 `q` 内），则不补偿。
+- **`/Rotate ≠ 0` 直接拒绝**：前端坐标是"已经旋转后的显示坐标"，逆变换没做，宁可报错（提示改用 XFDF）也不产出位置偏移的文件。
+- **原文件不动**：导出是重写一份新 PDF，已签名的原件不会失效。
+
+验证数据（示例文档「项目变更说明」）：
+
+- 原件 258,795 B → 带批注 245,581 B；
+- Chrome(PDFium) 打开：`PCR变更之后总人力：…` 两行黄色高亮 + 红色虚线连到右侧黄色便签图标，位置与界面完全对应（`shots/pdf-annotated-chrome.png`）；
+- 一条批注只产生一个注释对象：页面 `/Annots` 只有 1 个引用，文件里 `/Subtype/Highlight` 1 个、`/Subtype/Text` 0 个（便签是画上去的图形）；
+- pdf.js 解析到 1 条注解：`Highlight`，`contents=注意变更内容`、`title=李延平`、`color=255,214,0`、`rect=[63,302.3,511.3,341.6]`；
+- QuickLook(PDFKit) 不画任何注释（连高亮都不画），不能用于验证注释渲染。
+
+界面截图：`shots/pdf-export-menu.png`（导出下拉三项：带批注的 PDF / XFDF / TXT）。
+
+已知限制：WPS 里卡片文字仍是它自己的批注气泡样式——PDF 里写中文文字必须内嵌字体，卡片的圆角/头像/多行排版做不到 1:1；要像素级一致只能把卡片在浏览器渲染成 PNG 再贴图。
+
+### v4.62（版本管理与 PDF 文档比对）
+
+一份文档变成一条版本线：上传的新文件先落成「待确认版本」，比对确认后才转正。
+
+**数据模型**
+
+```text
+PdfDoc     { id, name, versions: [PdfVersion], current, pending, size, annots, updated }
+PdfVersion { v, file, size, at, label }
+```
+
+- 文件命名：v1 沿用 `{id}.pdf`（老数据不用搬），v>=2 是 `{id}.v{n}.pdf`，待确认的是 `{id}.pending.pdf`；
+- 批注随版本：v1 是 `{id}.annots.json`，v>=2 是 `{id}.v{n}.annots.json`；
+- `load_index()` 会把只有 `size/name` 的老记录就地补成 `versions:[{v:1}], current:1`，升级后数据不用迁移。
+
+**接口**
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/api/modules/pdf/version/:id` | 上传待确认版本（不覆盖当前版） |
+| POST | `/api/modules/pdf/version/:id/commit` | 转正：`v = max(versions, current) + 1`，成为当前版 |
+| DELETE | `/api/modules/pdf/version/:id` | 放弃待确认版本 |
+| GET | `/api/modules/pdf/file/:id?v=n` / `?v=pending` | 取指定版本 / 待确认版本 |
+| GET / PUT | `/api/modules/pdf/annots/:id?v=n` | 指定版本的批注 |
+
+提交时会用 `std::fs::copy` 把上一版的批注复制给新版本。批注坐标是归一化的，版式变化不大时位置仍然对得上；不复制的话用户会以为批注丢了。
+
+**比对（纯前端，`frontend/js/pdf.js`）**
+
+1. 两栏：左当前版、右待确认版，各自用 pdf.js 渲染整份 PDF，按可滚动高度比例做页面级同步滚动；右侧 268px 固定差异面板；
+2. 取文字 `pdExtractText()`：每页按 y 聚行、按 x 排序拼行，然后去空白（断行/字号/行距不同都不产生差异）、`normalize("NFKC")`（PDF 里有些字取到康熙部首码位如 `⼈` `⽉`，归一后才能与普通文本对齐）、抠掉页码片段（`第n页/共m页`）；
+3. 差分：全文当成一条字符串，用 Myers（diff-match-patch 的 bisect 实现）求字符级差异，间隔 ≤ 6 的相邻差异合并成一条；
+4. 兜底核查：某条差异若「删掉的文字在新文件里仍然存在」（`indexOf >= 0`），视为算法次优，不报；
+5. 展示：每条差异给出旧/新两行，变化片段包 `<mark>`（红底=旧、绿底=新），标注页码，点击跳到对应页。
+
+**为什么按文字不按版式**：先做过「段落块」比较，段落切分靠行距阈值，而阈值随文档行高（1.5 / 1.95 / 2.0）漂移，同一篇文档报出 23 条伪差异。改成字符级对齐后降到 6 处，再补上合并与兜底核查，最后只剩真改动。
+
+**踩过的坑**
+
+- 页脚和标题会挤在同一行（`position: fixed` 在分页处错位），整行剔除会把标题一起删掉，所以只能抠页码片段；
+- 正则里写「页」匹配不到「⻚」（U+2EDA，部首补充区，NFKC 不转），要用字符集；
+- 行级 LCS 会把「一行拆成两行」当成两处改动，必须再做「组内拼接后相等就跳过」的判定；
+- Myers 输出不保证最小，第 2 页标题被误报过一次「删除」，靠第 4 步挡掉。
+
+**验证数据**（示例文档「项目变更说明」，2 页）
+
+- v1 → v2：改副标题、测试线加 2 名、新增数据线、两周→三周、测试 5→6 人月、新增数据 2 人月 → 报 6 处，全部命中，无伪差异；
+- v3 → v4：提前三周→四周、测试 6→7 人月 → 报 2 处（`shots/pdf-compare.png`）；
+- 提交 v4 后：徽标 `v4`、待确认条消失、批注从上一版继承 1 条且位置仍对得上（`shots/pdf-version-saved.png`）。
+
+**已知限制**：扫描件（没有文字层）比不出内容，只能靠两栏图肉眼对比；加密 PDF 打不开；只比文字，不比图片、表格线和批注。
+
+### v4.63（加一层项目：项目 → 一份 PDF → 多个版本）
+
+原来的列表直接把 PDF 当顶层，一份文档一条版本线。实际用起来对不上：一个客户/一次上线是一个项目，项目里的那份 PDF 会反复改。现在结构是三层。
+
+**模型**：`PdfDoc` 就是项目，加一个 `pdf_name` 字段区分「项目名」和「PDF 文件名」，`versions` 仍是这个项目的版本线。一个项目只放一份 PDF，所以 `versions` 最多一条线，不需要第二层文档 id。
+
+- 新建项目时 `versions` 为空、`current` 为 0，卡片显示「待上传」；
+- 给空项目传 PDF（`POST /api/modules/pdf/doc/:id/file`）就是它的 v1，之后换文件一律走「上传新版本」；
+- 老数据迁移：只有 `size > 0` 且没有 `versions` 的记录才补 v1，空项目不会被补出假版本（这一条一开始漏了，结果新建项目立刻变成「已经有 PDF」）。
+
+**接口**
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/api/modules/pdf/project` | 新建项目（只给名字） |
+| PUT | `/api/modules/pdf/project/:id` | 改项目名 |
+| POST | `/api/modules/pdf/doc/:id/file?name=x.pdf` | 往空项目传第一份 PDF（= v1） |
+| DELETE | `/api/modules/pdf/file/:id` | 删项目（连同所有版本文件与批注） |
+
+**界面**
+
+- 进 PDF 模块先看到项目列表（`frontend/js/pdf.js` 的 `pdRenderHome`）：项目名、`vN` 徽标、`PDF 文件名 · 大小 · 更新时间 · 批注数`；没传文件的项目显示「待上传」，有待确认版本的项目多一个橙色「待确认 vN」标记；
+- 卡片 hover 出「改名 / 删除」，点卡片进工作台；
+- 工作台左上角是「‹ 项目」返回，标题显示项目名，后面跟浅灰色 PDF 文件名；版本徽标、上传新版本、比对、批注全部不变；
+- 空项目点卡片直接弹文件选择器，选完就进工作台。
+
+这样「先建项目、再放 PDF、再攒版本」的顺序和实际操作一致，删项目也能一次清掉所有版本文件。
+
+验证：建「招商银行 · 上线」→ 传 `需求说明书.pdf`（v1）→ 上传新版本比对报 2 处 → 放弃待确认版本，项目回到 v1（`shots/pdf-projects.png`、`shots/pdf-project-work.png`、`shots/pdf-compare.png`）。
+
+
+## v4.64 取消高亮（2026-12-15）
+
+问题：划出高亮后找不到取消入口。原因有两层——(1) 原来单点高亮就把它转成 draft（弹出批注输入卡），想取消得先"取消"卡片；(2) 窄窗口下批注卡片渲染在纸张右侧 `W + 26` 处，会被裁到视口之外，用户看不到任何删除按钮。
+
+改动（都在前端，后端无接口变化）：
+
+- **单击纯高亮＝选中，不再自动进编辑态**：`pdOpenCard` 去掉"非批注模式也强制 draft"，只有批注模式（`PDFV.annotMode`）下单击才继续写批注；
+- **选中的高亮右上角挂 ✕**：`pdDrawPageAnnots` 里只在第一个 rect（`ri === 0`）挂 `<b class="pd-hl-x">`，绝对定位 `right/top:-9px`、17px 红圆白叉，`z-index:6` 压住文字层；
+- **底部浮出操作条**：新增 `pdSelBar()`，在 `pdDrawAllAnnots` 末尾调用，`position:fixed` 贴视口底部居中，显示「高亮/批注 · 第 N 页 + ✕ 取消高亮（删除批注）」。这是窄窗口下的主入口——它不跟纸张走，永远在视口内；
+- **键盘删除**：`document keydown` 里 Delete / Backspace 删除当前 `PDFV.activeId`，输入框和 textarea 内不拦截；
+- **侧栏批注管理**：每条 hover 出 ✕（`.pd-item-del`）；
+- `pdDelete` 补 toast（有正文说「已删除批注」，纯高亮说「已取消高亮」）并刷新侧栏；
+- `pdBackHome` 清 `activeId` 并移除操作条；`pdSelBar` 自身也检查 `#pd-work` 是否可见，避免切模块后残留。
+
+顺手修的：`pdCommit` 里选 textarea 用的 `.pd-proj[data-id]` 是之前全局改名事故留下的，已改回 `.pd-card[data-id]`；批注卡片容器 `pd-projs` 也改回 `.pd-cards`（否则批注卡样式全丢）。
+
+验证：项目 `sap`（`1a277cb2c369461`，pdf `______  副本.pdf`，v1）里那条"副本"高亮，选中后底部出现「高亮 · 第 1 页 / ✕ 取消高亮」（880×760 窄窗口同样可见，`shots/pdf-unhighlight.png`；宽窗口选中态见 `shots/pdf-hl-selected.png`）；点删除后 `PDFV.annots` 归零、`GET /annots/...?v=1` 返回 0 条，确认已落盘（测试后已用备份数据还原）。
+
+已知限制：批注卡片本身仍按 `W + 26` 定位，极窄窗口下会被裁出视口；取消/删除已不依赖卡片，但编辑长批注仍建议拉宽窗口。
+
+
+## v4.65 批注模式下划不了词（2026-12-15）
+
+现象：打开「批注模式」后，在 PDF 上拖选文字没有任何反应，不出卡片、不出高亮。
+
+根因有两个，都出在 `pdOnMouseUp` / 高亮层：
+
+1. **空草稿把后续划词全挡住了**。原代码有一句 `if (PDFV.annots.some((a) => a.draft)) return;`——只要内存里存在一条没写完的草稿，之后每次划词都静默 return。而这条草稿恰恰是"点一下已有高亮"制造出来的（旧 `pdOpenCard` 会把纯高亮强制转成 draft），卡片又渲染在纸张右侧视口外，用户根本看不见它的存在，于是表现为"批注模式彻底失灵"。现在允许多条草稿并存（草稿本来就不落盘，`pdScheduleSave` 只在非 draft 时触发，刷新即消失），不再互相打断。
+2. **高亮层吃掉了鼠标**。`.pd-hl` 是 `pointer-events: auto`，在有高亮的文字上按下鼠标时事件落在高亮 div 上，浏览器不会启动文本选择。现在 `.pd-sheet.mode-annot .pd-hl { pointer-events: none }`——批注模式下高亮不接鼠标，随便在高亮区域里继续划词；取消高亮改用底部操作条 / 侧栏 / Delete 键（v4.64 已有）。
+
+配套：
+
+- `pdOnMouseUp` 新建草稿后调 `pdFocusCard(id)`：把卡片 `scrollIntoView` 并聚焦 textarea。之前卡片在视口外，用户以为"点了没反应"；
+- 批注模式下不再在高亮上画 ✕（此时高亮不接鼠标，画了也点不到，只会多一个红点）；
+- 底部操作条文案分三态：`新批注 · 放弃这条` / `批注 · 删除批注` / `高亮 · 取消高亮`；
+- `.pd-selbar` 的 `bottom` 从 26px 抬到 96px，避开 toast（原来两条黑色浮层叠在一起）。
+
+验证（`/tmp/cdp_drag*.py`，CDP 真实鼠标事件，不靠脚本直接改 state）：在项目 `sap` 第 1 页开批注模式，从文字左端拖到右端，`PDFV.annots` 1→2、新条目 `draft=true`、卡片 `inView=true`；连续两次划词得到 2 张错开的卡片（`shots/pdf-annot-drag.png`）；在 textarea 里写「这里要跟采购确认单价」再点「批注」，落入 `annots` 的 note 字段、卡片转为正式批注（`shots/pdf-annot-commit.png`）。测试后已用备份还原用户原有批注。
+
+
+## v4.66 撤销选中 / 撤销标注（2026-12-15）
+
+问题：高亮模式下拖选生成高亮后，或者点中一条已有高亮后，**没有任何"退出来"的办法**——点空白处不清选中态，Esc 没绑，只能刷新页面。另外高亮是一划就落盘，划错了也没有回退。
+
+改动（纯前端）：
+
+- **Esc**：清空 `PDFV.activeId` + `window.getSelection().removeAllRanges()`，只取消选中，高亮本身保留；
+- **点别处取消选中**：新增 `document mousedown` 监听，落点不在 `.pd-hl / .pd-card / .pd-selbar / .pd-item / .pd-side / .pd-toolbar / .pd-verbar / .pd-pending` 里就清 `activeId`。用 mousedown 而不是 click，是为了让下一次拖选在干净状态下开始；
+- **Cmd/Ctrl+Z 撤销**：新增 `PDFV.hist` 栈（上限 50），只记两类操作——`pdOnMouseUp` 新建标注时压 `{type:"add", a}`，`pdDelete` 删除时压 `{type:"del", a, idx}`（`JSON` 深拷贝一份，防止撤销时引用的对象已被就地修改）。`pdUndo()` 反向执行：撤销 add 就是移除，撤销 del 就是插回原索引。`pdPushHist` 在 `PDFV.undoing` 为真时跳过，避免撤销动作自己被记进栈；
+- 撤销后统一重绘 + `pdScheduleSave`，所以撤销本身也会落盘。
+
+验证（`/tmp/cdp_undo2.py`、`/tmp/cdp_undo3.py`，走 CDP 真实鼠标/键盘事件）：高亮模式下在第 1 页拖选「变更之后总人力：PCR」那一行 → `annots` 1→2、底部条出现「高亮 · 第 1 页 ✕ 取消高亮」；按 Esc → `activeId` 清空、底部条消失、`annots` 仍是 2（高亮没被删）；按 Cmd+Z → `annots` 回 1、历史栈清空、再按提示「没有可撤销的操作」。另一路：`pdDelete` 删掉唯一一条（0 条），Cmd+Z 后原 `id` 与 `text` 都恢复（`shots/pdf-undo.png`）。
+
+
+## v4.67 去掉底部操作条，只留 Ctrl+Z（2026-12-15）
+
+用户反馈：底部那条「高亮 · 第 1 页 ✕ 取消高亮」浮层多余，"只需要 Ctrl+Z"。
+
+改动：删除 `pdSelBar()` 及 `.pd-selbar*` 全部样式、`pdDrawAllAnnots` 里的调用、`pdBackHome` 里的清理、`mousedown` 白名单里的 `.pd-selbar`。取消标注重新收敛为「⌘/Ctrl+Z 撤销最近一步 + 高亮右上角小红叉就地删 + Delete 键」三条，界面不再有常驻浮层。
+
+**踩到的坑（值得记）**：第一次删这坨代码时用 `s.index(注释起点)` 到 `s.index("function pdDelete")` 整段截掉，而 v4.66 的 `pdPushHist` / `pdUndo` 正好被插在 `pdDelete` 前面，于是连撤销函数一起删了。`node --check` 只查语法，查不出"函数未定义"，表现是划词后 `PDFV.annots` 加了但 `activeId` 没设、红叉不出现、Ctrl+Z 无效（`pdPushHist` 抛 ReferenceError 中断了后续语句）。已补回两个函数并复测：拖选 → 高亮 1→2、红叉出现、无浮层；Esc → 只清选中；⌘Z → 回落 1 条并提示；再按提示「没有可撤销的操作」。
+
+回归数据：删代码那次测试在 `sap` 项目里留下 2 条垃圾高亮（`amxo79epp1` 副、`amxo7bfow25` 总人力），已用备份还原为原来的 1 条（`amxo5se072`）。
+
+
+## v4.68 文本选择太难用（2026-12-15）
+
+现象：高亮模式下划词命中率很低，尤其在这份脱敏 PDF 上（"XXXXXXXX"、"副本"这种大字、字距大），经常划半天选不上。
+
+根因三条：
+
+1. **高亮层吃鼠标**：`.pd-hl` 是 `pointer-events: auto`，在已有高亮的行上按下鼠标起不了选区。改成全局 `pointer-events: none`——高亮纯装饰，鼠标永远穿透到文字层；
+2. **只有压到字形上才能起选**：pdf.js 的文本层是逐字 `<span>`（这份文档 41 个），span 之间有空隙，落在空隙或页面空白处时浏览器不会开始选择，所以"从哪开始拖"非常挑位置；
+3. **横向拖一条线选不中**：如果按矩形框选，高度为 0 的框命中不了任何字。
+
+改动：
+
+- `.pd-hl { pointer-events: none }`，同时 `.pd-hl` 的 `cursor:pointer` 去掉，光标交回文字层（`text`）；
+- **新增拖框选择**（`pdMarq` 三件套：mousedown / mousemove / mouseup）：在 `.pd-sheet` 上按住拖动会画一个蓝色选框（`.pd-marquee`），松手时把选框命中的字符（`textLayer span` 的 clientRect 与之求交）统一生成一条标注；
+- **两条路并存**：从字形上起拖 → 走浏览器原生选区（精确到字符），`pdOnMouseUp` 保持原逻辑；从空白/字间起拖 → 走框选。mouseup 时以"有没有非空原生选区"判断该用哪条，不会重复建；
+- 选框高度最小 16px、宽度最小 8px：横向拖一条线也能命中整行，且视觉上看得见；
+- 抽出 `pdAddAnnot(pageNo, normRects, text)`，原生选区和框选共用建标注、入撤销栈、保存的逻辑；
+- 高亮右上角的小红叉删除（高亮不接鼠标后它已点不到）；**侧栏「批注管理」改为列出全部标注**（含纯高亮，显示"（纯高亮）"），计数也改为全部标注数——删除任意一条改从这里删；
+- 顺带发现：同一处反复标注会半透明叠加，叠到第三四条时底下的字几乎看不见。目前没做去重，属已知限制。
+
+验证（`/tmp/cdp_marquee*.py`，CDP 真实鼠标拖动）：从行首左侧 18px 空白起拖到行尾 → 生成 "PCR变更之后总人力：" 高亮；在已有高亮 "XXXXXXXX" 上横向拖 → 生成一条新的 "XXXXXXXX" 高亮（证明高亮不再拦鼠标）（`shots/pdf-marquee.png`）。测试产生的标注已用备份还原，项目仍是原来的 1 条。
+
+
+## v4.69 去掉「高亮文本」功能（2026-12-15）
+
+用户要求：不再单独做"只高亮不写字"，标注只保留批注一种。
+
+改动：
+
+- 工具栏删除 `#pd-t-hl`「高亮文本」按钮；`pdTool` 只剩 `annot` 一个分支（toggle 批注模式）；
+- `PDFV.annotMode` 默认改 `true`、`PDFV.tool` 改 `"annot"`：进文档就能直接划词写批注，「批注模式」按钮亮着；点一下关掉 = 纯阅读（`pdOnMouseUp` 开头 `if (!PDFV.annotMode) return`，此时可以正常拖选、复制文字）；
+- `pdAddAnnot` 的 `draft` 恒为 `true`：划词一定出批注卡，写内容点「批注」保存，点「取消」则整条丢弃（黄块一起消失）；
+- 新建批注前先清掉之前没写字的空草稿 `!(x.draft && !x.note)`，避免连划几次留下多张空卡；
+- `pdRenderPage` 里给 sheet 加 `mode-annot`（默认开启时十字光标）；
+- 旧数据里的纯高亮（`/Contents` 为空的那种）仍然会被渲染，也能在「批注管理」里删掉，只是新增不了。
+
+验证（`/tmp/cdp_nohl2.py`）：项目 `sap`（新 id `1a277ff62f1f294`，用户中途重建过，旧 id `1a277cb2c369461` 已失效）里，`#pd-t-hl` 不存在、`annotMode=true`；拖选 "XXXXXXXX" → `annots` 0→1、`draft=true`、批注卡出现在视口内并聚焦（`shots/pdf-annot-only.png`）。草稿不落盘，服务端仍是 0 条。
+
+注意：`/tmp/anno_backup.json` 备份的是已删除的旧项目，已无意义；当前项目由用户自建，测试未写入任何数据。
+
+
+## v4.70 批注卡互相覆盖（2026-12-15）
+
+现象：页面上先后加两条批注，第二条卡片盖住第一条底部的「取消 / 批注」按钮（截图里红箭头处）。
+
+根因：`pdDrawPageAnnots` 排卡片纵坐标用的是**固定步进**——`cursor = y + 96`。而实际卡片高度是 115~170px（头部 + 正文 + footer + 引文块），96px 的假设直接导致后一张往前压。
+
+改动：
+
+- 排布改成**先建后量**：先把这一页所有"有卡片"的批注建出来 append 到 `.pd-cards`，再按 top 顺序逐个读 `offsetHeight` 定位，`cursor = y + el.offsetHeight + 10`；位置记进 `yOf[id]`，引线（`.pd-leads` 的 path/circle）在第二遍用同一份 y 画，保证线和卡对得上；
+- `.pd-card textarea` 从 `min-height:54px; resize:vertical` 改成 `height:62px; resize:none; overflow:auto`——原来是用户随手一拖就把卡片撑高，撑高又不重排，下面的卡立刻被压。现在卡片高度可预测，写长批注在框内滚动，全文在右侧「批注管理」里看。
+
+验证（`/tmp/cdp_stack.py`，往页面注入 3 条位置相近的批注，不落盘）：卡片 top/height 依次 306/115、431/95、937/95，相邻两卡间距 10px，`overlap=no`；第三条在页面底部（y=0.90），没有被前两条推下来（`shots/pdf-card-stack.png`）。
+
+
+## v4.71 换一处批注时收走上一张空草稿（2026-12-15）
+
+需求：划第一处 → 弹出批注框但没写字 → 再去划第二处时，第一处的空框和它的高亮要自动消失，不要留下两张空卡。
+
+实现：把清理动作收进 `pdAddAnnot`（所有新建标注的唯一入口）最前面：
+
+```js
+PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
+```
+
+- 只有「草稿且一个字都没写」的才收走，写了内容还没点「批注」的不会被误删；
+- 之前这句话只写在 `pdOnMouseUp`（原生选区那条路）里，框选走 `pdMarqueeToAnnot` → `pdAddAnnot` 就漏了，所以"从空白拖框"换位置时仍会留下旧空卡。现在统一到 `pdAddAnnot`，两条路一致，`pdOnMouseUp` 里那句删除。
+
+验证（`/tmp/cdp_replace.py`，CDP 真实鼠标）：清空内存里的标注 → 在第一行拖框（不写字）→ `annots=1 / cards=1`；再把第二行拖框 → `annots` 仍是 1、文本只剩第二行的、`.pd-hl` 也只有 1 条（`shots/pdf-draft-replace.png`）。草稿不落盘，服务端仍是 0 条。
+
+
+## v4.72 导出只留一个按钮（2026-12-15）
+
+需求：不要下拉菜单（带批注的 PDF / XFDF / TXT 三项），只留一个「导出」，点下去默认就是带批注的 PDF。
+
+改动：
+
+- 工具栏 `div.pd-export` + `div#pd-export-menu` 三个条目 → 单个 `<button class="pd-tool" onclick="pdExportPdf()">导出</button>`；
+- 删掉 `pdToggleExport`、菜单的 document click 关闭逻辑、`pdXmlEscape`、`pdXfdfDate`、`pdBuildXfdf`、`pdExportXfdf`、`pdExportText`（约 110 行），以及 CSS 的 `.pd-export` / `.pd-menu*`；
+- `pdExportPdf` 里去掉菜单引用，仍是「先 `pdSaveNow()` 落盘 → GET `/api/modules/pdf/export/:id?v=n` → blob 下载 `<文件名>-带批注.pdf`」。
+
+验证：工具栏只剩 1 个导出按钮、`#pd-export-menu` 不存在（`shots/pdf-export-single.png`）。后端链路自检（临时项目，测完已 DELETE）：建项目 → 传 `v1.pdf` → PUT 一条批注 → `GET /export/:id?v=1` 返回 `200 application/pdf`、245,383 B、文件头 `%PDF-1.4`、`/Highlight` 1 个、`/Subtype/Text` 0 个——一条批注在 WPS 里只显示一条，不会拆成"高亮 + 便签"两条。
+
+
+## v4.73 上传后先「待保存」，点保存才成为 v1（2026-12-15）
+
+需求：上传文件不要立刻变成 v1。先给一个「保存」按钮，点了才存成 v1；之后往同一项目再传新文件，保存后成为 v2；切回 v1 能看原来的版本。
+
+后端（`src/modules/pdf.rs`）：
+
+- `upload_into`（项目首次上传）不再直接写 `versions=[v1]`，而是落到 `pending`（`{id}.pending.pdf`，`d.pending = Some(PdfVersion{v:1})`），`size` / `pdf_name` 照常记，`current` 留在 0。返回体加 `pending: true`。
+- `commit_version` 本来就按 `max(versions).max(current)+1` 算新版本号，`versions` 为空、`current=0` 时自然算出 1，所以「保存为 v1」不用改判断。
+- 批注复制加了同路径保护：首版 `old_v=0`、`new_v=1`，而 `annot_path_v` 对 `v<=1` 都解析成同一个 `{id}.annots.json`，`std::fs::copy(a, a)` 会先截断再读、把文件清空。现在 `prev_annot == next_annot` 时跳过复制，只统计条数。
+- `put_annots` 允许在 `current=0 && pending.is_some()` 时写入：版本号按 1 算、存在性校验看 pending 文件。这样「待保存」阶段加的批注，点保存后原地保留成 v1 的批注。
+- `load_index` 的老数据迁移加了 `d.pending.is_none()` 条件——否则刚上传的（`versions` 空、`size>0`）会被当成老数据补出一个假 v1，`commit` 时直接跳到 v2。`current==0 且已有版本` 时取 `max(v)` 而不是硬写 1。
+- `discard_version` 在 `versions` 为空时把项目退回「待上传」：清 `size`、`pdf_name`、`updated`。
+
+前端（`frontend/js/pdf.js`）：
+
+- 新增 `PDFV.unsaved = pending && !current`：打开项目时算一次。`pdOpenDoc` 的预览地址在 `unsaved` 时取 `?v=pending`，否则 `?v=<current>`。
+- `pdVerBadge`：`unsaved` 显示「待保存」（title 说明点保存才成版本），否则 `vN`。
+- `pdVerBar`：`unsaved` 时标题「新上传的文件（尚未保存）」、副标题「…确认无误后保存为 v1」、保存按钮文案「保存为 v1」、隐藏「比对差异」（没有旧版本可比）；有版本时维持「待确认新版本 vN / 保存为新版本」。
+- `pdOpenProject`：`versions` 空但 `pending` 有文件时直接打开预览，不再弹文件选择框。
+- `pdExportPdf`：`unsaved` 时提示「先点『保存为 v1』再导出」。
+- 项目卡片：`versions` 空 + 有 `pending` 显示橙色「待保存」标签（原来只写「待上传」），有版本且有 `pending` 才显示「待确认 vN」。
+
+验证（临时项目，测完已 DELETE）：建项目 → 传 `v1.pdf` → 列表 `current=0 / versions=0 / pending.v=1`，`?v=pending` 返回 200、258,795 B；`PUT /annots?v=1` 成功；`commit` → `v1`、258,795 B、1 条批注原地保留；再传 `v2.pdf` + `commit` → `v2`、266,825 B、批注继承 1 条；`?v=1` 仍返回 258,795 B（旧版可回看）。界面：`shots/pdf-unsaved.png`（待保存条 + 保存为 v1）、`shots/pdf-save-v1.png`（保存后徽标 v1、黄条消失）、`shots/pdf-pending-v2.png`（再传一版：待确认 v2 + 比对差异回归）、`shots/pdf-compare-v2.png`（两栏比对仍报 6 处差异）。
+
+
+## v4.74 导入 Word（.docx）并显示修订与批注（2026-12-15）
+
+需求：导入文件时也能导 Word；Word 里开了「以嵌入方式显示所有修订」的那种效果（插入带下划线、删除带删除线、批注用气泡贴在行右侧）在本系统也要照样显示。
+
+后端（`src/modules/pdf.rs`）：
+
+- `PdfDoc` 加 `kind`（`pdf` / `docx`，老数据为空按 pdf）。项目层的版本、待确认、批注条数全部复用，Word 走同一套。
+- `detect_kind(&body)`：`%PDF` → pdf；`PK\x03\x04` 且包里能找到 `word/document.xml` 的字节串 → docx；其余拒收。三处上传（`upload` / `upload_into` / `upload_version`）都改用它，老 `.doc` 直接不收。
+- `upload_into` / `upload_version` 加类型一致性校验：PDF 项目里不能混传 Word，反之亦然（提示「这个项目里是 PDF 文件，新版本也得是 PDF」）。
+- `download` 按 kind 给 Content-Type（docx 用 `application/vnd.openxmlformats-officedocument.wordprocessingml.document`），否则浏览器会把 Word 当 PDF 下载。
+- `export_annotated` 对 docx 直接返回 400「Word 文档暂不支持导出带批注的 PDF」，不做半成品。
+- `strip_ext` 统一剥 `.pdf` / `.docx` 当默认项目名。
+
+前端新增 `frontend/js/docx.js`（零依赖，不引 JSZip）：
+
+- ZIP：自己读 EOCD → 中央目录 → 本地头，store 直取，deflate 用浏览器自带 `DecompressionStream("deflate-raw")`。
+- XML：`DOMParser`，按 localName 走 `w:p` / `w:r` / `w:t` / `w:delText` / `w:tbl`，命名空间不参与判断。
+- 修订：`<w:ins>` 里的 run 标 `ins`，`<w:del>` 里的（文字在 `w:delText`）标 `del`，其它标普通；`w:rPr` 取粗体/斜体/字号（sz 是半磅，≥28 才放大）。
+- 批注：`w:commentRangeStart/End` 圈的范围记到范围内容上，`w:commentReference` 段末落一个 `.dx-anchor`；`word/comments.xml` 取作者、日期、内容。
+- 渲染：`.dx-wrap` 两列 —— 左 `.dx-paper`（794px 白纸，A4 宽）/ 右 `.dx-rail`（气泡轨）。气泡按锚点的 y 定位，逐条往下排避免互相压住；锚点上标黄圈序号，和气泡一一对应。
+- 「隐藏标记」= Word 的「无标记」：`.dx-hide` 下删除文字不显示、插入恢复黑字、气泡与序号一起收起。
+
+前端 `frontend/js/pdf.js` 接入：
+
+- `pdOpenDoc` 按 `meta.kind` 分派：docx 走 `pdOpenDocxView()`（取字节 → `DOCX.load` → `DOCX.render`），pdf 仍走 pdf.js；打开时给 `.pd-bar` 加/去 `dx-mode`，Word 模式下页码、缩放、批注模式、批注管理都隐藏，只留项目 / 上传新版本 / 版本徽标 / 隐藏标记 / 导出。
+- 上传校验换成 `pdAcceptable(f)`（`.pdf` / `.docx`，`.doc` 明确拒绝并提示另存为 .docx），两个文件选择器的 accept 一并改。
+- 导出的 tooltip 与提示在 Word 下改为「请直接在 Word 里查看/导出」。
+- 比对：`pdCompare` 在 docx 时转 `pdCompareDocx()` —— 两版各自 `DOCX.load` + 渲染到栏内（`transform: scale` 塞进列宽，宿主高度按缩放后高度设），文本差异仍走原来那套 `pdBuildDiff`（取最终稿文本，批注不参与），差异项页码显示「全文」。
+- 项目卡片副标题前面加 `Word · `，区分类型。
+
+验证（`/tmp/mk_docx.py` 造的两份带修订 + 批注的 docx，测完项目已 DELETE）：
+- 上传 `docx1.docx` → `kind=docx`、待保存 → 保存 v1，下载 `200` + Word 的 Content-Type、2,867 B。
+- 打开：4 处插入、3 处删除、2 条批注，工具栏只剩 5 个控件（`shots/word-revisions.png`）。
+- 点「隐藏标记」：删除的文字与气泡一起消失，插入变黑字，即最终稿（`shots/word-final.png`）。
+- 传 `docx2.docx` → 两栏各自渲染，差异列表报 2 处（2 名→3 名、季度末→季度初），批注改动不计（`shots/word-compare.png`）。
+- PDF 回归：`sap` 项目仍走 pdf.js，3 页正常、工具栏无 `dx-mode`（`shots/pdf-regress.png`）。
+
+
+## v4.75 Word 里能删内容，导出后 WPS 里也是修订（2026-12-15）
+
+需求：在系统里删掉一段文字，界面要像 WPS 那样显示成红色删除线；导出以后用 WPS 打开也要能看到这条删除修订（接受修订后文字消失）。
+
+做法：把"删除"当成一次本地修订记下来，导出时写成标准的 `<w:del>`。
+
+前端（`frontend/js/docx.js`）：
+
+- 每个 `<w:r>` 按文档顺序发一个稳定 `rid`，渲染时包一层 `<span class="dx-r" data-rid>`，这样选区能落到具体的 run 上。
+- `edits` 形如 `{ rid: [[start, end], ...] }`，偏移是相对该 run 的字符下标。`applyCuts` 把 run 文本按区间切成「保留 / 删除」两段，删除段套 `.dx-del`（`shots/word-delete.png`、`shots/word-delete2.png`）。
+- 导出 `exportBytes()`：重新解析一份干净的 DOM（编号与界面一致），按 rid 找到 `<w:r>`，把删除区间拆成新的 run 节点 —— 删除段包 `<w:del w:id w:author w:date><w:r><w:delText>`，保留段仍是 `<w:t>`；其余 zip 部件原样带过去，只替换 `word/document.xml`。
+- 写 zip 自己实现（store 模式 + CRC32 + 中央目录 + EOCD），不引压缩库；Word/WPS 认这种未压缩包。
+- 顺手把 run 文本的 `xml:space="preserve"` 写上，否则首尾空格会被 Word 吃掉。
+
+前端（`frontend/js/pdf.js`）：
+
+- 打开 Word 时先 `GET /api/modules/pdf/docx-edit/:id` 取回上次的删除，再渲染。
+- 选中正文按 `Delete` / `Backspace` → `pdDocxDeleteSelection()`：用 `Range.intersectsNode` 找受影响的 run，用 `Range.setEnd` 量出起止偏移，累到 `edits`，立刻重渲染（红删除线），500ms 防抖 `PUT` 回服务端。
+- `Ctrl+Z` 在 Word 模式下走 `pdDocxUndo()`（`PDFV.docxHist` 存 `edits` 快照，上限 40）。重新打开时若已有删除，栈底放一个空状态，一次 Ctrl+Z 回到原稿（`shots/word-undo.png`：4 处 → 3 处）。
+- 「导出」在 Word 模式下改为 `pdExportDocxFile()`：生成 `xxx-带修订.docx` 下载。
+
+后端（`src/modules/pdf.rs`）：
+
+- `GET/PUT /api/modules/pdf/docx-edit/:id`，存 `{id}.docx.edit.json`（`{edits, author, updated}`，上限 4MB，只允许 docx 项目）；`remove` 时一起清掉。
+
+验证（`/tmp/docx1.docx`，测试项目已 DELETE）：
+- 选中「测试与交付」的「测试」按 Delete → `edits={"8":[[0,2]]}`，界面 4 处删除（3 处文档自带 + 1 处新删）。
+- 导出 6,449 B：`zipfile.testzip()` 通过、5 个部件齐全、`document.xml` 里 4 个 `<w:del>`，新增的是 `<w:del w:id="8001" w:author="在线审阅" w:date="…"><w:r><w:delText xml:space="preserve">测试</w:delText></w:r></w:del>`，`commentRangeStart/End` 位置原样保留；`xml.dom.minidom` 解析通过，`textutil -convert txt` 能读出全文（接受修订后「测试」已消失）。
+- Ctrl+Z：`{8:[[0,2]]}` → `{}`，删除线从 4 处回到 3 处。
+- 局限：含制表符/换行的 run 不拆（避免拆坏版式）；PDF 仍是高亮批注，不做这种"真删"。
+
+## v4.76 审阅人姓名可改（批注 / 修订署名）
+
+之前 Word 的删除修订固定署"在线审阅"，PDF 批注署"我"，都不能改。现在工具栏「导出」左边有一个小按钮：人形图标 + 名字（`shots/word-who.png`）。
+
+- 点一下就地变输入框（`shots/word-who-edit.png`），回车或点别处保存，Esc 取消，最多 24 字。
+- 默认值 `李延平`，改过的存在 `localStorage["pd-author"]`，下次打开还是它。
+- 一个名字两处通用：Word 的 `<w:del w:author>` 和 PDF 批注的 `/T` 都取 `PDFV.author`。
+- 改名时如果当前 Word 项目已经有删除标记，会立刻重新 PUT 一次 `docx-edit`，把服务端记录的署名一起换掉；导出也用当前名字，所以旧删除也会显示成新名字。
+- 只影响"我"这一侧；文档里原本别人写的修订，导出时仍保留他们各自的名字（实测：`太阳是我搓圆的` 三条不变，新删的一条是 `王小明`）。
+
+验证（`/tmp/docx1.docx`，测试项目已 DELETE）：工具栏显示 `李延平` → 改成 `王小明` → 选中「用例」按 Delete → 导出 6,489 B，zip 校验通过，4 条 `<w:del>` 里新增那条是 `<w:del w:id="8001" w:author="王小明" w:date="…"><w:r><w:delText xml:space="preserve">用例</w:delText>`。
+
+## v4.77 Word 里能直接新增内容，悬停看是谁改的（对齐 WPS）
+
+之前只能删、不能加。现在 Word 预览的正文是可直接编辑的：点一下正文定位，直接打字，新打的字立刻变成红色带下划线的「插入修订」（`shots/word-ins.png`）。鼠标停在红字或红删除线上，弹出和 WPS 一样的小提示框：谁、什么时候、插入还是删除、改了什么（`shots/word-ins-tip.png`）。
+
+数据模型：`ins = { rid: [{ pos, text, at }] }`，`pos` 是相对该 run 原文的字符偏移，同一位置连续输入合并成一条。和删除一起存进 `{id}.docx.edit.json` 的 `ins` 字段。
+
+渲染（`docx.js`）：`layoutRun()` 同时吃删除区间和插入点，按原文字符推进，遇到插入点先吐插入片段再吐原字符，产出 `{t, k:"txt"|"del"|"ins", at}` 序列；`.dx-ins` 红字 + 红下划线，`.dx-del` 红删除线，两者都带 `data-who` / `data-at` / `data-k` 供悬停提示用。
+
+输入（`pdf.js`）：
+
+- `.dx-paper` 在 Word 模式下 `contenteditable`，但输入不受浏览器摆布：`beforeinput` 里拦掉回车、格式、粘贴（转为纯文本），删除键自己处理；真正的字符让浏览器插进 DOM，然后 `input` 里拿「当前 DOM 文本」跟「模型期望文本」做一次前后缀 diff，多出来的部分就是新插入的字，落进 `ins` 后整篇重渲染，再把光标放回插入段末尾。
+- 光标状态是 `{rid, pos, afterIns}`，`pos` 一律是原文偏移。显示偏移 ↔ 原文偏移的换算靠 `pdDocxShowToModel` / `pdDocxCaretDom`，所以点在被删的字、插入的字上都能定位到正确位置。
+- 退格优先删自己新加的字（删空了就把这条插入去掉），再往前才把原文标成删除线。
+- 选中一段直接打字 = 替换：被覆盖的原文标删除，新打的字标插入。
+- 连续打字的撤销合并成一步（1.2 秒内的输入共用一次快照），`Ctrl+Z` 一次退回上一段状态。
+- 「隐藏标记」时关掉 contenteditable，避免在最终稿上误改。
+
+导出：`splitRun()` 现在同时生成 `<w:del>` 和 `<w:ins>`，`w:date` 用插入时记录的真实时间，`w:author` 用当前审阅人。其余部件原样带过。
+
+验证（`/tmp/docx1.docx` 建的测试项目，已 DELETE）：中段插入「这是我新增的内容」→ `ins={"15":[{"pos":5,...}]}`，界面红下划线；段末插入「（新增一句）」→ `ins[17]`；连续输入「！好的」合并成一条；`Ctrl+Z` 两次分别回到「这是我新增的内容」和空；导出 6,785 B，zip 校验通过，`<w:ins w:author="王小明" w:date="…">` 两条、`<w:del w:author="王小明">用例` 一条，文档原有的 4 条插入、3 条删除署名不变；`textutil -convert txt` 读出的最终稿里新增文字都在、「用例」已消失。
+
+局限：只能改文字，不能新增段落（回车被拦）、不能加粗斜体；含制表符或图片的 run 不参与拆分（导出时跳过）。
+
+## v4.78 修：新增的内容要能一个字一个字删掉
+
+**现象**：在正文里新加一段内容后按退格，整段新内容一次全没了，不能逐字改。
+
+**原因**：每输入一个字就把整篇重新渲染一次（`box.innerHTML` 重来），重建后 `document.activeElement` 掉到了 `BODY`——键盘焦点不在文档上了。于是后续的退格不再产生 `beforeinput`，我们那套「逐字删」根本没被调用，浏览器按自己的规则处理，把整个 `.dx-ins` 段落一口吃掉。
+
+**修法**：
+
+- `pdRenderDocxAgain()` 在重建前记下焦点是否在 `#pd-doc` 里，重建后调用 `pdDocxPlaceCaret()` 把焦点和光标一起放回去（`paper.focus({preventScroll:true})` 再 `setStart/setEnd`，先聚焦再定位，否则 focus 会把光标顶到开头）。
+- `pdDocxPlaceCaret()` 自己也先补一次聚焦，防止从别处调进来时光标没处落。
+- 选区删除后把光标放回删除起点（`firstRid / firstPos`），删完能直接接着打字，不用再点一下。
+
+**验证**（真实键盘事件，CDP `Input.dispatchKeyEvent` / `Input.insertText`，`shots/word-ins-backspace.png`）：
+- 插入「，新增的重要内容」→ 焦点始终在 `.dx-paper`（`activeElement` = DIV）。
+- 连按两次退格：`ins` 从「，新增的重要内容」→「，新增的重要内」→「，新增的重要」，一次一个字。
+- 再往下按会先把新加的字删干净，然后才开始把原文标成删除线（注释：`ins` 条目删空即移除）。
+- 输入「a」「b」「c」三个字符也各自合并进同一条插入，撤销仍是一步。
+
+
+## v4.90 / v4.91 修：新增的内容在 WPS 里只剩第一个字
+
+**现象**：系统里第二段显示「这是一片测试文档，新增的重要内容」整句红下划线，导出后用 WPS 打开只剩紫色的「，」，「新增的重要内容」整段不见。
+
+**排查**：抓 `GET /api/modules/pdf/docx-edit/1a27824691a912d`，服务端存的 `ins` 只有 `{"3":[{"pos":8,"text":"，"}]}` —— 后面 8 个字从来没进过模型。也就是说问题不在导出，而在输入那一步：字进了 DOM（所以界面是红的），没进修订记录。
+
+**根因**：`input` 事件里 `e.isComposing` 为真就直接 return（为了不打断输入法组字）。用中文输入法整句上屏时，这一句的所有 `input` 都发生在组字期间，全部被跳过；组字结束时浏览器不会再补一次 `input`，于是这一句只在 DOM 里。逗号之类直接按键输入的字符不受影响，这就是「只有第一个字进了记录」的原因。
+
+**修法（v4.91）**：
+
+- 新增 `compositionend` 监听：组字一结束就补一次 `pdDocxAfterInput()`（`setTimeout 0` 等 DOM 落地），把刚上屏的整句按前后缀 diff 吸收成插入修订。
+- 新增 `focusout` 监听：光标离开正文（点工具栏、点右侧批注栏）时如果 DOM 和模型还有差异，调 `pdDocxSweepDom()` 收尾。无差异时不动 DOM，没有副作用。
+- `pdDocxSweepDom()`（v4.90）保留作为导出前最后一道兜底：遍历所有 `.dx-r`，把 `textContent` 与 `pdDocxShown(rid)` 不一致的部分（多的算插入、少的算删除）吸收进模型，再重渲染并保存。
+
+**验证**（用户文档副本 `测试文档.docx` 建的 `zz导出` 项目，已 DELETE）：
+
+- 模拟输入法整句上屏（文字直接落进 DOM + 派发 `compositionend`）：`ins` 由 `{}` 变成 `{"3":[{"pos":8,"text":"，新增的重要内容"}]}`，服务端同步存上，界面整句红下划线（`shots/word-ins-ime.png`）。
+- 模拟「字只在 DOM、模型没记」的现场再导出：`DOCX.exportBytes` 前被 sweep 吸收，导出 49,705 B，`zipfile.testzip()` 通过，`document.xml` 可被 `minidom` 解析。
+- 导出包里有 `<w:ins w:author="李延平">，新增的重要内容`（整句），文档原有的 `<w:del w:author="太阳是我搓圆的">文档` 署名不变；`textutil -convert txt` 读出「这是一片测试文档，新增的重要内容」（`shots/word-ins-export.png`）。
+
+
+## v4.92 修：打完字按回车，光标跳回输入的开头
+
+**现象**：在段末新增内容后按回车，光标一下跳回这段新文字的**最前面**，接着打的新字就跑到句子开头去了。
+
+**原因**：`pdDocxCaretDom(el, pos, afterIns)` 负责把「原文偏移 + 是否在插入片段后面」换算成 DOM 里的光标位置。它一趟遍历文本节点，`if (counted + len >= pos) return [node, pos - counted]` 这句在遇到插入片段**之前**就先命中了——原文长度为 8、`pos` 也是 8，第一个原文节点就 `8 + 8 >= 8` 成立，直接返回「原文第 8 个字之后」，也就是插入片段前面。`afterIns` 的 `tail` 分支永远走不到，因为循环已经 return 了。
+
+回车只是把它暴露出来：回车时 `beforeinput` 的 `insertParagraph` 被拦掉（不支持新增段落），浏览器顺手把光标规整了一次，`selectionchange` 用错误的位置更新了 `PDFV.docxCaret`，随后任何一次重渲染都按这个位置放光标，于是光标留在插入片段的开头。
+
+**修法**：
+
+- `afterIns` 为真时先单独扫一遍，找到 `pos` 这个位置上的插入片段，直接返回该文本节点的末尾；找不到才退回原来的普通定位。
+- 普通定位分支里跳过空文本节点（`len > 0` 才参与比较），避免光标落到空 `span` 上。
+
+**验证**（`测试文档.docx` 副本建的 `zz回车` 项目，已 DELETE）：
+
+| 步骤 | 光标显示偏移（段内） | `PDFV.docxCaret` |
+| --- | --- | --- |
+| 输入法整句上屏「，这是新增的一句」 | 16（段末，插入文字之后） | `{rid:3, pos:8, afterIns:true}` |
+| 按回车 | 16，不动 | 同上 |
+| 再打一个「好」 | 17 | 同上 |
+
+`ins` 一直是 `{"3":[{"pos":8,"text":"，这是新增的一句好"}]}`，服务端同步；界面里新文字始终在段末（`shots/word-enter-fix.png`）。
+
+顺带说明：段内任意位置（原文中间、删除线中间、插入片段中间）点一下再打字，定位仍走 `pdDocxCaretDom` 的普通分支，这次改动没有影响。
+
+
+## v4.93 修：在被删除的文字上没法新增内容
+
+**现象**：文档里本来就带删除线的字（Word 的 `w:del`，「测试文档」里的「试」「档」），点进去接着打字，界面一点反应都没有，看着像根本不能输入。
+
+**排查**：抓服务端的数据，`ins` 其实已经写进去了（`{"2":[{"pos":1,"text":",asdf adsfnh"}]}`、`{"4":[{"pos":1,"text":",这是，阿斯顿…"}]}`）——**输入和保存都成功了，是渲染丢了**。`paraHtml()` 里对「文档里本来就删掉的 run」走的是 `if (baseDel) parts = [{t: r.t, k: "del"}]`，只输出删除文字，`ins` 里挂在这个 rid 上的插入内容根本没参与排版，所以屏幕上看不到，用户自然以为打不进去。
+
+导出那条路同样断的：`splitRun()` 开头 `if (rEl.parentElement 是 w:del/w:ins) return null;`，这类 run 一律跳过，插入内容也不会出现在导出的 docx 里。
+
+**修法**：
+
+- 渲染（`docx.js` 的 `paraHtml`）：`baseDel` 也走 `layoutRun(r.t, [[0, len, 原删除时间]], adds)`，删除文字保持删除线，插入文字按 `pos` 插进对应位置，前后各生成一个 `.dx-del` 片段。这样「试」后面打出来的字就显示为红色下划线插入。
+- 导出（新增 `splitDelRun`）：把原来那个 `w:del` 拆成「`w:del` 前半 + `w:ins` 新字 + `w:del` 后半」，正是 Word/WPS 自己保存这种编辑的方式；`w:del` 的作者、时间沿用原修订的（`getAttributeNS(NS_W, "author")`，注意不是 `"w:author"`，写错了会把原作者覆盖成当前审阅人）。如果那个 `w:del` 里除了这个 run 还混着别的东西，就不硬拆，只把 `w:ins` 挂到它后面，文字不丢。
+- 编辑（`pdf.js`）：`pdDocxBackspace` / `pdDocxDeleteForward` 在 `data-deldoc="1"` 的 run 上不再叠一层删除记录（本来就删了，反复叠只会攒脏数据）。
+
+**验证**（用用户那份新 `测试文档.docx` 副本，把用户当时的 `edits`/`ins` 原样灌回去，`zz插入` 项目，已 DELETE）：
+
+| 检查项 | 结果 |
+| --- | --- |
+| 界面第一段 | 「测」+「试」(删除线) + 「,asdf adsfnh」(红色下划线插入) |
+| 界面第二段 | 「这是一片测试文」「档」删除线 + 「,这是，阿斯顿…」红色下划线插入（`shots/word-deldoc-ins.png`） |
+| 再往里打「ABC」 | `ins["4"].text` 追加成 `…asdfa"ABC`，渲染成一个 `.dx-ins`，服务端同步（`shots/word-deldoc-type.png`） |
+| 导出 50,297 B | `zipfile.testzip()` 通过；`document.xml`：`<w:del w:author="太阳是我搓圆的">试</w:del>` + `<w:ins w:author="李延平">,asdf adsfnh</w:ins>`，第二段 `<w:del>这是一片测试文</w:del><w:del>档</w:del><w:ins>,这是…</w:ins>`；原作者一个没被覆盖，`minidom` 解析通过 |
+
+**顺带的收益**：用户在这次修复前打进去、当时看不到的那些字，数据一直都在，刷新页面后就会正常显示出来，不用重打。
+
+
+## v4.95 读文件自带的批注：WPS 里标过的，导进来也看得见
+
+**现象**：在 WPS 里给 PDF 划了高亮、写了批注，上传成新版本（sap v3）后，系统里只有页面内容里压进去的那点痕迹（几个黄图标、红虚线），批注一条都列不出来，「批注管理 0」。
+
+**原因**：系统只显示存在自己 `{id}.annots.json` 里的批注，**从来没读过 PDF 文件本身的注释**。WPS 加的批注写在 PDF 的 `/Annots` 里（这个文件有 3 个 `/Highlight`、2 个 `/Ink`、4 个 `/Popup`），pdf.js 渲染页面时默认不画注释层，我们也没去取，所以全丢。
+
+**修法**（`pdf.js`，v4.95）：
+
+- 每页渲染完调 `pdLoadPdfAnnots(n, page, viewport)`，用 `page.getAnnotations({intent:"display"})` 取注释，保留 `Highlight / Underline / StrikeOut / Squiggly / Text / FreeText / Ink / Square / Circle / Stamp / Caret`。
+- 坐标：优先用 `quadPoints`（高亮一行可能有多个四边形），没有就用 `rect`，经 `viewport.convertToViewportRectangle()` 换成页面像素，再 `pdNormRects()` 归一化 —— 和本系统自己的批注同一套坐标，缩放后跟着页走。
+- 内容：`contentsObj.str`（批注文字）、`titleObj.str`（作者）、`modificationDate`（`D:YYYYMMDDHHmm` 转成本地时间）。
+- 数据放独立的 `PDFV.fileAnnots`，界面显示处统一走 `pdAllAnnots()`（本系统的 + 文件里的）：高亮层、右侧卡片、侧栏列表、计数、跳转都合并；**保存和导出只认 `PDFV.annots`**，文件里的批注不会被写回、也不会被当成自己的批注导出。
+- 只读：卡片和列表上用「来自文件 / 文件」标签替掉删除按钮，点高亮只高亮不进入编辑态。
+- 手绘类（`Ink / Square / Circle / Line`）用描边而不是填充，免得糊住下面的字。
+
+**验证**（sap v3，`______  副本.pdf`，3 页）：
+
+| 页 | 读到的批注 | 界面 |
+| --- | --- | --- |
+| P1 | Highlight「副本批注」，作者「我」，2026-12-15 12:48 | 「副本」上黄色高亮 + 右侧卡片（带「来自文件」） |
+| P3 | Highlight 1 条 + Ink 2 条，作者「太阳是我搓圆的」，2026-12-14 21:53/21:54 | 「PCR变更之后总费用」黄高亮 + 两处手绘圈描边 |
+
+顶部「批注管理」从 0 变 4，侧栏 4 条都在，滚动到 P3 位置正确（`shots/pdf-file-annots.png`）。
+
+注意：`pdCountText()` 是给这种情况加的轻量计数刷新（只改数字，不重排页面），避免每页加载批注都触发 `pdFitWidth` 抖动。
+
+## v5.0 Word 审阅：批注 + 修订一起进右侧栏，可按关键字筛
+
+**这一版解决的问题**：Word 里以前只能删字、加字（修订），批注只能看文件自带的、看不了也没法写；批注和修订分散在「页面内气泡」和「右边什么都没有」两处，和 WPS 的审阅窗格完全对不上。
+
+**改法**
+
+- 后端（`src/modules/pdf.rs`）：`docx-edit` 的读写多一个 `comments` 字段（数组），和 `edits` / `ins` / `author` 一起存 `{id}.docx.edit.json`；校验：`edits`/`ins` 必须是对象、`comments` 必须是数组。
+- 加批注（`pdf.js`）：工具栏「加批注」→ `pdDocxAddComment()` 读当前选区，按 `.dx-r[data-rid]` 逐个算位置（`pdOffsetIn` + `pdDocxShowToModel` 换算成原文偏移），右侧顶出草稿框（引用原文 + 输入框 + 取消/批注，⌘/Ctrl+Enter 提交）；`pdDocxCommentSave()` 写进 `PDFV.docxComments`，同一 rid 同一区间再写就是**改内容**（不会留一条看不见的重复批注）。
+- 右侧审阅栏（`pdRenderSideWord` / `pdSideWordCollect`）：批注（文件自带的 + 本系统新加的）和修订（删除/插入）按正文顺序排在一起，每条带类型标签（批注 / 删除 / 插入，蓝/红/绿左边线）、作者、时间、内容；条目不在 `.dx-rail` 气泡 DOM 上做数据源了，直接读 `docxComments` + `model.comments`，气泡缺失也不会漏条。
+- 筛选：侧栏搜索框 `#pd-side-q` 按关键字过滤，命中范围包括内容、作者、类型词（敲「删除」「插入」「批注」都能筛）；标题后面显示「命中 / 总数」。
+- 悬停提示：正文里鼠标停在被删、被插、被批注的字上，出 `#dx-tip` 浮层「作者 时间 删除/插入/批注: 内容」——和 WPS 的悬停提示一致。
+- 视觉对齐 WPS：批注范围 `.dx-cmr` 淡蓝底 + 蓝色虚线下划线；页面内的气泡列 `.dx-rail` 和序号锚点 `.dx-anchor` 停用（右侧栏已接手），否则字会被 15px 占位撑开。
+- 导出（`docx.js`）：`DOCX.exportBytes` 多收 `comments`。没有 `comments.xml` 就新建，同时补 `word/_rels/document.xml.rels` 的 comments 关系和 `[Content_Types].xml` 的 Override；正文里按偏移把 run 拆成 前/中/后（`cmSplitRun`），中间那段两侧插 `commentRangeStart` / `commentRangeEnd` + `commentReference`；如果这个 run 同时被修订改写过，就退化成「圈住整段替换结果」，保证 WPS 里一定看得见这条批注。
+
+**验证**（临时项目 `审阅批注测试` / `导出件回读`，都已 DELETE）
+
+| 检查项 | 结果 |
+| --- | --- |
+| 打开文档 | 右侧审阅栏自动展开，标题「批注与修订」，工具栏「审阅 5」，与条目数一致 |
+| 加批注 | 选中文字 → 加批注 → 输入保存，正文淡蓝底、侧栏多一条，服务端 `comments` 同步（`shots/word-review-rail.png`、`word-comment-draft.png`） |
+| 筛选 | 「删除」2 条、「批注」3 条、「太阳」2 条、瞎打 0 条（`shots/word-side-filter.png`） |
+| 悬停 | 批注「李延平 2026-12-15 16:08 批注: …」、删除「太阳是我搓圆的 2026-12-15 21:05 删除: 档」（`word-comment-tip.png`、`word-del-tip.png`） |
+| 点条目 | 正文对应处滚动到视野并闪一下（`.dx-flash`） |
+| 导出 51,057 B | `zipfile.testzip()` 通过；`comments.xml` 2 条（作者李延平、initials 李）；`document.xml` 有 2 组 `commentRangeStart/End/Reference`，精确圈住「测」；rels 与 Content-Types 都已补；`textutil` 能读出全文 |
+| 回读导出件 | 重新上传后侧栏仍 4 条（2 批注 + 2 删除），正文批注范围照样显示（`shots/word-reimport-comments.png`）——导出链路闭环 |
+| 旧项目回归 | 用户的 `word` 项目 5 条修订照常显示，插入红下划线、删除红删除线（`shots/word-real-review.png`） |
+
+**已知边界**：同一段文字只能挂一条批注（同区间再加是改内容）；批注不能回复、不能解决/删除文件自带的批注（只读）；表格里的文字暂不支持加批注。
+
+## v5.07 PDF 批注栏也能按关键字筛
+
+**诉求**：Word 的审阅栏有搜索框，PDF 的「批注管理」列表没有，两个模块不一致。
+
+**改法**（`pdf.js`）
+
+- 搜索框 `#pd-side-q-wrap` 不再默认 `display:none`，PDF 侧栏也显示，占位文案按类型切换：「按关键字筛选批注（内容 / 作者 / 页码）」/「按关键字筛选批注和修订」。
+- 新增 `pdAnnotHit(a, q)`：一条批注（本系统的 + 文件自带的都算）的匹配面 = 批注内容 `note`、被批注原文 `text`、作者 `author`、`P{n}` 与「第 n 页」、来源词「文件 / 本系统」。所以敲页码、敲人名、敲「文件」都能筛。
+- `pdRenderSide()` 统一做过滤，标题显示「命中 / 总数 条」；没有命中时给「没有匹配「xxx」的批注」而不是空白。
+- `pdFilterSide()` 不再只认 docx。
+- 计数（工具栏「批注管理 4」）仍然是**总数**，不跟着筛选变，避免和顶部数字打架。
+- 换文档时（`pdOpenDoc`）清空搜索词 —— 否则上一篇筛剩的关键字会让这一篇看起来「一条批注都没有」。
+
+**验证**（sap，4 条文件批注）：`太阳` → 3 条、`副本` → 1 条、`P1` → 1 条、`文件` → 4 条、`zzz` → 0 条并提示（`shots/pdf-side-filter.png`）；回退清空恢复 4 条（`shots/pdf-side-all.png`）；从 PDF 切到别的文档再回来，搜索框已清空。
+
+## v5.11 PDF 里文件自带的批注可以删了
+
+**用户问的**：一张 WPS 带进来的批注卡片（「我 2026-12-15 12:48 来自文件 副本批注」），没有删除按钮，删不掉。
+
+**为什么之前删不掉**：v4.95 把 PDF 的 `/Annots` 读进来时按「只读」处理 —— 卡片和侧栏给文件批注只挂「来自文件」标签，把删除按钮换掉了，怕误改原文件。
+
+**现在怎么删**：
+
+- 定位键 `pdFileAnnotKey(page, subtype, rect)` = `页号|Subtype|x0,y0,x1,y1`（/Rect 取 1 位小数）。前端记这个键，Rust 侧用同一个函数重算，两边逐字一致。
+- 删除只记一份名单 `fileDrop`（存在 `{id}.annots.json` 里，跟着版本走），界面立刻隐藏、计数减一；`pdAllAnnots()` 统一过滤，卡片 / 侧栏 / 高亮层 / 筛选都自动跟着变。
+- `Ctrl+Z` 可以撤销（历史里记 `undrop`）。
+- 真删发生在导出：`build_annotated` 读 `fileDrop`，逐页把 `/Annots` 里匹配的引用摘掉再 `save_to`。原文件不动，导出件里那条批注彻底没有了（`Annots []`）。
+- 只有删除、没有自己批注的文档也允许导出（以前 `annots` 为空直接报错）。
+
+**验证**（sap v3，P1 的 Highlight「副本批注」）
+
+| 检查项 | 结果 |
+| --- | --- |
+| 删除前 | 卡片右上 ✕ 常显（`.pd-card.from-file .pd-card-del`），侧栏 4 条都带 ✕ 和「文件」标签（`shots/pdf-file-annot-del-before.png`） |
+| 点击删除 | 4 → 3 条，卡片消失，`fileDrop` 落盘（`shots/pdf-file-annot-del-after.png`） |
+| Ctrl+Z | 回到 4 条，`fileDrop` 清空 |
+| 导出 | 177,767 B；P1 的 `/Annots` 从 `[239 0 R]` 变 `[]`，P3 那 6 条注释原样保留；导出件重新导入后只剩 P3 的 3 条（`shots/pdf-export-dropped-clean.png`） |
+
+**说明（不是 bug）**：WPS 存 PDF 时会把批注的引线（红虚线 + 黄便签图标）画进**页面内容流**里，那属于页面图形、不是注释，删注释去不掉这条线；WPS 自己删批注也一样留着。系统的做法是删掉注释本体（批注面板 / 列表里不再有这一条）。
+
+## v5.12–v5.14 版本比对：改动逐条列全，不再压成一条
+
+**现象**：Word 版本对比右侧只列「内容差异 1 处」，还把两段的字拼在一条里；用户指出实际有 3 处改动（段 1 末尾新增、段 2 删一字、段 2 末尾新增）。
+
+**原因**：
+
+1. `pdDiffGroupsMerged` 把「间隔 ≤ 6 个字」的差异块一律合并成一条 —— 三个彼此隔几个字的改动被并成了一条巨块。
+2. 渲染时旧行、新行都用 **A 版（旧版）** 的索引取上下文，`b.slice(aPos)` 切出来的是错位文字，看着就是乱码。
+3. 比对文字用 `blocksText` 默认口径（跳过 `<w:del>`），旧版被划掉的字等于不存在，于是「试」这种旧版自己删掉的字会被算成新版本「新增」，两头对不上。
+
+**改法**：
+
+| 位置 | 改动 |
+| --- | --- |
+| `pdDiffGroupsBoth` | 新的分组：同时记录 A/B 两侧位置；换行不算改动（段数变了不冒差异）；`del === add` 的抖动丢掉 |
+| `pdDiffMergeNear` | 只在「紧邻」或「两侧都是替换且只隔 1 字」时合并，纯增/纯删一律各列一条 |
+| `pdBuildDiff` | 每处产出 `{kind, page, seg, segB, oldText, newText, beforeA/afterA/beforeB/afterB}`；上下文按各自版本截取，**遇段落边界就断**，不串到隔壁段 |
+| `pdRenderDiff` | 每条标「新增/删除/修改」+「第 N 段」+ `m/n`；纯增/纯删补一行灰色对面上下文；顶部汇总「共 N 处（修改 x · 删除 y · 新增 z）」；旧的 `del 在新文里还在就跳过` 的过滤去掉（它会静默吞改动） |
+| `pdRevTexts` / `.pd-diff-note` | 统计旧版文件自带的删除修订，黄色说明条写明「是旧版文件里就有的，不算版本差异」 |
+| `pdJumpDiff` | 点条目：Word 两栏滚到对应段并 `.dx-flash` 闪一下；PDF 仍按页跳 |
+
+**验收**（用户真实项目 `word`，v1 vs 待确认 v2，只读比对、未提交）
+
+- 前：`内容差异 1 处`，一条「修改 旧 …测 这是一片测试文档 / 新 …测 测试,asdf adsfnh档,16:35新增」。
+- 后：`3 处`，汇总 `删除 1 · 新增 2`，黄条 `旧版本自带 2 处删除修订（试、档）`：
+  1. 新增 · 第 1 段：`旧 测试` → `新 测试,asdf adsfnh`
+  2. 删除 · 第 2 段：`旧 这是一片测试文档`（片）→ `新 这是一测试文档,16:35…`
+  3. 新增 · 第 2 段：`旧 这是一片测试文档` → `新 这是一测试文档,16:35新增`
+- 长文档回归（11 段、改 3 处）：`修改 2 · 删除 1`，分别是 `副本→正式版`（段 2）、`现有→目前`（段 4）、删 `自动化`（段 7），一条不多一条不少。
+- 点条目两栏都滚动到该段，`.dx-flash` 命中 2 个（两栏各一）。
+- 截图：`shots/word-diff-real.png`（真实项目）、`word-diff-list.png`（同场景放大）、`word-diff-multi.png`（长文档 3 处）。
+
+**注意**：旧版栏里的红字（试、档）是旧版 docx 文件自带的 `<w:del>` 修订，渲染按修订样式显示，不参与版本差异；`PDFV.cmpRev` 只用于那条黄字说明。
+
+## v5.15–v5.16 版本徽标可下拉，任选一版查看
+
+**要的**：工具栏那个 `v2` 小蓝标点开能选版本，看历史版本长什么样。
+
+**做法**：
+
+- `#pd-ver` 由静态徽标变成可点（`pdVerMenu()`），文字带 `▾`；下拉用 `position:fixed` 贴按钮下方，避免被工具栏 `overflow` 裁掉。
+- 菜单列 `meta.versions`（倒序）：`v3 2026/12/15 15:10 当前`、`v2 …`、`v1 … 初始版本`，当前项高亮。
+- `pdViewVer(n)` → `pdOpenDoc(id, name, false, n)`：`pdOpenDoc` 新增第 4 参 `viewVer`，落到 `PDFV.viewVer / PDFV.readonly`，`PDFV.ver` 用被选中的版本，文件、批注、渲染全部走这个版本（`pdLoadAnnots` 本来就带 `?v=`）。
+- 只读约束：`.pd-bar.readonly` 隐藏「批注模式」「加批注」；`pdDocxEditable()` 不给 `contenteditable`；`pdSaveNow()` 直接返回；`pdDelete / pdDeleteFileAnnot / pdDocxAddComment` 拦截并在底部提示；查看历史版 Word 时不叠加本系统的 `edits/ins`（`if (!PDFV.readonly) await pdLoadDocxEdits()`）。
+- 徽标橙色（`.pd-ver.ro`）表示"正在看历史版本"，点回当前那一条即恢复。
+
+**顺带修掉的重复显示**：把待确认版保存为新版本后，`{id}.docx.edit.json` 里的 `edits/ins` 还留着，正文又叠了一遍插入 —— 用户截图里 `测试,asdf adsfnh,asdf adsfnh`、`这是—测,16:35新增试文档,16:35新增` 就是这个。新增 `clear_docx_revisions(id)`：`commit_version` 成功存 index 后，docx 项目把 `edits/ins` 清空、`comments` 保留（批注不在文件里，要跟着走）。已按此清掉一次历史残留（备份 `/tmp/word_edit_backup.json`）。
+
+**验收**：
+
+| 项 | 结果 |
+| --- | --- |
+| PDF（sap，3 版） | 菜单 3 行、v3 标「当前」、v1 标「初始版本」；点 v1 → `ver=1 readonly=true`、徽标橙色 `v1 ▾`、批注模式/加批注 `display:none`、正文渲染 v1 内容与 v1 批注；回 v3 全部恢复 |
+| Word 3 版夹具 | v3「这是第三版 最终内容」→ 点 v1 变「这是第一版 原始内容」、`contenteditable=null`；回 v3 恢复可编辑 |
+| 用户真实项目 `word` | 菜单 `v2 当前 / v1 初始版本`；切 v1 显示旧版文字与旧版自带 2 条删除修订（只读）；回 v2 |
+| 重复显示 | 清完 `edits/ins` 后 v2 正文 `测试,asdf adsfnh / 这是一测试文档,16:35新增`，不再重复；侧栏批注 1 条保留 |
+
+截图：`shots/word-ver-menu2.png`、`word-ver-v1-real.png`、`pdf-ver-menu.png`、`pdf-ver-v1.png`、`word-v2-clean.png`。
+
+## v5.17 模块广场卡片：描述改成 PDF + Word 双能力
+
+原来只写「像 WPS 一样划词高亮、贴批注……批注模式、隐藏批注与批注管理」，完全没提 Word，可模块早就同时管 docx 的修订和批注了。
+
+- `src/modules/pdf.rs` `meta()`：
+  - `description`：`仿 WPS 的原位审阅：PDF 划词高亮、贴批注；Word 直接改字留修订（删除线 / 下划线），也能选中文字加批注。批注和修订统一列在右侧审阅栏，可按关键字筛选，多版本还能左右比对，导出的文件在 WPS 里显示一致。`
+  - `subtitle`：`PDF Annotation` → `PDF & Word Review`
+- `title` 仍是「PDF 批注」，`key` 仍是 `pdf`（路由 `/api/modules/pdf`、`openModule('pdf')`、数据目录 `.platform_data/pdf/` 都没动，避免动到已存数据）。
+- 验收：工作台模块广场卡片 3 行描述完整显示，副标题已更新（`shots/module-card-desc.png`）。

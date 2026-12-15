@@ -17,6 +17,8 @@ use super::light::LightModule;
 use super::liman::LimanModule;
 #[cfg(feature = "logs")]
 use super::logs::LogModule;
+#[cfg(feature = "pdf")]
+use super::pdf::PdfModule;
 #[cfg(feature = "stubs")]
 use super::stub::{meta as stub_meta, StubModule};
 use super::WorkModule;
@@ -53,6 +55,10 @@ impl Registry {
         // 真实接入：理文提单（LM 账号自动登录 + MCP 服务）
         #[cfg(feature = "liman")]
         modules.push(Box::new(LimanModule::new()));
+
+        // 真实接入：PDF 批注（仿 WPS 的划词高亮 + 引线卡片）
+        #[cfg(feature = "pdf")]
+        modules.push(Box::new(PdfModule::new()));
 
         // 占位：可开通模块
         #[cfg(feature = "stubs")]
