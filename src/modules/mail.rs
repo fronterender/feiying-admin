@@ -200,7 +200,7 @@ fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
         .map_err(|(e, _)| format!("账号或密码不对：{e}"))
 }
 
-/// RFC 2047 编码的主题 / 姓名，交给 mail-parser 解。
+/// RFC 2047 编码的主题 / 姓名，交给 mail-parser 解；遇到没编码的 8bit 头（GBK/GB18030）再兜一层。
 fn decode_header(raw: &[u8]) -> String {
     if raw.is_empty() {
         return String::new();
@@ -208,11 +208,70 @@ fn decode_header(raw: &[u8]) -> String {
     let mut buf = b"Subject: ".to_vec();
     buf.extend_from_slice(raw);
     buf.extend_from_slice(b"\r\n\r\n");
-    let text = mail_parser::MessageParser::new()
+    let parsed = mail_parser::MessageParser::new()
         .parse(buf.as_slice())
-        .and_then(|m| m.subject().map(|s| s.to_string()))
-        .unwrap_or_else(|| String::from_utf8_lossy(raw).to_string());
+        .and_then(|m| m.subject().map(|s| s.to_string()));
+    let text = match parsed {
+        // 解出来干净就直接用
+        Some(t) if !t.contains('\u{fffd}') => t,
+        // 解出 � 但原始头是纯 ASCII（多半是未知 charset 的 =?..?=），保留解析结果
+        Some(t) if raw.iter().all(|b| b.is_ascii()) => t,
+        // 剩下的就是没做 RFC2047 编码的 8bit 头：MDaemon / 国内老邮件常见 GBK，
+        // 按 UTF-8 → GB18030 → latin1 依次试
+        _ => raw_header_text(raw),
+    };
     text.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// 兜底：原始头字节按 UTF-8 → GB18030 → latin1 猜一遍。
+fn raw_header_text(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(raw);
+    if !cow.contains('\u{fffd}') {
+        return cow.to_string();
+    }
+    let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(raw);
+    if !cow.contains('\u{fffd}') {
+        return cow.to_string();
+    }
+    String::from_utf8_lossy(raw).to_string()
+}
+
+/// 从整封原始邮件里抠出某个头的原始值（含续行拼接），再交给 `decode_header`。
+/// mail-parser 解析整封邮件时，8bit GBK 主题会被替换成 �，这里用它救回来。
+fn trim_cr(b: &[u8]) -> &[u8] {
+    if b.last() == Some(&b'\r') {
+        &b[..b.len() - 1]
+    } else {
+        b
+    }
+}
+
+fn raw_header_value(raw: &[u8], name: &str) -> Option<String> {
+    let target = format!("{name}:");
+    let lines: Vec<&[u8]> = raw.split(|b| *b == b'\n').collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let l = trim_cr(line);
+        if l.is_empty() {
+            break; // 头区结束
+        }
+        if l.len() >= target.len() && l[..target.len()].eq_ignore_ascii_case(target.as_bytes()) {
+            let mut val = l[target.len()..].to_vec();
+            for next in lines.iter().skip(idx + 1) {
+                let nl = trim_cr(next);
+                if nl.first() == Some(&b' ') || nl.first() == Some(&b'\t') {
+                    val.push(b' ');
+                    val.extend_from_slice(&nl[1..]);
+                } else {
+                    break;
+                }
+            }
+            return Some(decode_header(&val));
+        }
+    }
+    None
 }
 
 fn addr_text(name: Option<&[u8]>, mailbox: Option<&[u8]>, host: Option<&[u8]>) -> String {
@@ -388,7 +447,19 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
         .ok_or_else(|| "这封信解析失败（格式不规范）".to_string())?;
     let html = msg.body_html(0).map(|c| c.to_string()).unwrap_or_default();
     let text = msg.body_text(0).map(|c| c.to_string()).unwrap_or_default();
-    let subject = msg.subject().unwrap_or("（无主题）").to_string();
+    let subject = {
+        let parsed = msg.subject().unwrap_or("").to_string();
+        if parsed.contains('\u{fffd}') {
+            // 8bit GBK 主题：mail-parser 解出来是 �，回原始字节重解
+            raw_header_value(&raw, "Subject")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(parsed)
+        } else if parsed.trim().is_empty() {
+            "（无主题）".to_string()
+        } else {
+            parsed
+        }
+    };
     let from = msg
         .from()
         .and_then(|f| f.first())

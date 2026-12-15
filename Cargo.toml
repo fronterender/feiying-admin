@@ -51,7 +51,8 @@ lopdf = "0.48.0"
 native-tls = "0.2"
 imap = { version = "2.4", features = ["native-tls"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "builder", "hostname"] }
-mail-parser = "1.0.5"
+mail-parser = { version = "1.0.5", features = ["full_encoding"] }
+encoding_rs = "0.8"
 
 # 发布版本优化
 [profile.release]

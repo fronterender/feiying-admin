@@ -1489,6 +1489,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cf90f9a98c022f60db5c29f57aad3c844136cfd850dff03ddf4ddc692fea06d"
 dependencies = [
  "encodify",
+ "encoding_rs",
  "hashify",
  "memchr",
  "simdutf8",
@@ -1906,6 +1907,7 @@ dependencies = [
  "async-trait",
  "axum",
  "chrono",
+ "encoding_rs",
  "futures-util",
  "imap",
  "lettre",

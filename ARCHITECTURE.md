@@ -2676,3 +2676,23 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 | 勾上 + SMTP 9587 STARTTLS | 发信成功（明文问候 → STARTTLS 升级 → AUTH → DATA） |
 
 截图：`shots/mail-login-v529.png`（加密方式下拉 + 跳过证书校验）、`mail-port-ssl.png`、`mail-port-nossl.png`。
+
+## v5.30 邮件主题乱码（8bit GBK 头）
+
+**现象**：收件箱列表主题显示成一串 `�`（如 `��� lusterinc.com �����eT`），发件人和时间正常。
+
+**根因**：`mail-parser` 默认 `features = []`，没开 `full_encoding`，只能解 UTF-8 等少数编码；而 MDaemon / 国内老邮件常把主题直接以 **未做 RFC2047 编码的 8bit GBK** 写进头里，`=?...?=` 里的 `gb2312` 同样解不了，于是逐字节被替换成 U+FFFD。
+
+**修法**
+
+- `Cargo.toml`：`mail-parser` 开 `features = ["full_encoding"]`（走 encoding_rs，覆盖 gb2312/gbk/big5/shift_jis 等），`encoding_rs = "0.8"` 提为直接依赖。
+- `decode_header`：解析结果含 `�` 且原始字节不是纯 ASCII 时，走 `raw_header_text` 兜底 —— 严格 UTF-8 → GB18030 → WINDOWS-1252 → lossy 依次尝试。
+- `imap_read`（读信页）：`msg.subject()` 含 `�` 时用新增的 `raw_header_value()` 从整封原始字节里抠出 `Subject:` 头（含续行拼接）重解。
+
+**验收**（明文 IMAP 桩，一封主题为 GBK 原始字节 `测试主题中文` 的信）
+
+| 位置 | 结果 |
+| --- | --- |
+| 列表 `GET /list` | `subject: 测试主题中文`、`from: MDaemon <MDaemon@mail.lusterinc.com>` |
+| 读信 `GET /read` | `subject: 测试主题中文`，正文 `这是一封测试邮件。` |
+| 解码单测探针 | RFC2047-UTF8 / RFC2047-GBK / 原始 UTF-8 / 原始 GBK / GBK 与 ASCII 混排 全部正确 |
