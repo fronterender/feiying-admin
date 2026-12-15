@@ -17,7 +17,8 @@ name: Build Windows EXE
 #      logs        日志检索
 #      stubs       占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 #      pdf         PDF 批注
-#      all         全量（上面九个）
+#      mail        MD 邮箱（IMAP 收 / SMTP 发）
+#      all         全量（上面全部）
 #
 #  ★ SINGLE_FILE：true = 前端编进 exe，产物只有一个 platform.exe
 #                  （不会再出现「找不到界面文件」的 404，代价是 exe 变大、
@@ -37,6 +38,8 @@ on:
 
 env:
   # ★★★ 改这一行就行 ★★★
+  #   只打 MD 邮箱：mail
+  #   邮箱 + PDF  ：pdf,mail
   MODULE: mail
   # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用（默认）
   #   改成 false 则出「platform.exe + frontend\」两件套，改前端不用重编
@@ -139,6 +142,16 @@ jobs:
           $lines += "  · 窗口一闪就没、浏览器却还是 404，说明旧的 exe 还在后台跑："
           $lines += "    任务管理器 → 详细信息 → 找 platform.exe → 结束任务，再双击。"
           $lines += ""
+          if ($env:MODULE -match 'mail' -or $env:MODULE -match 'all') {
+            $lines += "MD 邮箱（先在模块广场里开通，再进「MD 邮箱」；收件走 IMAP、发件走 SMTP）："
+            $lines += "  · 登录只需填一次邮箱地址 + 密码；163/QQ/126 这类要填授权码，不是网页登录密码"
+            $lines += "  · 服务器设置里收、发分成两块，各自填地址、端口、SSL："
+            $lines += "      收件 993 勾 SSL/TLS        （143 则不勾）"
+            $lines += "      发件 465 勾 SSL/TLS        （587 也勾，走 STARTTLS；25 或内网服务器不勾）"
+            $lines += "  · 地址留空就按邮箱域名自动猜；填了地址没填端口会直接提示，不会瞎发请求"
+            $lines += "  · 账号密码只保存在 .platform_data\mail\ 里，不上传任何服务器"
+            $lines += ""
+          }
           $lines += "数据写在 exe 同目录的 .platform_data\，请放在有写权限的目录"
           $lines += "（桌面、D 盘都行），不要放 C:\Program Files。"
           [System.IO.File]::WriteAllText("$out/README.txt", ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
