@@ -9,6 +9,7 @@ const ML = {
   folder: "INBOX",
   folders: [],    // name 是服务器原始路径；count 为 null 表示数量未知
   folderAccount: "", folderError: "", folderSeq: 0,
+  displayFolders: null, // null = not configured, [] = none; both show no folders
   items: [],
   total: null,    // 当前视图邮件总数
   hasMore: false,
@@ -40,7 +41,7 @@ function mlDemoData() {
 
 function mlResetMailboxView() {
   Object.assign(ML, { folder: "INBOX", folders: [], items: [], total: null,
-    folderError: "", folderAccount: "", hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
+    folderError: "", folderAccount: "", displayFolders: null, hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
   ++ML.folderSeq;
   ++ML.loadSeq;
   ++ML.readSeq;
@@ -102,7 +103,7 @@ async function renderMail() {
 
 async function mlRefreshAccounts() {
   try {
-    const r = await apiGet("/api/modules/mail/accounts");
+    const r = await apiGet("/api/modules/mail/accounts", { cache: "no-store" });
     if (r && r.success && r.data) {
       ML.accounts = r.data.accounts || [];
       ML.active = r.data.active || "";
@@ -116,29 +117,29 @@ async function mlRefreshFolders() {
   const account = ML.active, seq = ++ML.folderSeq;
   if (ML.demo || ML.folderAccount !== account) {
     ML.folders = []; ML.folderError = ""; ML.folderAccount = account;
+    ML.displayFolders = ML.demo?.displayFolders ?? null;
   }
   if (ML.demo) return;
   try {
-    const r = await apiGet("/api/modules/mail/folders");
+    const r = await apiGet("/api/modules/mail/folders", { cache: "no-store" });
     if (ML.demo || account !== ML.active || seq !== ML.folderSeq) return;
     if (!r?.success || !Array.isArray(r.data?.folders)) throw new Error(r?.message || "服务没有返回文件夹列表");
     ML.folders = r.data.folders;
+    ML.displayFolders = Array.isArray(r.data.display_folders) ? r.data.display_folders : null;
     ML.folderError = "";
   } catch (e) {
     if (ML.demo || account !== ML.active || seq !== ML.folderSeq) return;
     ML.folderError = "文件夹读取失败：" + e.message + "。请点击刷新重试。";
     return;
   }
-  // 服务端不再列出当前文件夹时退回收件箱。
-  if (ML.folder !== "INBOX" &&
-      !ML.folders.some((f) => f.selectable !== false && f.name === ML.folder)) {
-    ML.folder = "INBOX";
-  }
+  mlEnsureVisibleFolder();
 }
 
 async function mlPaint() {
   if (ML.demo) {
     ML.folders = [];
+    ML.displayFolders = ML.demo.displayFolders ?? null;
+    mlEnsureVisibleFolder();
     mlShell();
     return mlLoad();
   }
@@ -150,7 +151,7 @@ async function mlPaint() {
   }
   await mlRefreshFolders();
   mlShell();
-  mlLoad();
+  return mlLoad();
 }
 
 /* ---------------- 登录页 ---------------- */
@@ -352,12 +353,97 @@ async function mlDoLogin() {
 
 /* ---------------- 主界面 ---------------- */
 
+async function mlFolderSettings() {
+  const root = document.getElementById("ml-root");
+  if (!root || root.querySelector(".ml-folder-settings")) return;
+  const account = ML.active, demo = ML.demo;
+  const dialog = document.createElement("dialog");
+  dialog.className = "ml-folder-settings";
+  dialog.setAttribute("aria-labelledby", "ml-folder-settings-title");
+  root.append(dialog);
+  dialog.addEventListener("close", () => dialog.remove(), {once:true});
+  const loading = () => {
+    dialog.innerHTML = '<h2 id="ml-folder-settings-title">显示文件夹</h2><p role="status">正在获取全部文件夹…</p>';
+  };
+  loading(); dialog.showModal();
+  await mlRefreshFolders();
+  if (!dialog.isConnected || account !== ML.active || demo !== ML.demo) { if (dialog.isConnected) dialog.close(); return; }
+  const folders = mlAllFolders().filter(f => f.selectable !== false);
+  // Keep configured but temporarily unavailable paths so a failed refresh doesn't erase them.
+  const missing = (ML.displayFolders || []).filter(name => !folders.some(f => f.name === name));
+  folders.push(...missing.map(name => ({name, missing:true})));
+  dialog.innerHTML = `
+    <form>
+      <h2 id="ml-folder-settings-title">显示文件夹</h2>
+      <p>可多选；保存后只显示名单内的文件夹。不会移动或删除邮件。设置按邮箱账号保存。</p>
+      ${ML.folderError ? `<p class="ml-hint" role="status">${mlEsc(ML.folderError)}</p>` : ""}
+      <div class="ml-folder-settings-list">${folders.map(f => `
+        <label><input type="checkbox" value="${mlEsc(f.name)}" ${mlIsFolderVisible(f.name) ? "checked" : ""}>
+        <span>${f.name.toUpperCase() === 'INBOX' ? '收件箱' : mlEsc(mlFolderLabel(f.name))}${f.missing ? '（暂不可用）' : ''}</span>
+        <small>${Number.isInteger(f.count) ? f.count + ' 封' : ''}</small></label>`).join("")}</div>
+      <p role="status" data-setting-result></p>
+      <div class="ml-folder-settings-actions">
+        <button type="button" class="ml-btn" data-all>全选</button>
+        <button type="button" class="ml-btn" data-clear>清空</button>
+        <button type="button" class="ml-btn" data-reset>恢复显示全部</button>
+        <button type="button" class="ml-btn" data-cancel>取消</button>
+        <button type="submit" class="ml-btn primary">保存</button>
+      </div>
+    </form>`;
+  const fields = [...dialog.querySelectorAll('input[type=checkbox]')];
+  dialog.querySelector('[data-all]').onclick = () => { fields.forEach(f => f.checked = true); };
+  dialog.querySelector('[data-clear]').onclick = () => { fields.forEach(f => f.checked = false); };
+  dialog.querySelector('[data-reset]').onclick = () => { fields.forEach(f => f.checked = true); };
+  dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+  dialog.querySelector('form').onsubmit = async e => {
+    e.preventDefault();
+    const run = dialog.querySelector('[type=submit]');
+    if (run.disabled || account !== ML.active || demo !== ML.demo) return;
+    const names = fields.filter(f => f.checked).map(f => f.value);
+    const out = dialog.querySelector('[data-setting-result]');
+    run.disabled = true;
+    try {
+      let r;
+      if (demo) { demo.displayFolders = names; r = {success:true,data:{display_folders:names}}; }
+      else r = await apiPost('/api/modules/mail/folder-visibility', {account, folders:names});
+      if (!r?.success) throw new Error(r?.message || '保存失败');
+      if (!dialog.isConnected || account !== ML.active || demo !== ML.demo) return;
+      ML.displayFolders = Array.isArray(r.data?.display_folders) ? r.data.display_folders : null;
+      mlEnsureVisibleFolder();
+      dialog.close();
+      mlRepaintTabs(); mlViewEmpty();
+      await mlLoad();
+    } catch(error) { out.textContent = error.message || '保存失败，请重试'; }
+    finally { run.disabled = false; }
+  };
+}
+
 function mlSentPath() {
   const selectable = ML.folders.filter(f => f.selectable !== false);
   return selectable.find(f => f.role === 'sent')?.name || selectable.find(f => /^(sent|sent items|sent mail|已发送|已发送邮件)$/i.test(mlFolderLabel(f.name)))?.name || 'Sent';
 }
 
+// Display preferences are not permissions: only navigation/collect choices are filtered.
+function mlAllFolders() {
+  const folders = ML.demo ? [{name: "INBOX", count: ML.demo.inbox.length}, {name: "Sent", role: "sent", count: ML.demo.sent.length}] : [...ML.folders];
+  if (!folders.some(f => f.name.toUpperCase() === "INBOX")) folders.unshift({name: "INBOX"});
+  return folders;
+}
+function mlIsFolderVisible(name) { return Array.isArray(ML.displayFolders) && ML.displayFolders.includes(name); }
+function mlVisibleFolders() { return mlAllFolders().filter(f => mlIsFolderVisible(f.name)); }
+function mlEnsureVisibleFolder() {
+  const folders = mlVisibleFolders().filter(f => f.selectable !== false);
+  const next = folders.some(f => f.name === ML.folder) ? ML.folder : (folders[0]?.name || "");
+  if (next === ML.folder) return false;
+  ML.folder = next; ML.uid = 0; ML.items = []; ML.total = null;
+  ML.q = ""; ML.hasMore = false; ML.loading = false;
+  ++ML.loadSeq; ++ML.readSeq;
+  const input = document.getElementById("ml-q"); if (input) input.value = "";
+  return true;
+}
+
 function mlInboxHtml() {
+  if (!mlIsFolderVisible("INBOX")) return "";
   const on = ML.folder === "INBOX";
   return `<button type="button" class="ml-tab ${on ? "on" : ""}"
       aria-current="${on ? "page" : "false"}" aria-controls="ml-list" onclick="mlPickFolder('INBOX')">收件箱</button>`;
@@ -375,8 +461,8 @@ function mlFolderLabel(name) {
 }
 
 function mlFoldersHtml() {
-  const notice = ML.folderError ? `<div class="ml-folder-title" role="status">${mlEsc(ML.folderError)}</div>` : "";
-  const folders = ML.demo ? [{name: "Sent", role: "sent", count: ML.demo.sent.length}] : ML.folders;
+  const notice = ML.folderError && ML.displayFolders?.length ? `<div class="ml-folder-title" role="status">${mlEsc(ML.folderError)}</div>` : "";
+  const folders = mlVisibleFolders();
   const items = folders.filter(f => f.name.toUpperCase() !== "INBOX").map((f) => {
     const on = ML.folder === f.name;
     const title = mlEsc(mlFolderLabel(f.name));
@@ -397,6 +483,8 @@ function mlRepaintFolders() {
   const html = mlFoldersHtml();
   el.innerHTML = html;
   el.style.display = html ? "" : "none";
+  const nav = el.closest('.ml-inbox-nav');
+  if (nav) nav.style.display = mlVisibleFolders().length ? "" : "none";
 }
 
 function mlRepaintTabs() {
@@ -420,12 +508,11 @@ function mlShell() {
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
     <button class="ml-btn" onclick="mlRefreshMailbox(this)">刷新</button>
-    ${ML.demo ? '' : '<button type="button" class="ml-btn" onclick="mlDetectLive(this)">真实连接检测</button>'}
+    <button type="button" class="ml-btn" onclick="mlFolderSettings()">显示文件夹</button>
     <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
     <button class="ml-btn primary" onclick="mlCompose()">写信</button>
     <button class="ml-btn" onclick="mlLogout()">${ML.demo ? "返回登录" : "退出"}</button>
   </div>
-  <p class="ml-skip-note" data-live-result role="status" hidden></p>
   <div class="ml-main">
     <div class="ml-list-wrap">
       <nav class="ml-inbox-nav" aria-label="收件箱及全部文件夹">
@@ -446,44 +533,14 @@ function mlViewEmpty() {
   ++ML.readSeq;
   const v = document.getElementById("ml-view");
   if (!v) return;
-  v.innerHTML = `<div class="ml-view-empty">左边选一封信看正文，<br>或者点右上角「写信」。</div>`;
+  v.innerHTML = ML.folder ? `<div class="ml-view-empty">左边选一封信看正文，<br>或者点右上角「写信」。</div>` : "";
   ML.view = "none";
-}
-
-// Only probe the authenticated session. No password input, mail body, attachment or send.
-async function mlDetectLive(button) {
-  if (ML.demo || button.disabled) return;
-  const out = button.closest('#ml-root')?.querySelector('[data-live-result]');
-  if (!out) return;
-  out.hidden = false; button.disabled = true;
-  let stage = '本机服务';
-  try {
-    out.textContent = '正在检查本机服务和当前账号…';
-    const accounts = await apiGet('/api/modules/mail/accounts');
-    if (!accounts?.success) throw new Error(accounts?.message || '账号状态读取失败');
-    const acc = accounts.data?.accounts?.find(a => a.id === accounts.data.active);
-    if (!acc?.has_password) {
-      out.textContent = '本机服务正常；没有已登录的真实邮箱。未连接 IMAP，无法判断外网是否可达，也未读取任何邮件。';
-      return;
-    }
-    stage = 'IMAP 连接、登录或目录枚举';
-    out.textContent = '正在向真实服务器获取全部文件夹…';
-    const list = await apiGet('/api/modules/mail/folders');
-    if (!list?.success || !Array.isArray(list.data?.folders)) throw new Error(list?.message || '未返回目录');
-    const folders = list.data.folders, boxes = folders.filter(f => f.selectable !== false);
-    const folder = boxes.find(f => f.count > 0) || boxes[0];
-    const summary = `服务器返回 ${folders.length} 个目录，其中 ${boxes.length} 个可打开。`;
-    if (!folder) { out.textContent = summary + '没有可抽查的邮件列表。'; return; }
-    stage = summary + `抽查「${mlFolderLabel(folder.name)}」的邮件列表`;
-    const sample = await apiGet('/api/modules/mail/list?offset=0&limit=1&folder=' + encodeURIComponent(folder.name));
-    if (!sample?.success || !Array.isArray(sample.data?.items)) throw new Error(sample?.message || '未返回列表');
-    out.textContent = summary + `「${mlFolderLabel(folder.name)}」共 ${sample.data.total} 封，抽查取得 ${sample.data.items.length} 条邮件摘要。未打开正文或下载附件。`;
-  } catch(e) { out.textContent = `${stage}失败：${e.message || e}。未将失败当成空邮箱。`; }
-  finally { button.disabled = false; }
 }
 
 async function mlRefreshMailbox(button) {
   button.disabled = true;
+  const label = button.textContent;
+  button.textContent = "正在刷新文件夹…";
   const account = ML.active, demo = ML.demo, folder = ML.folder;
   try {
     await mlRefreshFolders();
@@ -491,10 +548,11 @@ async function mlRefreshMailbox(button) {
     if (folder !== ML.folder) { ML.uid = 0; mlViewEmpty(); }
     mlRepaintTabs();
     await mlLoad();
-  } finally { button.disabled = false; }
+  } finally { button.disabled = false; button.textContent = label; }
 }
 
 function mlPickFolder(f) {
+  if (!mlIsFolderVisible(f) || !mlAllFolders().some(item => item.name === f && item.selectable !== false)) return;
   if (ML.folder === f) return;
   ML.folder = f;
   ML.q = "";
@@ -526,6 +584,14 @@ async function mlLoad(page) {
   const list = document.getElementById("ml-list");
   const messages = document.getElementById("ml-messages");
   if (!list || !messages) return;
+  mlEnsureVisibleFolder();
+  if (!ML.folder) {
+    ++ML.loadSeq; ML.loading = false; ML.items = []; ML.total = null; ML.hasMore = false;
+    messages.innerHTML = "";
+    messages.removeAttribute("aria-busy");
+    mlViewEmpty();
+    return;
+  }
   page = page || 1;
   const append = page > 1;
   const seq = ++ML.loadSeq;
@@ -669,6 +735,7 @@ function mlShortFrom(from) {
 }
 
 async function mlOpen(uid) {
+  if (!ML.folder || !mlIsFolderVisible(ML.folder)) return;
   const seq = ++ML.readSeq;
   ML.uid = uid;
   ML.view = "read";
@@ -970,6 +1037,7 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
+  const collectFolders = mlVisibleFolders().filter(f => f.selectable !== false);
   dialog.innerHTML = `
     <form class="ml-collect-form">
       <header class="ml-collect-head">
@@ -979,8 +1047,7 @@ function mlCollectOpen() {
       <div class="ml-collect-controls">
         <label for="ml-collect-folder">文件夹</label>
         <select id="ml-collect-folder">
-          <option value="INBOX">收件箱</option>
-          ${ML.folders.filter(f => f.selectable !== false && f.name.toUpperCase() !== 'INBOX').map((f) => `<option value="${mlEsc(f.name)}" ${f.name === ML.folder ? "selected" : ""}>${mlEsc(mlFolderLabel(f.name))}</option>`).join("")}
+          ${collectFolders.map(f => `<option value="${mlEsc(f.name)}" ${f.name === ML.folder ? "selected" : ""}>${f.name.toUpperCase() === 'INBOX' ? '收件箱' : mlEsc(mlFolderLabel(f.name))}</option>`).join("") || '<option value="">没有可显示的文件夹</option>'}
         </select>
         <button class="ml-btn primary" type="submit" autofocus>执行</button>
       </div>
@@ -1000,6 +1067,7 @@ function mlCollectOpen() {
   const run = dialog.querySelector('[type="submit"]');
   const folderSel = dialog.querySelector("select");
   const status = dialog.querySelector("[role=status]");
+  run.disabled = !collectFolders.length;
   const grid = dialog.querySelector("[role=tabpanel]");
   const pager = dialog.querySelector(".ml-collect-pager");
   const issues = dialog.querySelector("details");
@@ -1070,8 +1138,8 @@ function mlCollectOpen() {
   };
   dialog.querySelector("form").onsubmit = async (event) => {
     event.preventDefault();
-    if (busy || account !== ML.active || demo !== ML.demo) return;
-    const folder = folderSel.value || "INBOX";
+    if (busy || !folderSel.value || account !== ML.active || demo !== ML.demo || !mlIsFolderVisible(folderSel.value)) return;
+    const folder = folderSel.value;
     busy = true;
     data = null;
     pages.sn = pages.shipping = 0;

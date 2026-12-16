@@ -2,8 +2,8 @@
    接口层：本地服务 REST 封装 + 模块目录
    ========================================================= */
 
-async function apiGet(url) {
-  const res = await fetch(API_BASE + url);
+async function apiGet(url, options) {
+  const res = await fetch(API_BASE + url, options);
   return res.json();
 }
 

@@ -863,6 +863,18 @@
 
 
 /* ---------------- 分组附件数据收集 ---------------- */
+/* Display-only folder allowlist settings. */
+.ml-folder-settings { width: min(620px, calc(100vw - 28px)); max-height: 85vh; padding: 20px; border: 1px solid var(--line); border-radius: 14px; color: var(--text); }
+.ml-folder-settings::backdrop { background: rgba(15,23,42,.32); }
+.ml-folder-settings h2 { margin: 0; font-size: 18px; }
+.ml-folder-settings p { color: var(--sub); font-size: 12.5px; line-height: 1.6; }
+.ml-folder-settings-list { max-height: 48vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px; }
+.ml-folder-settings-list label { display: flex; align-items: center; gap: 10px; padding: 8px; cursor: pointer; }
+.ml-folder-settings-list input { flex: none; }
+.ml-folder-settings-list span { flex: 1; overflow-wrap: anywhere; }
+.ml-folder-settings-list small { flex: none; color: var(--sub); }
+.ml-folder-settings-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+
 .ml-collect {
   width: min(1120px, calc(100vw - 28px));
   max-width: none;

@@ -80,6 +80,9 @@ struct Store {
     active: String,
     #[serde(default)]
     accounts: Vec<Account>,
+    /// Display-only exact IMAP paths, scoped per account. Missing = no selection.
+    #[serde(default)]
+    folder_visibility: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 fn load_store() -> Store {
@@ -1144,14 +1147,38 @@ pub async fn folders() -> Json<ApiResponse<Value>> {
     if acc.password.is_empty() {
         return ApiResponse::fail("密码没保存，请重新登录");
     }
+    let display_folders = load_store().folder_visibility.get(&acc.id).cloned();
     let pwd = acc.password.clone();
     let r = tokio::task::spawn_blocking(move || imap_folders(&acc, &pwd))
         .await
         .unwrap_or_else(|e| Err(format!("取文件夹线程异常：{e}")));
     match r {
-        Ok(v) => ApiResponse::ok(json!({ "folders": v })),
+        Ok(v) => ApiResponse::ok(json!({ "folders": v, "display_folders": display_folders })),
         Err(e) => ApiResponse::fail(e),
     }
+}
+
+#[derive(Deserialize)]
+pub struct FolderVisibilityRequest {
+    account: String,
+    folders: Option<Vec<String>>,
+}
+
+pub async fn save_folder_visibility(Json(req): Json<FolderVisibilityRequest>) -> Json<ApiResponse<Value>> {
+    let mut store = load_store();
+    if req.account.is_empty() || store.active != req.account || !store.accounts.iter().any(|a| a.id == req.account) {
+        return ApiResponse::fail("邮箱账号已切换，请刷新后重新设置");
+    }
+    let mut folders = req.folders;
+    if let Some(names) = &mut folders {
+        if names.len() > 5000 || names.iter().any(|s| s.is_empty() || s.len() > 4096 || s.contains(['\r', '\n', '\0'])) {
+            return ApiResponse::fail("文件夹名单格式不正确");
+        }
+        names.sort(); names.dedup();
+        store.folder_visibility.insert(req.account, names.clone());
+    } else { store.folder_visibility.remove(&req.account); }
+    if !save_store(&store) { return ApiResponse::fail("显示设置保存失败：数据目录不可写"); }
+    ApiResponse::ok(json!({ "display_folders": folders }))
 }
 
 #[derive(Deserialize)]
