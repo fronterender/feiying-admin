@@ -135,6 +135,7 @@ struct Issue {
 struct Source {
     uid: u32,
     subject: String,
+    sent_at: String,
     file: String,
     sheet: String,
 }
@@ -255,7 +256,8 @@ fn scan_group(account: &Account, group: &MailGroup) -> Result<Collection, String
                     .and_then(|f| f.body())
                 {
                     Some(raw) if raw.len() as u64 <= MAX_MAIL => {
-                        collect_message(&mut result, uid, subject, raw)
+                        let envelope_date = e["date"].as_str().unwrap_or_default();
+                        collect_message(&mut result, uid, subject, envelope_date, raw)
                     }
                     Some(_) => result.issue(uid, subject, "", "邮件超过 48 MiB，未读取附件"),
                     None => result.issue(uid, subject, "", "服务器未返回邮件正文，可能已移走"),
@@ -301,11 +303,32 @@ impl Excel {
     }
 }
 
-fn collect_message(result: &mut Collection, uid: u32, subject: &str, raw: &[u8]) {
+fn collect_message(
+    result: &mut Collection,
+    uid: u32,
+    subject: &str,
+    envelope_date: &str,
+    raw: &[u8],
+) {
     let Some(mail) = mail_parser::MessageParser::new().parse(raw) else {
         result.issue(uid, subject, "", "无法解析邮件格式");
         return;
     };
+    // Use the sender's Date header, not the receipt time or scan time.
+    let sent_at = mail
+        .date()
+        .and_then(|date| chrono::DateTime::from_timestamp(date.to_timestamp(), 0))
+        .or_else(|| {
+            chrono::DateTime::parse_from_rfc2822(envelope_date.trim())
+                .ok()
+                .map(|date| date.to_utc())
+        })
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default();
     for part in mail.attachments() {
         let name = part.attachment_name().unwrap_or("未命名 Excel");
         let Some(format) = Excel::detect(name.trim(), &part) else {
@@ -338,6 +361,7 @@ fn collect_message(result: &mut Collection, uid: u32, subject: &str, raw: &[u8])
                     result.sources.push(Source {
                         uid,
                         subject: subject.into(),
+                        sent_at: sent_at.clone(),
                         file: name.into(),
                         sheet: sheet.name.clone(),
                     });

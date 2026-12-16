@@ -728,9 +728,10 @@ function mlCollectOpen() {
     grid.innerHTML = `<table><thead><tr><th scope="col">来源</th>${table.fields.map((f) => `<th scope="col">${mlEsc(f)}</th>`).join("")}</tr></thead>
       <tbody>${rows.map((r) => {
         const s = data.sources[r.source];
-        const source = `${s.file} / ${s.sheet} · 第 ${r.line} 行`;
+        const source = `${s.subject?.trim() || "（无主题）"} - ${s.sent_at || "发件时间未知"}`;
+        const detail = `${s.file} / ${s.sheet} · 第 ${r.line} 行`;
         const values = new Map(r.cells);
-        return `<tr><td class="ml-collect-source" title="${mlEsc(s.subject)}">${mlEsc(source)}${s.subject ? `<small>${mlEsc(s.subject)}</small>` : ""}</td>${table.fields.map((_, i) => `<td>${mlEsc(values.get(i))}</td>`).join("")}</tr>`;
+        return `<tr><td class="ml-collect-source" title="${mlEsc(detail)}">${mlEsc(source)}</td>${table.fields.map((_, i) => `<td>${mlEsc(values.get(i))}</td>`).join("")}</tr>`;
       }).join("")}</tbody></table>`;
     grid.scrollTop = 0;
     grid.scrollLeft = 0;
