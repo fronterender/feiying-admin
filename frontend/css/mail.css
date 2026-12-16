@@ -779,6 +779,12 @@
   color: var(--primary);
 }
 
+.ml-tab-create, .ml-tab-create:hover {
+  color: var(--primary);
+  background: var(--primary-weak);
+  font-weight: 600;
+}
+
 .ml-mask {
   position: fixed;
   inset: 0;

@@ -287,7 +287,8 @@ function mlTabsHtml() {
   return `
     <span class="ml-tab ${!ML.group && ML.folder === "INBOX" ? "on" : ""}" data-folder="INBOX" onclick="mlPickFolder('INBOX')">收件箱</span>
     <span class="ml-tab ${!ML.group && ML.folder === "Sent" ? "on" : ""}" data-folder="Sent" onclick="mlPickFolder('Sent')">已发送</span>
-    <button type="button" class="ml-tab-add" onclick="mlGroupMgr()" title="按发件人和邮箱后缀归类收件箱邮件">${ML.groups.length ? "管理分组" : "＋ 新建分组"}</button>`;
+    <button type="button" class="ml-tab-add ml-tab-create" onclick="mlGroupMgr('', true)">＋ 添加分组</button>
+    ${ML.groups.length ? '<button type="button" class="ml-tab-add" onclick="mlGroupMgr()">管理分组</button>' : ""}`;
 }
 
 function mlRepaintTabs() {
@@ -900,12 +901,12 @@ function mlGroupFields(g = {}) {
         <option value="all" ${!g.match_any ? "selected" : ""}>同时满足</option>
         <option value="any" ${g.match_any ? "selected" : ""}>满足任一</option>
       </select></label>
-      <label><span>发件人</span><textarea class="ml-gsenders" rows="2" placeholder="如 张三，alice@example.com">${mlEsc((g.senders || []).join("\n"))}</textarea></label>
+      <label><span>发件人名称（可填多个）</span><textarea class="ml-gsenders" rows="3" placeholder="如 张三，李四；也可每行填一个">${mlEsc((g.senders || []).join("\n"))}</textarea></label>
       <label><span>邮箱后缀</span><textarea class="ml-grules" rows="2" placeholder="如 @example.com">${mlEsc((g.rules || []).map((r) => "@" + r).join("\n"))}</textarea></label>
     </div>`;
 }
 
-function mlGroupMgr(okText) {
+function mlGroupMgr(okText = "", createOnly = false) {
   let mask = document.getElementById("ml-gmask");
   if (!mask) {
     mask = document.createElement("div");
@@ -916,7 +917,7 @@ function mlGroupMgr(okText) {
     };
     document.body.appendChild(mask);
   }
-  const rows = ML.groups
+  const rows = createOnly ? "" : ML.groups
     .map(
       (g) => `
     <div class="ml-grow" data-id="${mlEsc(g.id)}">
@@ -929,15 +930,14 @@ function mlGroupMgr(okText) {
     )
     .join("");
   mask.innerHTML = `
-  <div class="ml-modal" onclick="event.stopPropagation()">
-    <div class="ml-modal-hd">邮件分组</div>
-    <div class="ml-modal-sub">填写发件人姓名（按邮件显示名匹配）、完整邮箱地址或邮箱后缀，至少填一项。多个值用逗号或换行分隔，每项内命中一个即可。符合条件的新旧邮件都会出现在分组中，原邮件仍在收件箱。</div>
+  <div class="ml-modal" role="dialog" aria-modal="true" aria-labelledby="ml-group-title" onclick="event.stopPropagation()">
+    <div class="ml-modal-hd" id="ml-group-title">${createOnly ? "添加分组" : "管理分组"}</div>
+    <div class="ml-modal-sub">邮箱后缀和发件人名称至少填一项。多个发件人可用逗号或换行分隔，匹配任意一个名称即可。两项都填时，默认同时满足，也可选择满足任一。</div>
     <div class="ml-glist">
-      ${rows || '<div class="ml-gempty">还没有分组，先在下面加一个</div>'}
-      <div class="ml-grow ml-gnew" data-id="">
+      ${createOnly ? `<form class="ml-grow ml-gnew" onsubmit="event.preventDefault(); mlGroupSave('', this.querySelector('button[type=submit]'))">
         ${mlGroupFields()}
-        <div class="ml-gactions"><button class="ml-btn primary" onclick="mlGroupSave('', this)">添加</button></div>
-      </div>
+        <div class="ml-gactions"><button type="submit" class="ml-btn primary">创建分组</button></div>
+      </form>` : rows || '<div class="ml-gempty">还没有分组，可用「添加分组」创建。</div>'}
     </div>
     <div class="ml-modal-ft">
       <span class="ml-hint" id="ml-g-hint" style="margin-top:0">${mlEsc(okText || "")}</span>
@@ -946,6 +946,7 @@ function mlGroupMgr(okText) {
     </div>
   </div>`;
   mask.style.display = "flex";
+  if (createOnly) mask.querySelector(".ml-gname")?.focus();
   const h = document.getElementById("ml-g-hint");
   if (h && okText) h.className = "ml-hint ok";
 }
