@@ -27,38 +27,92 @@ const ML = {
 
 // The preview uses only in-memory fixtures. Never fall back to the mail API in this mode.
 function mlDemoData() {
-  const group = { id: "demo-shipping", name: "演示发货组", rules: ["shipping.example.test"], senders: [], match_any: false };
-  const examples = [
-    ["设备序列号清单（演示）", "序列号明细.xlsx", "sn", ["产品", "SN 码"], [["演示设备 A", "00001234"], ["演示设备 B", "00001235"]]],
-    ["发货明细（演示）", "发货明细.xlsx", "shipping", ["产品", "数量", "目的地"], [["演示设备 A", "2", "苏州"]]],
-    ["配件发货通知（演示）", "配件清单.xlsx", "shipping", ["产品", "数量", "目的地"], [["演示配件", "5", "杭州"]]],
+  const groups = [
+    { id: "demo-shipping", name: "演示发货组", rules: ["shipping.example.test"], senders: [], match_any: false },
+    { id: "demo-vendor", name: "演示采购组", rules: ["vendor.example.test"], senders: [], match_any: false },
+    { id: "demo-internal", name: "演示内部组", rules: [], senders: ["team@example.test"], match_any: false },
   ];
-  const inbox = Array.from({ length: 48 }, (_, i) => {
-    const example = examples[i];
-    const date = `2026-01-${i < 24 ? "15" : "14"} ${String(23 - (i % 24)).padStart(2, "0")}:30`;
-    return {
-      uid: 48 - i,
-      subject: example?.[0] || `演示邮件 ${i + 1} · ${["项目进度", "服务通知", "交付提醒"][i % 3]}`,
-      from: example ? "演示物流组 <orders@shipping.example.test>" : "演示项目组 <team@example.test>",
-      to: "演示收件箱 <preview@example.test>",
-      date, time: date.slice(5), seen: i % 3 === 2,
-      text: example ? "这是模拟的发货邮件。你可以在「数据收集」里选择匹配的分组，查看附件的汇总效果。" : "这是一封示例邮件，仅用于体验收件和阅读界面，不包含真实业务数据。",
-      attachments: example ? [{ name: example[1], size: 4096 }] : [],
-    };
+
+  // 带 Excel 附件、可被「数据收集」解析的测试邮件
+  // [{ subject, from, file, key(sn|shipping), fields, rows, seen }]
+  const collectSpec = [
+    {
+      subject: "产线 SN 汇总（演示）", from: "演示物流组 <orders@shipping.example.test>",
+      file: "产线SN清单.xlsx", key: "sn",
+      fields: ["产品", "SN 码", "工位"],
+      rows: [["演示设备 A", "00001234", "工位 1"], ["演示设备 B", "00001235", "工位 2"]],
+      seen: false,
+    },
+    {
+      subject: "发货明细（演示）", from: "演示物流组 <orders@shipping.example.test>",
+      file: "发货明细.xlsx", key: "shipping",
+      fields: ["产品", "数量", "目的地"], rows: [["演示设备 A", "2", "苏州"]], seen: false,
+    },
+    {
+      subject: "配件发货通知（演示）", from: "演示物流组 <parts@shipping.example.test>",
+      file: "配件清单.xlsx", key: "shipping",
+      fields: ["产品", "数量", "目的地"], rows: [["演示配件", "5", "杭州"]], seen: true,
+    },
+    {
+      subject: "供应商报价单（演示）", from: "供应商商务 <quote@vendor.example.test>",
+      file: "报价单.xlsx", key: "shipping",
+      fields: ["产品", "数量", "目的地"], rows: [["传感器", "¥120", "7 天"]], seen: false,
+    },
+    {
+      subject: "采购订单确认（演示）", from: "供应商订单 <order@vendor.example.test>",
+      file: "订单确认.xlsx", key: "shipping",
+      fields: ["产品", "数量", "目的地"], rows: [["线缆", "30", "¥8"]], seen: true,
+    },
+  ];
+
+  // 普通测试邮件：命中精确发件人分组的内部邮件，以及不命中任何分组、留在收件箱的邮件
+  // [{ subject, from, text, seen }]
+  const plainSpec = [
+    { subject: "项目周会纪要（演示）", from: "内部团队 <team@example.test>", text: "本周进度：接口联调已完成，下周进入回归。此为模拟内部邮件，用于验证精确发件人分组匹配。", seen: true },
+    { subject: "项目进度同步（演示）", from: "内部团队 <team@example.test>", text: "进度同步：待办已拆分到各分组，相关材料稍后补充。此为模拟内部邮件。", seen: false },
+    { subject: "客户咨询回复（演示）", from: "外部客户 <support@external.example.net>", text: "客户咨询：设备到货后如何签收？此为模拟邮件，不含真实业务数据，应留在收件箱。", seen: false },
+    { subject: "系统账号通知（演示）", from: "通知中心 <noreply@notify.example.org>", text: "您的账号已开通，初始配置请联系管理员。此为模拟通知，应留在收件箱。", seen: true },
+    { subject: "会议邀请：季度复盘（演示）", from: "人事行政 <hr@example.com>", text: "季度复盘会议定于周五 15:00，会议室待确认。注意 hr@example.com 与内部组的 team@example.test 并非同一地址，应留在收件箱。", seen: false },
+    { subject: "服务状态周报（演示）", from: "监控告警 <alert@ops.example.org>", text: "本周服务运行平稳，无重大告警。此为模拟周报，应留在收件箱。", seen: false },
+  ];
+
+  const dates = [
+    "2026-12-16 09:20", "2026-12-16 08:05", "2026-12-15 17:42", "2026-12-15 14:10", "2026-12-15 10:30",
+    "2026-12-14 16:55", "2026-12-14 11:08", "2026-12-14 09:30", "2026-12-13 18:20", "2026-12-13 15:44", "2026-12-13 09:12",
+  ];
+  const mkMail = (uid, spec, date) => ({
+    uid,
+    subject: spec.subject,
+    from: spec.from,
+    to: "演示收件箱 <preview@example.test>",
+    date, time: date.slice(5),
+    seen: !!spec.seen,
+    text: spec.text || "这是一封模拟的业务邮件，仅用于体验收件、阅读与分组归类。",
+    attachments: spec.file ? [{ name: spec.file, size: 4096 }] : [],
   });
+
+  const inbox = [];
+  let uid = 100;
+  const collectMails = collectSpec.map((spec, i) => {
+    const mail = mkMail(uid++, spec, dates[i]);
+    inbox.push(mail);
+    return { spec, mail };
+  });
+  plainSpec.forEach((spec, i) => inbox.push(mkMail(uid++, spec, dates[collectSpec.length + i])));
+
   const collection = {
-    matching_mail: examples.length, excel_files: examples.length, parsed_files: examples.length,
+    matching_mail: collectSpec.length, excel_files: collectSpec.length, parsed_files: collectSpec.length,
     issue_count: 0, issues: [], sources: [], sn: { fields: [], rows: [] }, shipping: { fields: [], rows: [] },
   };
-  examples.forEach(([, file, key, fields, rows], i) => {
-    const mail = inbox[i];
-    collection.sources.push({ subject: mail.subject, sent_at: mail.date, uid: mail.uid, file, sheet: "明细" });
-    collection[key].fields = fields;
-    rows.forEach((cells, line) => collection[key].rows.push({ source: i, line: line + 2, cells: cells.map((v, j) => [j, v]) }));
+  collectMails.forEach(({ spec, mail }, source) => {
+    collection.sources.push({ subject: mail.subject, sent_at: mail.date, uid: mail.uid, file: spec.file, sheet: "明细" });
+    if (!collection[spec.key].fields.length) collection[spec.key].fields = spec.fields;
+    spec.rows.forEach((cells, line) => collection[spec.key].rows.push({ source, line: line + 2, cells: cells.map((v, j) => [j, v]) }));
   });
+
   const sent = [{ ...inbox[0], uid: 1, subject: "交付信息确认（演示）", from: inbox[0].to,
     to: inbox[0].from, seen: true, text: "这是一封模拟的已发送邮件，没有实际投递。", attachments: [] }];
-  return { groups: [group], nextGroup: 1, inbox, sent, collection };
+  return { groups, nextGroup: 1, inbox, sent, collection };
 }
 
 function mlResetMailboxView() {
@@ -1199,6 +1253,12 @@ async function mlGroupSave(id, btn) {
   const index = ML.groups.findIndex((g) => g.id === group.id);
   if (index === -1) ML.groups.push(group);
   else ML.groups[index] = group;
+  // 演示模式：两份集合保持同步，避免界面重置后新建分组丢失、邮件回潮到收件箱
+  if (demo) {
+    const di = demo.groups.findIndex((g) => g.id === group.id);
+    if (di === -1) demo.groups.push(group);
+    else demo.groups[di] = group;
+  }
   if (!id) {
     mlGroupClose();
     ML.q = "";
@@ -1226,6 +1286,7 @@ async function mlGroupDel(id, btn) {
   try {
     if (demo) {
       demo.groups.splice(demo.groups.findIndex((item) => item.id === id), 1);
+      ML.groups = ML.groups.filter((g) => g.id !== id);
       r = { success: true };
     } else {
       r = await apiPost("/api/modules/mail/group/remove", { id });
