@@ -178,15 +178,61 @@ fn parse_rules(v: Option<&Value>) -> Vec<String> {
     out
 }
 
-/// 从 `名字 <a@b.com>` / `a@b.com` 里取出邮件地址（小写）
-fn addr_of(from: &str) -> String {
+/// 归一化人名 / 邮箱本地名：转小写并去掉点号、空格、引号等非字母数字字符，
+/// 这样 `BenjaminBJ.Teng` 与 `BenjaminBJ Teng` 能互相匹配。
+fn norm_name(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// 解析发件人串，返回 `(邮箱, 域名, 邮箱本地名, 显示名)`。
+/// 兼容 `名字 <a@b.com>`、`a@b.com (名字)`、`a@b.com "名字"` 以及裸邮箱。
+fn split_from(from: &str) -> (String, String, String, String) {
     let s = from.trim();
+    let mut addr = String::new();
+    let mut display = String::new();
+
     if let (Some(i), Some(j)) = (s.rfind('<'), s.rfind('>')) {
         if i < j {
-            return s[i + 1..j].trim().to_lowercase();
+            addr = s[i + 1..j].trim().to_lowercase();
+            display = s[..i].trim().trim_matches('"').trim().to_string();
         }
     }
-    s.to_lowercase()
+
+    if addr.is_empty() {
+        if let Some(at) = s.find('@') {
+            let after = &s[at + 1..];
+            let host_end = after
+                .find(|c: char| c == ' ' || c == '(' || c == '"')
+                .unwrap_or(after.len());
+            let before = &s[..at];
+            let local_start = before
+                .rfind(|c: char| c == ' ' || c == '(' || c == '"')
+                .map(|p| p + 1)
+                .unwrap_or(0);
+            let local = before[local_start..].trim();
+            addr = format!("{}@{}", local, &after[..host_end]).to_lowercase();
+            display = after[host_end..]
+                .trim()
+                .trim_matches(|c: char| c == '(' || c == ')' || c == '"' || c == ' ')
+                .to_string();
+        } else {
+            display = s.trim_matches('"').trim().to_string();
+        }
+    }
+
+    let (domain, local) = addr
+        .rsplit_once('@')
+        .map(|(l, h)| (h.to_string(), l.to_string()))
+        .unwrap_or_default();
+    (addr, domain, local, display)
+}
+
+/// 从 `名字 <a@b.com>` / `a@b.com` 里取出邮件地址（小写）
+fn addr_of(from: &str) -> String {
+    split_from(from).0
 }
 
 /// 不按空格拆分发件人，保留诸如 Jane Doe 的显示名。
@@ -215,19 +261,18 @@ impl MailGroup {
     }
 
     fn matches_from(&self, from: &str) -> bool {
-        let addr = addr_of(from);
-        let domain = addr.rsplit_once('@').map(|(_, host)| host);
-        let name = from.trim().strip_suffix('>').and_then(|s| s.rsplit_once('<'))
-            .map(|(name, _)| name.trim().trim_matches('"').trim().to_lowercase())
-            .unwrap_or_else(|| if domain.is_none() { from.trim().to_lowercase() } else { String::new() });
-        let sender_hit = self.senders.iter().any(|s| {
-            let key = addr_of(s);
+        let (addr, domain, local, display) = split_from(from);
+        let sender_hit = self.senders.iter().any(|raw| {
+            let key = addr_of(raw);
             if key.contains('@') { return key == addr; }
-            let kw = s.trim().trim_matches('"').to_lowercase();
-            !name.is_empty() && !kw.is_empty()
-                && (name.contains(&kw) || kw.contains(&name))
+            let kw = norm_name(raw);
+            if kw.is_empty() { return false; }
+            let d = norm_name(&display);
+            let l = norm_name(&local);
+            d.contains(&kw) || l.contains(&kw)
         });
-        let suffix_hit = domain.is_some_and(|host| self.rules.iter().any(|r| normalize_suffix(r) == host));
+        let suffix_hit = !domain.is_empty()
+            && self.rules.iter().any(|r| normalize_suffix(r) == domain);
         match (self.senders.is_empty(), self.rules.is_empty()) {
             (true, true) => false,
             (true, false) => suffix_hit,
@@ -281,6 +326,28 @@ mod group_rule_tests {
         assert!(!group.match_any);
         assert!(group.matches_from("Member <member@EXAMPLE.COM>"));
         assert!(!group.matches_from("Member <member@notexample.com>"));
+    }
+
+    #[test]
+    fn matches_localpart_and_parenthesized_display() {
+        // 规则填邮箱本地名（带点号），显示名带空格；归一化去点 / 去空格后应命中
+        let group = MailGroup {
+            senders: parse_senders(&json!(["BenjaminBJ.Teng"])),
+            rules: vec![],
+            ..MailGroup::default()
+        };
+        assert!(group.matches_from("\"BenjaminBJ Teng\" <benjaminbj.teng@coherent.com>"));
+        // Outlook 变体：邮箱在前、括号显示名在后
+        assert!(group.matches_from("benjaminbj.teng@coherent.com (BenjaminBJ Teng)"));
+        assert!(!group.matches_from("Other <other@coherent.com>"));
+
+        // 后缀规则在括号变体下也能正确剥离域名
+        let domain_only = MailGroup {
+            rules: parse_rules(Some(&json!("@coherent.com"))),
+            ..MailGroup::default()
+        };
+        assert!(domain_only.matches_from("benjaminbj.teng@coherent.com (BenjaminBJ Teng)"));
+        assert!(!domain_only.matches_from("benjaminbj.teng@notcoherent.com (BenjaminBJ Teng)"));
     }
 }
 

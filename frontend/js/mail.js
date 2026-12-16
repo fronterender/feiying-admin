@@ -84,18 +84,43 @@ function mlDemoSaveGroup(demo, input) {
   return { success: true, data: { group: { ...input, rules, senders, id: input.id || `demo-group-${demo.nextGroup++}` } } };
 }
 
+function mlDemoSplit(from) {
+  const s = (from || "").trim();
+  let addr = "", display = "";
+  const bra = s.match(/<([^<>]+)>/);
+  if (bra) {
+    addr = bra[1].trim().toLowerCase();
+    display = s.slice(0, bra.index).trim().replace(/^"+|"+$/g, "").trim();
+  } else if (s.includes("@")) {
+    const at = s.indexOf("@");
+    const after = s.slice(at + 1);
+    const hostEnd = after.search(/[\s("]/);
+    const host = hostEnd === -1 ? after : after.slice(0, hostEnd);
+    const before = s.slice(0, at);
+    const localStart = Math.max(before.lastIndexOf(" "), before.lastIndexOf("("), before.lastIndexOf('"')) + 1;
+    addr = (before.slice(localStart).trim() + "@" + host).toLowerCase();
+    display = after.slice(hostEnd === -1 ? after.length : hostEnd).replace(/[()"]/g, "").trim();
+  } else {
+    display = s.replace(/^"+|"+$/g, "").trim();
+  }
+  const at = addr.indexOf("@");
+  const local = at === -1 ? "" : addr.slice(0, at);
+  const domain = at === -1 ? "" : addr.slice(at + 1);
+  return { addr, domain, local, display };
+}
+function mlNormName(s) {
+  return (s || "").toLowerCase().replace(/[^a-z0-9一-龥]/g, "");
+}
 function mlDemoMatches(group, from) {
-  const address = (value) => (value.match(/<([^<>]+)>$/)?.[1] || value).trim().toLowerCase();
-  const addr = address(from);
-  const domain = addr.includes("@") ? addr.slice(addr.lastIndexOf("@") + 1) : "";
-  const display = (from.match(/^(.*)<[^<>]+>$/)?.[1] || (domain ? "" : from)).trim().replace(/^"+|"+$/g, "").trim().toLowerCase();
+  const { addr, domain, local, display } = mlDemoSplit(from);
   const checks = [];
-  if (group.rules?.length) checks.push(group.rules.includes(domain));
+  if (group.rules?.length) checks.push(!!domain && group.rules.includes(domain));
   if (group.senders?.length) checks.push(group.senders.some((value) => {
-    const key = address(value);
+    const key = mlDemoSplit(value).addr;
     if (key.includes("@")) return key === addr;
-    // 发件人名称模糊匹配：关键字与显示名互为子串即可（忽略大小写）
-    return display !== "" && (display.includes(key) || key.includes(display));
+    const kw = mlNormName(value);
+    if (!kw) return false;
+    return mlNormName(display).includes(kw) || mlNormName(local).includes(kw);
   }));
   return checks.length > 0 && (group.match_any ? checks.some(Boolean) : checks.every(Boolean));
 }
@@ -1230,8 +1255,8 @@ function mlGroupFields(g = {}) {
         <option value="all" ${!g.match_any ? "selected" : ""}>同时满足</option>
         <option value="any" ${g.match_any ? "selected" : ""}>满足任一</option>
       </select></label>
-      <label><span>发件人名称（可填多个）</span><textarea class="ml-gsenders" rows="3" placeholder="如 张三，李四；也可每行填一个">${mlEsc((g.senders || []).join("\n"))}</textarea></label>
-      <label><span>邮箱后缀</span><textarea class="ml-grules" rows="2" placeholder="如 @example.com">${mlEsc((g.rules || []).map((r) => "@" + r).join("\n"))}</textarea></label>
+      <label><span>发件人名称（可填多个）</span><textarea class="ml-gsenders" rows="3" placeholder="显示名或邮箱前缀均可，如 BenjaminBJ Teng、BenjaminBJ.Teng；多个用逗号或换行分隔">${mlEsc((g.senders || []).join("\n"))}</textarea></label>
+      <label><span>邮箱后缀</span><textarea class="ml-grules" rows="2" placeholder="发件人 @ 后的域名，如 @coherent.com">${mlEsc((g.rules || []).map((r) => "@" + r).join("\n"))}</textarea></label>
     </div>`;
 }
 
@@ -1262,7 +1287,7 @@ function mlGroupMgr(okText = "", createOnly = false, editId = "") {
     <div class="ml-modal-hd" id="ml-group-title">${createOnly ? "添加分组" : "编辑分组"}
       <button type="button" class="ml-group-x" aria-label="关闭" title="关闭" onclick="mlGroupClose()">✕</button>
     </div>
-    <div class="ml-modal-sub">邮箱后缀和发件人名称至少填一项。多个发件人可用逗号或换行分隔，匹配任意一个名称即可。两项都填时，默认同时满足，也可选择满足任一。</div>
+    <div class="ml-modal-sub">发件人名称匹配显示名或邮箱前缀（忽略大小写、点号和空格）；邮箱后缀匹配 @ 后的域名。两项至少填一项，多个用逗号或换行分隔；两项都填时默认同时满足，也可选择满足任一。</div>
     <div class="ml-glist">
       ${createOnly ? `<form class="ml-grow ml-gnew" onsubmit="event.preventDefault(); mlGroupSave('', this.querySelector('button[type=submit]'))">
         ${mlGroupFields()}
