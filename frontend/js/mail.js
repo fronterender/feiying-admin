@@ -7,6 +7,8 @@ const ML = {
   accounts: [],
   active: "",
   folder: "INBOX",
+  group: "",      // 选中的邮件分组 id；空 = 按文件夹看
+  groups: [],
   items: [],
   total: 0,
   uid: 0,
@@ -31,7 +33,7 @@ async function renderMail() {
   content.innerHTML =
     '<div class="ml-root" id="ml-root"><div class="ml-loading">正在加载…</div></div>';
   await mlRefreshAccounts();
-  mlPaint();
+  await mlPaint();
 }
 
 async function mlRefreshAccounts() {
@@ -46,12 +48,29 @@ async function mlRefreshAccounts() {
   }
 }
 
-function mlPaint() {
+async function mlRefreshGroups() {
+  try {
+    const r = await apiGet("/api/modules/mail/groups");
+    if (r && r.success && r.data) {
+      ML.groups = r.data.groups || [];
+    } else {
+      ML.groups = [];
+    }
+  } catch (e) {
+    ML.groups = [];
+  }
+  if (ML.group && !ML.groups.some((g) => g.id === ML.group)) ML.group = "";
+}
+
+async function mlPaint() {
   const acc = mlAcc();
   if (!acc || !acc.has_password) {
+    ML.groups = [];
+    ML.group = "";
     mlLoginView();
     return;
   }
+  await mlRefreshGroups();
   mlShell();
   mlLoad();
 }
@@ -242,6 +261,7 @@ async function mlDoLogin() {
   await mlRefreshAccounts();
   ML.active = (r.data && r.data.account && r.data.account.id) || ML.active;
   ML.folder = "INBOX";
+  ML.group = "";
   ML.items = [];
   ML.uid = 0;
   mlPaint();
@@ -249,6 +269,28 @@ async function mlDoLogin() {
 }
 
 /* ---------------- 主界面 ---------------- */
+
+function mlTabsHtml() {
+  const grp = ML.groups
+    .map(
+      (g) => `<span class="ml-tab ${ML.group === g.id ? "on" : ""}" data-group="${mlEsc(g.id)}"
+        title="发件人后缀：${mlEsc(g.rules.join("、"))}"
+        onclick="mlPickGroup('${mlEsc(g.id)}')">${mlEsc(g.name)}</span>`
+    )
+    .join("");
+  return `
+    <span class="ml-tab ${!ML.group && ML.folder === "INBOX" ? "on" : ""}" data-folder="INBOX" onclick="mlPickFolder('INBOX')">收件箱</span>
+    <span class="ml-tab ${!ML.group && ML.folder === "Sent" ? "on" : ""}" data-folder="Sent" onclick="mlPickFolder('Sent')">已发送</span>
+    ${ML.groups.length ? '<span class="ml-tab-sep"></span>' : ""}
+    ${grp}
+    <span class="ml-tab-add" onclick="mlGroupMgr()" title="按发件人邮箱后缀把邮件分到不同分组">${ML.groups.length ? "＋分组" : "＋ 新建分组"}</span>
+    <span class="ml-count" id="ml-count"></span>`;
+}
+
+function mlRepaintTabs() {
+  const el = document.getElementById("ml-tabs");
+  if (el) el.innerHTML = mlTabsHtml();
+}
 
 function mlShell() {
   const root = document.getElementById("ml-root");
@@ -265,11 +307,7 @@ function mlShell() {
   </div>
   <div class="ml-main">
     <div class="ml-list-wrap">
-      <div class="ml-tabs">
-        <span class="ml-tab ${ML.folder === "INBOX" ? "on" : ""}" onclick="mlPickFolder('INBOX')">收件箱</span>
-        <span class="ml-tab ${ML.folder === "Sent" ? "on" : ""}" onclick="mlPickFolder('Sent')">已发送</span>
-        <span class="ml-count" id="ml-count"></span>
-      </div>
+      <div class="ml-tabs" id="ml-tabs">${mlTabsHtml()}</div>
       <div class="ml-list" id="ml-list"></div>
     </div>
     <div class="ml-view" id="ml-view"></div>
@@ -285,13 +323,23 @@ function mlViewEmpty() {
 }
 
 function mlPickFolder(f) {
-  if (ML.folder === f) return;
+  if (!ML.group && ML.folder === f) return;
+  ML.group = "";
   ML.folder = f;
   ML.uid = 0;
   ML.items = [];
-  document.querySelectorAll(".ml-tab").forEach((t) => {
-    t.classList.toggle("on", t.textContent.trim() === (f === "INBOX" ? "收件箱" : "已发送"));
-  });
+  mlRepaintTabs();
+  mlViewEmpty();
+  mlLoad();
+}
+
+function mlPickGroup(id) {
+  if (ML.group === id) return;
+  ML.group = id;
+  ML.folder = "INBOX";
+  ML.uid = 0;
+  ML.items = [];
+  mlRepaintTabs();
   mlViewEmpty();
   mlLoad();
 }
@@ -310,11 +358,15 @@ async function mlLoad() {
   if (list) list.innerHTML = '<div class="ml-empty">正在收取…</div>';
   if (count) count.textContent = "";
 
-  const url =
-    "/api/modules/mail/list?folder=" +
-    encodeURIComponent(ML.folder) +
-    "&limit=40&q=" +
-    encodeURIComponent(ML.q);
+  const url = ML.group
+    ? "/api/modules/mail/list?group=" +
+      encodeURIComponent(ML.group) +
+      "&limit=40&q=" +
+      encodeURIComponent(ML.q)
+    : "/api/modules/mail/list?folder=" +
+      encodeURIComponent(ML.folder) +
+      "&limit=40&q=" +
+      encodeURIComponent(ML.q);
   let r = null;
   try {
     r = await apiGet(url);
@@ -334,16 +386,23 @@ function mlRenderList() {
   const list = document.getElementById("ml-list");
   const count = document.getElementById("ml-count");
   if (!list) return;
+  const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
   if (count) {
-    count.textContent = ML.q
-      ? `${ML.items.length} 封命中`
-      : ML.total
-      ? `${ML.total} 封，显示最近 ${ML.items.length} 封`
-      : "";
+    if (ML.q) {
+      count.textContent = `${ML.items.length} 封命中`;
+    } else if (grp) {
+      count.textContent = `「${grp.name}」${ML.total} 封，显示最近 ${ML.items.length} 封`;
+    } else {
+      count.textContent = ML.total ? `${ML.total} 封，显示最近 ${ML.items.length} 封` : "";
+    }
   }
   if (!ML.items.length) {
     list.innerHTML = `<div class="ml-empty">${
-      ML.q ? "没搜到匹配的邮件" : "这个文件夹里没有邮件"
+      ML.q
+        ? "没搜到匹配的邮件"
+        : grp
+        ? `「${mlEsc(grp.name)}」里还没有符合条件的邮件（规则：${mlEsc(grp.rules.map((r) => "@" + r).join("、"))}）`
+        : "这个文件夹里没有邮件"
     }</div>`;
     return;
   }
@@ -522,6 +581,136 @@ async function mlSend() {
   if (ML.folder === "Sent") mlLoad();
 }
 
+/* ---------------- 邮件分组 ---------------- */
+
+function mlGroupClose() {
+  const m = document.getElementById("ml-gmask");
+  if (m) m.style.display = "none";
+}
+
+function mlGroupErr(msg) {
+  const h = document.getElementById("ml-g-hint");
+  if (h) {
+    h.className = "ml-hint";
+    h.textContent = msg;
+  }
+}
+
+function mlGroupMgr(okText) {
+  let mask = document.getElementById("ml-gmask");
+  if (!mask) {
+    mask = document.createElement("div");
+    mask.className = "ml-mask";
+    mask.id = "ml-gmask";
+    mask.onclick = (e) => {
+      if (e.target === mask) mlGroupClose();
+    };
+    document.body.appendChild(mask);
+  }
+  const rows = ML.groups
+    .map(
+      (g) => `
+    <div class="ml-grow" data-id="${mlEsc(g.id)}">
+      <input class="ml-gname" value="${mlEsc(g.name)}" placeholder="分组名称">
+      <input class="ml-grules" value="${mlEsc(g.rules.map((r) => "@" + r).join("，"))}" placeholder="邮箱后缀，如 @lusterinc.com">
+      <button class="ml-btn" onclick="mlGroupSave('${mlEsc(g.id)}', this)">保存</button>
+      <button class="ml-btn" onclick="mlGroupDel('${mlEsc(g.id)}', this)">删除</button>
+    </div>`
+    )
+    .join("");
+  mask.innerHTML = `
+  <div class="ml-modal" onclick="event.stopPropagation()">
+    <div class="ml-modal-hd">邮件分组</div>
+    <div class="ml-modal-sub">按<b>发件人</b>的邮箱后缀归类收件箱里的邮件：填 @lusterinc.com（或 lusterinc.com），多个用逗号隔开。符合条件的邮件会自动出现在对应分组里，原邮件仍在收件箱。</div>
+    <div class="ml-glist">
+      ${rows || '<div class="ml-gempty">还没有分组，先在下面加一个</div>'}
+      <div class="ml-grow ml-gnew" data-id="">
+        <input class="ml-gname" placeholder="新分组名称">
+        <input class="ml-grules" placeholder="邮箱后缀，如 @lusterinc.com">
+        <button class="ml-btn primary" onclick="mlGroupSave('', this)">添加</button>
+      </div>
+    </div>
+    <div class="ml-modal-ft">
+      <span class="ml-hint" id="ml-g-hint" style="margin-top:0">${mlEsc(okText || "")}</span>
+      <div class="ml-gap"></div>
+      <button class="ml-btn" onclick="mlGroupClose()">关闭</button>
+    </div>
+  </div>`;
+  mask.style.display = "flex";
+  const h = document.getElementById("ml-g-hint");
+  if (h && okText) h.className = "ml-hint ok";
+}
+
+async function mlGroupSave(id, btn) {
+  const mask = document.getElementById("ml-gmask");
+  if (!mask) return;
+  const row = id
+    ? mask.querySelector(`.ml-grow[data-id="${id}"]`)
+    : mask.querySelector(".ml-grow.ml-gnew");
+  if (!row) return;
+  const name = (row.querySelector(".ml-gname").value || "").trim();
+  const rules = (row.querySelector(".ml-grules").value || "").trim();
+  if (!name) return mlGroupErr("请填分组名称");
+  if (!rules) return mlGroupErr("至少填一个邮箱后缀，比如 lusterinc.com");
+  const old = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "保存中…";
+  }
+  let r = null;
+  try {
+    r = await apiPost("/api/modules/mail/group/save", { id: id || "", name, rules });
+  } catch (e) {
+    r = { success: false, message: "连不上本地服务：" + e.message };
+  }
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+  if (!r.success) return mlGroupErr(r.message || "保存失败");
+  await mlRefreshGroups();
+  if (ML.group && !ML.groups.some((g) => g.id === ML.group)) ML.group = "";
+  mlGroupMgr(id ? "已保存" : "已添加分组");
+  mlRepaintTabs();
+  mlLoad();
+}
+
+async function mlGroupDel(id, btn) {
+  const g = ML.groups.find((x) => x.id === id);
+  if (!g) return;
+  if (!window.confirm(`删除分组「${g.name}」？分组里的邮件不会被删除，只是不再归类显示。`)) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "删除中…";
+  }
+  let r = null;
+  try {
+    r = await apiPost("/api/modules/mail/group/remove", { id });
+  } catch (e) {
+    r = { success: false, message: "连不上本地服务：" + e.message };
+  }
+  if (!r.success) {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "删除";
+    }
+    return mlGroupErr(r.message || "删除失败");
+  }
+  const wasActive = ML.group === id;
+  await mlRefreshGroups();
+  if (wasActive) {
+    ML.group = "";
+    ML.folder = "INBOX";
+    ML.uid = 0;
+    ML.items = [];
+    mlViewEmpty();
+  }
+  mlGroupMgr("已删除");
+  mlRepaintTabs();
+  if (wasActive) mlLoad();
+  else mlRenderList();
+}
+
 /* ---------------- 账号操作 ---------------- */
 
 async function mlLogout() {
@@ -532,7 +721,10 @@ async function mlLogout() {
   }
   ML.items = [];
   ML.uid = 0;
+  ML.group = "";
+  ML.groups = [];
   ML.view = "none";
+  mlGroupClose();
   await mlRefreshAccounts();
   mlLoginView("", "已退出，记住的密码已清除。");
 }

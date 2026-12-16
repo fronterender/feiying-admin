@@ -2728,3 +2728,16 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 **验收**：明文 IMAP 桩 + 账号 `feishu`（无 `@`）登录成功，进入收件箱显示「这个文件夹里没有邮件」。
 
 截图：`shots/mail-no-format-check.png`（不再拦格式）、`shots/mail-no-format-inbox.png`（无 @ 账号已登录）。
+
+## v5.33 邮箱分组：按发件人邮箱后缀自动归类
+
+**功能**：收件箱上方新增分组标签。点「＋分组」可以新建分组，填分组名称 + 一组邮箱后缀（如 `@lusterinc.com`，多个用逗号隔开）。收件箱里**发件人地址**命中任一后缀的邮件，会自动出现在对应分组里（只是归类查看，原邮件仍在收件箱，不动服务器上的邮件）。
+
+**实现**
+
+- 存储：`.platform_data/mail/groups.json`（secure_store 加密），结构 `MailGroup{id,name,rules,account}`，按账号隔离；后缀入库前归一化（去 `@`、转小写、去重）。
+- 接口（前缀 `/api/modules/mail`）：`GET /groups`、`POST /group/save`（`{id?,name,rules}`，重名/空后缀都会拦）、`POST /group/remove`；`GET /list` 新增 `group=<id>`，取收件箱最近 300 封信封后按发件人地址后缀过滤再截断到 limit。
+- 匹配：从 `名字 <a@b.com>` / `a@b.com` 里取出地址，命中 `addr == suffix` 或 `addr` 以 `@suffix` 结尾。
+- 前端 `mail.js`：`ML.group / ML.groups`，标签栏渲染分组 + 「＋分组」弹窗（改 / 删 / 新建）；分组时列表标题显示「分组名 N 封」；空分组提示规则内容。
+
+**验收**（IMAP 桩 4 封：2 封 lusterinc、1 封 qq、1 封 other）：规则 `@LusterInc.com` → 2 封（101/102）；`qq.com，163.com` → 1 封（103）；空名称 / 空规则 / 重名均给出中文提示；界面截图 `shots/mail-group-tabs.png`、`shots/mail-group-view.png`、`shots/mail-group-mgr.png`、`shots/mail-group-mgr-added.png`。

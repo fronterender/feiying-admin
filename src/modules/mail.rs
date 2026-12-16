@@ -96,6 +96,106 @@ fn active_account() -> Option<Account> {
     s.accounts.iter().find(|a| a.id == s.active).cloned()
 }
 
+/* ---------------- 邮件分组（按发件人邮箱后缀归类） ---------------- */
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct MailGroup {
+    pub id: String,
+    pub name: String,
+    /// 规则：邮箱后缀（已归一化，小写、去掉开头的 @），匹配发件人地址
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// 属于哪个账号（account id）
+    #[serde(default)]
+    pub account: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct GroupStore {
+    #[serde(default)]
+    groups: Vec<MailGroup>,
+}
+
+fn groups_path() -> PathBuf {
+    data_dir().join("groups.json")
+}
+
+fn load_groups() -> GroupStore {
+    crate::secure_store::read_json(&groups_path())
+        .and_then(|v| serde_json::from_value::<GroupStore>(v).ok())
+        .unwrap_or_default()
+}
+
+fn save_groups(g: &GroupStore) -> bool {
+    match serde_json::to_string_pretty(g) {
+        Ok(t) => crate::secure_store::write_text(&groups_path(), &t),
+        Err(_) => false,
+    }
+}
+
+/// 邮箱后缀归一化：去空白、去开头的 @ / .、转小写
+fn normalize_suffix(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('@')
+        .trim()
+        .trim_start_matches('.')
+        .trim()
+        .to_lowercase()
+}
+
+/// 规则输入：字符串（逗号 / 分号 / 换行分隔）或字符串数组
+fn parse_rules(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let s = normalize_suffix(raw);
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    match v {
+        Some(Value::String(s)) => {
+            for part in s.split([',', '，', ';', '；', '\n', ' ', '\t', '、']) {
+                push(part);
+            }
+        }
+        Some(Value::Array(a)) => {
+            for it in a {
+                if let Some(s) = it.as_str() {
+                    push(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 从 `名字 <a@b.com>` / `a@b.com` 里取出邮件地址（小写）
+fn addr_of(from: &str) -> String {
+    let s = from.trim();
+    if let (Some(i), Some(j)) = (s.rfind('<'), s.rfind('>')) {
+        if i < j {
+            return s[i + 1..j].trim().to_lowercase();
+        }
+    }
+    s.to_lowercase()
+}
+
+/// 发件人地址是否命中任一邮箱后缀规则
+fn from_matches(from: &str, rules: &[String]) -> bool {
+    let addr = addr_of(from);
+    if addr.is_empty() || !addr.contains('@') {
+        return false;
+    }
+    rules.iter().any(|r| {
+        let r = normalize_suffix(r);
+        if r.is_empty() {
+            return false;
+        }
+        addr == r || addr.ends_with(&format!("@{r}"))
+    })
+}
+
 fn account_payload(a: &Account, active_id: &str) -> Value {
     json!({
         "id": a.id,
@@ -819,6 +919,75 @@ pub async fn activate(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     ApiResponse::ok(json!({ "ok": true }))
 }
 
+pub async fn groups() -> Json<ApiResponse<Value>> {
+    let Some(acc) = active_account() else {
+        return ApiResponse::fail("先登录邮箱");
+    };
+    let g = load_groups();
+    let list: Vec<Value> = g
+        .groups
+        .iter()
+        .filter(|x| x.account.is_empty() || x.account == acc.id)
+        .map(|x| json!({ "id": x.id, "name": x.name, "rules": x.rules }))
+        .collect();
+    ApiResponse::ok(json!({ "groups": list }))
+}
+
+pub async fn group_save(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let Some(acc) = active_account() else {
+        return ApiResponse::fail("先登录邮箱");
+    };
+    let id = body["id"].as_str().unwrap_or("").trim().to_string();
+    let name = body["name"].as_str().unwrap_or("").trim().to_string();
+    if name.is_empty() {
+        return ApiResponse::fail("请填分组名称");
+    }
+    let rules = parse_rules(body.get("rules"));
+    if rules.is_empty() {
+        return ApiResponse::fail("至少填一个邮箱后缀，比如 lusterinc.com");
+    }
+    let mut g = load_groups();
+    // 同一个账号下不允许重名
+    if g.groups
+        .iter()
+        .any(|x| x.id != id && x.account == acc.id && x.name.eq_ignore_ascii_case(&name))
+    {
+        return ApiResponse::fail(format!("已经有叫「{name}」的分组了"));
+    }
+    let gid = if id.is_empty() { now_id() } else { id };
+    let grp = MailGroup {
+        id: gid.clone(),
+        name,
+        rules,
+        account: acc.id.clone(),
+    };
+    match g.groups.iter_mut().find(|x| x.id == gid) {
+        Some(old) => *old = grp.clone(),
+        None => g.groups.push(grp.clone()),
+    }
+    if !save_groups(&g) {
+        return ApiResponse::fail("保存失败：数据目录不可写");
+    }
+    ApiResponse::ok(json!({ "group": { "id": grp.id, "name": grp.name, "rules": grp.rules } }))
+}
+
+pub async fn group_remove(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let id = body["id"].as_str().unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        return ApiResponse::fail("缺少分组 id");
+    }
+    let mut g = load_groups();
+    let before = g.groups.len();
+    g.groups.retain(|x| x.id != id);
+    if g.groups.len() == before {
+        return ApiResponse::fail("没有这个分组");
+    }
+    if !save_groups(&g) {
+        return ApiResponse::fail("删除失败：数据目录不可写");
+    }
+    ApiResponse::ok(json!({ "ok": true }))
+}
+
 #[derive(Deserialize)]
 pub struct ListQ {
     #[serde(default)]
@@ -827,6 +996,9 @@ pub struct ListQ {
     q: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    /// 选中邮件分组时传分组 id，按分组规则筛收件箱
+    #[serde(default)]
+    group: Option<String>,
 }
 
 pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
@@ -836,11 +1008,6 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
     if acc.password.is_empty() {
         return ApiResponse::fail("密码没保存，请重新登录");
     }
-    let folder = q
-        .folder
-        .map(|f| f.trim().to_string())
-        .filter(|f| !f.is_empty())
-        .unwrap_or_else(|| "INBOX".to_string());
     let limit = q.limit.unwrap_or(30).clamp(1, 200);
     let kw = q.q.unwrap_or_default().trim().to_string();
     let query = if kw.is_empty() {
@@ -848,6 +1015,51 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
     } else {
         format!("TEXT \"{}\"", kw.replace('"', " "))
     };
+
+    // 分组：先取收件箱最近一批信封，再按发件人邮箱后缀过滤
+    let group_id = q.group.unwrap_or_default().trim().to_string();
+    if !group_id.is_empty() {
+        let gs = load_groups();
+        let Some(grp) = gs
+            .groups
+            .into_iter()
+            .find(|x| x.id == group_id && (x.account.is_empty() || x.account == acc.id))
+        else {
+            return ApiResponse::fail("分组不存在，可能已被删除");
+        };
+        let pwd = acc.password.clone();
+        let rules = grp.rules.clone();
+        let gname = grp.name.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            const SCAN: usize = 300;
+            let v = imap_list(&acc, &pwd, "INBOX", &query, SCAN)?;
+            let all = v["items"].as_array().cloned().unwrap_or_default();
+            let mut matched: Vec<Value> = all
+                .into_iter()
+                .filter(|it| from_matches(it["from"].as_str().unwrap_or(""), &rules))
+                .collect();
+            let total = matched.len();
+            matched.truncate(limit);
+            Ok::<Value, String>(json!({
+                "items": matched,
+                "total": total,
+                "group": gname,
+                "scanned": SCAN,
+            }))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
+        return match r {
+            Ok(v) => ApiResponse::ok(v),
+            Err(e) => ApiResponse::fail(e),
+        };
+    }
+
+    let folder = q
+        .folder
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| "INBOX".to_string());
     let pwd = acc.password.clone();
     let r = tokio::task::spawn_blocking(move || imap_list(&acc, &pwd, &folder, &query, limit))
         .await
