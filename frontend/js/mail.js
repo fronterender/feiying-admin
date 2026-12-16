@@ -11,27 +11,108 @@ const ML = {
   groups: [],
   groupsOpen: false,
   items: [],
-  total: null,    // 分组没扫完时，服务端可能还不知道总数
+  total: null,    // 当前视图邮件总数
+  inboxCount: 0,  // 收件箱全部邮件总数（Tab 徽标）
   hasMore: false,
   loading: false,
   loadSeq: 0,     // 切换文件夹 / 搜索后让旧请求的响应作废
   readSeq: 0,
   page: 1,
-  pageSize: 40,
+  pageSize: 80,
   uid: 0,
   q: "",
+  dateFrom: "",
+  dateTo: "",
   view: "none",   // none | read | compose
   draft: null,
   demo: null,
 };
 
-// 预览入口保留「跳过验证」：内置 5 封测试邮件，每封带两个附件（SN 汇总表 + 发货清单）。
+// 预览入口保留「跳过验证」：内置 3 封演示邮件，每封带两个附件（SN 汇总表 + 发货清单）。
 function mlDemoData() {
-  // 演示环境：当前不含预置测试邮件与收集数据；跳过验证进入后邮箱为空。
   return {
     groups: [],
     nextGroup: 1,
-    inbox: [],
+    inbox: [
+      {
+        uid: 1,
+        from: "BenjaminBJ.Teng@coherent.com (BenjaminBJ Teng)",
+        to: "flying-eagle@bytedance.com",
+        subject: "回复: 直采 腾讯 top14 中继站辅料 发货",
+        date: "2026-12-15", time: "17:52", seen: false,
+        text: "你好，附件为本批 top14 中继站发货清单与 SN 汇总，请查收核对。收到后麻烦回复确认数量。",
+        attachments: [
+          {
+            name: "中继站 SN清单.xlsx", size: 12600,
+            fields: ["SN码", "设备型号", "中继站点", "数量", "状态"],
+            rows: [
+              ["SN20261215001", "RRU3232", "苏州昆山站", "1", "已发货"],
+              ["SN20261215002", "RRU3232", "苏州昆山站", "1", "已发货"],
+              ["SN20261215003", "AAU5613", "上海嘉定站", "2", "待到货"],
+            ],
+          },
+          {
+            name: "发货清单.xlsx", size: 9800,
+            fields: ["项目", "NPA", "IDC", "物料名称", "数量", "发货人"],
+            rows: [
+              ["腾讯top14中继站", "NPA-1001", "IDC-SZ-01", "RRU3232 射频单元", "2", "Benjamin Teng"],
+              ["腾讯top14中继站", "NPA-1002", "IDC-SH-02", "AAU5613 天线单元", "1", "Benjamin Teng"],
+            ],
+          },
+        ],
+      },
+      {
+        uid: 2,
+        from: "zhangwei@coherent.com (张伟)",
+        to: "flying-eagle@bytedance.com",
+        subject: "top14 中继站 物料发货通知（第二批）",
+        date: "2026-12-14", time: "10:20", seen: false,
+        text: "第二批物料已安排发出，对应 SN 与发货清单见附件，麻烦跟踪到货进度。",
+        attachments: [
+          {
+            name: "第二批 SN清单.xlsx", size: 11200,
+            fields: ["SN码", "设备型号", "中继站点", "数量", "状态"],
+            rows: [
+              ["SN20261214001", "RRU3232", "无锡新吴站", "1", "已发货"],
+              ["SN20261214002", "AAU5613", "常州新北站", "1", "已发货"],
+            ],
+          },
+          {
+            name: "第二批发货清单.xlsx", size: 8600,
+            fields: ["项目", "NPA", "IDC", "物料名称", "数量", "发货人"],
+            rows: [
+              ["腾讯top14中继站", "NPA-1003", "IDC-WX-03", "RRU3232 射频单元", "1", "张伟"],
+              ["腾讯top14中继站", "NPA-1004", "IDC-CZ-04", "AAU5613 天线单元", "1", "张伟"],
+            ],
+          },
+        ],
+      },
+      {
+        uid: 3,
+        from: "Li Na <lina@telecom-partner.cn>",
+        to: "flying-eagle@bytedance.com",
+        subject: "中继站辅料到货确认",
+        date: "2026-12-13", time: "09:05", seen: true,
+        text: "上一批辅料已收到，数量与清单一致。附件为到货登记的 SN 表与对账清单，请归档。",
+        attachments: [
+          {
+            name: "到货登记 SN表.xlsx", size: 10400,
+            fields: ["SN码", "设备型号", "中继站点", "数量", "状态"],
+            rows: [
+              ["SN20261212001", "RRU3232", "苏州昆山站", "1", "已到货"],
+              ["SN20261212002", "AAU5613", "上海嘉定站", "2", "已到货"],
+            ],
+          },
+          {
+            name: "对账清单.xlsx", size: 7900,
+            fields: ["项目", "NPA", "IDC", "物料名称", "数量", "发货人"],
+            rows: [
+              ["腾讯top14中继站", "NPA-1001", "IDC-SZ-01", "RRU3232 射频单元", "1", "Li Na"],
+            ],
+          },
+        ],
+      },
+    ],
     sent: [],
     collection: {
       matching_mail: 0, excel_files: 0, parsed_files: 0,
@@ -44,7 +125,7 @@ function mlDemoData() {
 
 function mlResetMailboxView() {
   Object.assign(ML, { folder: "INBOX", group: "", groups: [], groupsOpen: false, items: [], total: null,
-    hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
+    inboxCount: 0, hasMore: false, loading: false, page: 1, uid: 0, q: "", dateFrom: "", dateTo: "", view: "none", draft: null });
   ++ML.loadSeq;
   ++ML.readSeq;
 }
@@ -62,13 +143,16 @@ function mlDemoList(page) {
   const group = ML.groups.find((g) => g.id === ML.group);
   const items = folder.filter((mail) => {
     if (keyword && ![mail.subject, mail.from, mail.text].some((v) => v.toLowerCase().includes(keyword))) return false;
+    if (ML.dateFrom && (!mail.date || mail.date < ML.dateFrom)) return false;
+    if (ML.dateTo && (!mail.date || mail.date > ML.dateTo)) return false;
     // 选中分组：只保留该组匹配的邮件；收件箱：已归入任意分组的邮件不再出现
     if (ML.group) return group && mlDemoMatches(group, mail.from);
     if (folder === ML.demo.inbox) return !ML.groups.some((g) => mlDemoMatches(g, mail.from));
     return true;
   });
-  return { success: true, data: { items: items.slice((page - 1) * ML.pageSize, page * ML.pageSize),
-    total: items.length, has_more: page * ML.pageSize < items.length } };
+  const start = (page - 1) * ML.pageSize;
+  const slice = items.slice(start, start + ML.pageSize);
+  return { success: true, data: { items: slice, total: items.length, has_more: start + slice.length < items.length } };
 }
 
 function mlDemoSaveGroup(demo, input) {
@@ -425,7 +509,7 @@ function mlTabsHtml() {
   return `
     <div class="ml-folder-tabs" role="tablist" aria-label="邮箱视图">
       <button type="button" role="tab" class="ml-tab ${!ML.groupsOpen && ML.folder === "INBOX" ? "on" : ""}"
-        aria-selected="${!ML.groupsOpen && ML.folder === "INBOX"}" aria-controls="ml-list" onclick="mlPickFolder('INBOX')">收件箱</button>
+        aria-selected="${!ML.groupsOpen && ML.folder === "INBOX"}" aria-controls="ml-list" onclick="mlPickFolder('INBOX')">收件箱<span class="ml-tab-badge">${ML.inboxCount || 0}</span></button>
       <button type="button" role="tab" class="ml-tab ${!ML.groupsOpen && ML.folder === "Sent" ? "on" : ""}"
         aria-selected="${!ML.groupsOpen && ML.folder === "Sent"}" aria-controls="ml-list" onclick="mlPickFolder('Sent')">已发送</button>
       <button type="button" role="tab" class="ml-tab ${ML.groupsOpen ? "on" : ""}"
@@ -509,7 +593,6 @@ function mlRepaintGroupTree() {
   if (sameScope && oldMessages) list.querySelector("#ml-messages")?.replaceWith(oldMessages);
   if (focusGroup) [...list.querySelectorAll(".ml-group-node")]
     .find((node) => node.dataset.group === focusGroup)?.querySelector(".ml-group-toggle")?.focus({ preventScroll: true });
-  document.getElementById("ml-pager").hidden = ML.groupsOpen;
 }
 
 function mlShell() {
@@ -521,6 +604,8 @@ function mlShell() {
     <span class="ml-acc" title="${mlEsc(mailbox)}">${mlEsc(mailbox)}</span>
     <input class="ml-search" id="ml-q" placeholder="搜主题、发件人、正文（回车）" value="${mlEsc(ML.q)}"
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
+    <input class="ml-date" id="ml-from" type="date" value="${mlEsc(ML.dateFrom)}" title="开始日期" onchange="mlApplyDate()">
+    <input class="ml-date" id="ml-to" type="date" value="${mlEsc(ML.dateTo)}" title="结束日期" onchange="mlApplyDate()">
     <div class="ml-gap"></div>
     <button class="ml-btn" onclick="mlLoad()">刷新</button>
     <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
@@ -531,16 +616,13 @@ function mlShell() {
     <div class="ml-list-wrap">
       <div class="ml-tabs" id="ml-tabs">${mlTabsHtml()}</div>
       <div class="ml-list" id="ml-list"></div>
-      <nav class="ml-pager" id="ml-pager" aria-label="邮件分页">
-        <button type="button" class="ml-btn" id="ml-prev" onclick="mlTurnPage(-1)" disabled>上一页</button>
-        <span class="ml-page-label" id="ml-page-label" role="status">第 1 页</span>
-        <button type="button" class="ml-btn" id="ml-next" onclick="mlTurnPage(1)" disabled>下一页</button>
-      </nav>
     </div>
     <div class="ml-view" id="ml-view"></div>
   </div>`;
   mlRepaintGroupTree();
   mlViewEmpty();
+  const listEl = document.getElementById("ml-list");
+  if (listEl) listEl.addEventListener("scroll", mlOnScroll);
 }
 
 function mlViewEmpty() {
@@ -595,16 +677,26 @@ function mlSearch() {
   mlLoad();
 }
 
+function mlApplyDate() {
+  const from = document.getElementById("ml-from");
+  const to = document.getElementById("ml-to");
+  ML.dateFrom = from ? from.value : "";
+  ML.dateTo = to ? to.value : "";
+  ML.uid = 0;
+  mlViewEmpty();
+  mlLoad();
+}
+
 function mlListUrl(offset) {
   const base = ML.group
     ? "/api/modules/mail/list?group=" + encodeURIComponent(ML.group)
     : "/api/modules/mail/list?folder=" + encodeURIComponent(ML.folder);
-  return (
-    base +
+  return base +
     "&offset=" + offset +
     "&limit=" + ML.pageSize +
-    "&q=" + encodeURIComponent(ML.q)
-  );
+    "&q=" + encodeURIComponent(ML.q) +
+    "&from=" + encodeURIComponent(ML.dateFrom) +
+    "&to=" + encodeURIComponent(ML.dateTo);
 }
 
 async function mlLoad(page) {
@@ -619,10 +711,11 @@ async function mlLoad(page) {
   const list = document.getElementById("ml-list");
   const messages = document.getElementById("ml-messages");
   if (!list || !messages) return;
+  page = page || 1;
+  const append = page > 1;
   const seq = ++ML.loadSeq;
-  const append = !!ML.group && page > 1;
-  if (page === undefined) {
-    page = 1;
+
+  if (!append) {
     ML.page = 1;
     ML.total = null;
     ML.hasMore = false;
@@ -632,8 +725,6 @@ async function mlLoad(page) {
   }
   ML.loading = true;
   messages.setAttribute("aria-busy", "true");
-  if (append) mlPaintGroupMore();
-  mlPaintPager();
 
   let r;
   try {
@@ -646,62 +737,78 @@ async function mlLoad(page) {
   messages.removeAttribute("aria-busy");
   if (!r || !r.success) {
     const message = r?.message || "收取失败";
-    if (append) {
-      mlPaintGroupMore(message);
-    } else if (ML.items.length) {
+    if (ML.items.length) {
       toast(message);
     } else {
       messages.innerHTML = `<div class="ml-empty">${mlEsc(message)} <button type="button" class="ml-btn" onclick="mlLoad()">重试</button></div>`;
     }
-    mlPaintPager();
     return;
   }
   const data = r.data || {};
-  if (!append && page > 1 && !data.items?.length && !data.has_more) {
-    // 邮件可能已在服务器上被移除，重新从首页读取。
-    return mlLoad();
-  }
-  ML.page = page;
   const items = data.items || [];
   if (append) {
     const loaded = new Set(ML.items.map((it) => it.uid));
     const added = items.filter((it) => !loaded.has(it.uid));
     ML.items.push(...added);
-    messages.querySelector(".ml-group-mail-list")?.insertAdjacentHTML("beforeend", added.map((it) => `<li>${mlItemHtml(it)}</li>`).join(""));
+    mlAppendItems(added);
   } else {
     ML.items = items;
   }
-  ML.total = data.total ?? null;
+  ML.page = page;
+  if (data.total != null) ML.total = data.total;
   ML.hasMore = !!data.has_more;
+  // 收件箱视图：记录邮件总量（徽标），不按本批/搜索/日期过滤改写
+  if (!ML.groupsOpen && ML.folder === "INBOX" && !ML.group && !ML.q && !ML.dateFrom && !ML.dateTo && ML.total != null) {
+    ML.inboxCount = ML.total;
+  }
   if (ML.uid && !ML.items.some((it) => it.uid === ML.uid)) {
     ML.uid = 0;
     if (ML.view === "read") mlViewEmpty();
   }
-  if (append) {
-    mlPaintGroupMore();
+  if (!append) mlRenderList();
+  mlPaintScrollStatus();
+  mlRepaintTabs();
+}
+
+function mlAppendItems(items) {
+  const messages = document.getElementById("ml-messages");
+  if (!messages || !items.length) return;
+  const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
+  if (grp) {
+    const ul = messages.querySelector(".ml-group-mail-list");
+    if (ul) ul.insertAdjacentHTML("beforeend", items.map((it) => `<li>${mlItemHtml(it)}</li>`).join(""));
   } else {
-    mlRenderList();
-    list.scrollTop = 0;
+    messages.insertAdjacentHTML("beforeend", items.map(mlItemHtml).join(""));
   }
 }
 
-function mlPaintGroupMore(error = "") {
-  const more = document.getElementById("ml-group-more");
-  if (!more) return;
-  const note = more.querySelector("[role=status]");
-  const button = more.querySelector("button");
-  note.textContent = error || (ML.loading ? "正在加载更多…" : ML.hasMore
-    ? `已加载 ${ML.items.length} 封` : `全部已加载 · ${ML.items.length} 封`);
-  button.hidden = !ML.hasMore;
-  button.disabled = ML.loading;
-  button.textContent = error ? "重试加载" : "加载更多邮件";
+function mlPaintScrollStatus() {
+  const messages = document.getElementById("ml-messages");
+  if (!messages) return;
+  let status = document.getElementById("ml-scroll-status");
+  if (!ML.items.length) {
+    if (status) status.remove();
+    return;
+  }
+  if (!status) {
+    messages.insertAdjacentHTML("beforeend", '<div id="ml-scroll-status" class="ml-scroll-status" role="status"></div>');
+    status = document.getElementById("ml-scroll-status");
+  }
+  if (ML.loading) {
+    status.textContent = "正在加载更多…";
+  } else if (ML.hasMore) {
+    status.textContent = "下滑加载更多";
+  } else {
+    status.textContent = "已加载全部 " + ML.items.length + " 封";
+  }
 }
 
-function mlTurnPage(step) {
-  if (ML.groupsOpen && !ML.group) return;
-  if (ML.group && step !== 1) return;
-  if (ML.loading || (step === -1 && ML.page === 1) || (step === 1 && !ML.hasMore)) return;
-  return mlLoad(ML.page + step);
+function mlOnScroll() {
+  const list = document.getElementById("ml-list");
+  if (!list || ML.loading || !ML.hasMore) return;
+  if (list.scrollTop + list.clientHeight >= list.scrollHeight - 80) {
+    mlLoad(ML.page + 1);
+  }
 }
 
 function mlItemHtml(it) {
@@ -717,21 +824,9 @@ function mlItemHtml(it) {
     </button>`;
 }
 
-function mlPaintPager() {
-  const label = document.getElementById("ml-page-label");
-  if (!label) return;
-  document.getElementById("ml-prev").disabled = ML.loading || ML.page === 1;
-  document.getElementById("ml-next").disabled = ML.loading || !ML.hasMore;
-  const pages = ML.total == null ? null : Math.max(1, Math.ceil(ML.total / ML.pageSize));
-  label.textContent = ML.loading ? "正在收取…" : pages == null
-    ? `第 ${ML.page} 页 · 本页 ${ML.items.length} 封`
-    : `${ML.page} / ${pages} 页 · 共 ${ML.total} 封`;
-}
-
 function mlRenderList() {
   const messages = document.getElementById("ml-messages");
   if (!messages) return;
-  mlPaintPager();
   const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
   if (!ML.items.length) {
     messages.innerHTML = `<div class="ml-empty">${
@@ -745,11 +840,7 @@ function mlRenderList() {
   }
   if (grp) {
     messages.innerHTML = `<ul class="ml-group-mail-list" aria-label="${mlEsc(grp.name)}中的邮件">
-      ${ML.items.map((it) => `<li>${mlItemHtml(it)}</li>`).join("")}</ul>
-      <div class="ml-group-more" id="ml-group-more"><span role="status"></span>
-        <button type="button" class="ml-btn" onclick="mlTurnPage(1)">加载更多邮件</button>
-      </div>`;
-    mlPaintGroupMore();
+      ${ML.items.map((it) => `<li>${mlItemHtml(it)}</li>`).join("")}</ul>`;
   } else {
     messages.innerHTML = ML.items.map(mlItemHtml).join("");
   }

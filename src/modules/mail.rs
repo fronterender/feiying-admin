@@ -349,6 +349,20 @@ mod group_rule_tests {
         assert!(domain_only.matches_from("benjaminbj.teng@coherent.com (BenjaminBJ Teng)"));
         assert!(!domain_only.matches_from("benjaminbj.teng@notcoherent.com (BenjaminBJ Teng)"));
     }
+
+    #[test]
+    fn date_range_closed_bounds() {
+        let from = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let to = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert!(in_date_range("Mon, 14 Dec 2026 10:00:00 +0800", &Some(from), &Some(to)));
+        assert!(in_date_range("Tue, 15 Dec 2026 23:59:00 +0800", &Some(from), &Some(to)));
+        assert!(!in_date_range("Wed, 16 Dec 2026 00:10:00 +0800", &Some(from), &Some(to)));
+        assert!(!in_date_range("Sun, 13 Dec 2026 23:00:00 +0800", &Some(from), &Some(to)));
+        // 解析不出日期时放行，不误删
+        assert!(in_date_range("", &Some(from), &Some(to)));
+        // 未设边界时全部放行
+        assert!(in_date_range("Mon, 14 Dec 2026 10:00:00 +0800", &None, &None));
+    }
 }
 
 fn account_payload(a: &Account, active_id: &str) -> Value {
@@ -619,10 +633,10 @@ fn fetch_envelopes(s: &mut ImapSess, set: &str) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-/// 分页取信。`offset` / `limit` 按 UID 倒序（最新在前）；
+/// 列出文件夹内邮件，按 offset/limit 分批返回；`total` 为邮件总量（徽标用）。
 /// `group` 为 Some 时，只保留符合分组条件的邮件。
 /// `exclude` 中的分组用于收件箱视图：命中其中任意一个分组的邮件不再出现在收件箱。
-/// 返回 `{ items, total, offset, has_more }`；分组没扫完时 total 为 null。
+/// 返回 `{ items, total, offset, has_more }`；分组未扫完时 total 为 null。
 fn imap_list(
     acc: &Account,
     pwd: &str,
@@ -632,6 +646,8 @@ fn imap_list(
     limit: usize,
     group: Option<&MailGroup>,
     exclude: &[MailGroup],
+    date_from: Option<chrono::NaiveDate>,
+    date_to: Option<chrono::NaiveDate>,
 ) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
     s.select(folder)
@@ -650,20 +666,19 @@ fn imap_list(
         return Ok(json!({
             "items": [],
             "total": 0,
-            "offset": offset,
+            "offset": 0,
             "has_more": false,
         }));
     }
 
-    // 普通文件夹：按 UID 倒序直接切片
+    // 普通文件夹：按 offset/limit 分批，total 始终给文件夹邮件总量
     let Some(group) = group else {
         if folder == "INBOX" && !exclude.is_empty() {
-            // 收件箱：命中任意分组规则的邮件归入对应分组，不再留在收件箱
+            // 收件箱：命中任意分组规则的邮件归入对应分组，其余按批保留
             const CHUNK: usize = 100;
             let mut items: Vec<Value> = Vec::new();
-            let mut kept_seen = 0usize;
+            let mut kept = 0usize;
             let mut has_more = false;
-            let mut scanned_all = true;
             let mut idx = 0usize;
             'outer: while idx < uids.len() {
                 let end = (idx + CHUNK).min(uids.len());
@@ -679,29 +694,31 @@ fn imap_list(
                     if exclude.iter().any(|g| g.matches_from(from)) {
                         continue;
                     }
-                    if kept_seen >= offset {
+                    if !in_date_range(it["date"].as_str().unwrap_or(""), &date_from, &date_to) {
+                        continue;
+                    }
+                    if kept >= offset {
                         if items.len() < limit {
                             items.push(it);
                         } else {
                             has_more = true;
-                            scanned_all = false;
                             break 'outer;
                         }
                     }
-                    kept_seen += 1;
+                    kept += 1;
                 }
                 idx = end;
             }
             let _ = s.logout();
             return Ok(json!({
                 "items": items,
-                "total": if scanned_all { json!(kept_seen) } else { Value::Null },
+                "total": total_all,
                 "offset": offset,
                 "has_more": has_more,
             }));
         }
-        let start = offset.min(uids.len());
-        let end = (start + limit).min(uids.len());
+        let start = offset.min(total_all);
+        let end = (start + limit).min(total_all);
         let mut items: Vec<Value> = Vec::new();
         if start < end {
             let set = uids[start..end]
@@ -710,6 +727,7 @@ fn imap_list(
                 .collect::<Vec<_>>()
                 .join(",");
             items = fetch_envelopes(&mut s, &set)?;
+            items.retain(|it| in_date_range(it["date"].as_str().unwrap_or(""), &date_from, &date_to));
             items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
         }
         let _ = s.logout();
@@ -721,10 +739,10 @@ fn imap_list(
         }));
     };
 
-    // 分组：分块取信封，匹配分组条件后分页；多找到一封即停止。
+    // 分组：分块取信封，按批保留匹配邮件
     const CHUNK: usize = 100;
     let mut items: Vec<Value> = Vec::new();
-    let mut matched_seen = 0usize;
+    let mut matched = 0usize;
     let mut has_more = false;
     let mut scanned_all = true;
     let mut idx = 0usize;
@@ -742,7 +760,10 @@ fn imap_list(
             if !group.matches_from(from) {
                 continue;
             }
-            if matched_seen >= offset {
+            if !in_date_range(it["date"].as_str().unwrap_or(""), &date_from, &date_to) {
+                continue;
+            }
+            if matched >= offset {
                 if items.len() < limit {
                     items.push(it);
                 } else {
@@ -751,17 +772,63 @@ fn imap_list(
                     break 'outer;
                 }
             }
-            matched_seen += 1;
+            matched += 1;
         }
         idx = end;
     }
     let _ = s.logout();
     Ok(json!({
         "items": items,
-        "total": if scanned_all { json!(matched_seen) } else { Value::Null },
+        "total": if scanned_all { json!(matched) } else { Value::Null },
         "offset": offset,
         "has_more": has_more,
     }))
+}
+
+/// 把 YYYY-MM-DD 起止日期转成 IMAP SINCE / BEFORE 条件（含结束当天）。
+fn date_criteria(from: &Option<String>, to: &Option<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let fmt = |d: chrono::NaiveDate| d.format("%e-%b-%Y").to_string().trim().to_string();
+    if let Some(f) = from.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(f.trim(), "%Y-%m-%d") {
+            out.push(format!("SINCE {}", fmt(d)));
+        }
+    }
+    if let Some(t) = to.as_ref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(t.trim(), "%Y-%m-%d") {
+            let next = d + chrono::Duration::days(1);
+            out.push(format!("BEFORE {}", fmt(next)));
+        }
+    }
+    out
+}
+
+/// 把信封原始日期解析成本地日期（解析失败返回 None）。
+fn mail_local_date(raw: &str) -> Option<chrono::NaiveDate> {
+    let s = raw.trim();
+    if let Ok(d) = chrono::DateTime::parse_from_rfc2822(s) {
+        return Some(d.with_timezone(&chrono::Local).date().naive_local());
+    }
+    if let Ok(nd) = chrono::NaiveDateTime::parse_from_str(s, "%d-%b-%Y %H:%M:%S %z") {
+        return Some(nd.date());
+    }
+    chrono::NaiveDate::parse_from_str(s, "%d-%b-%Y").ok()
+}
+
+/// 信封日期是否落在 [from, to] 闭区间；解析不出日期时放行，避免误删。
+fn in_date_range(raw: &str, from: &Option<chrono::NaiveDate>, to: &Option<chrono::NaiveDate>) -> bool {
+    match mail_local_date(raw) {
+        Some(d) => {
+            if let Some(f) = from {
+                if &d < f { return false; }
+            }
+            if let Some(t) = to {
+                if &d > t { return false; }
+            }
+            true
+        }
+        None => true,
+    }
 }
 
 /// 把 IMAP 的 `Mon, 15 Dec 2026 16:35:00 +0800` 削成 `12-15 16:35`。
@@ -1282,6 +1349,11 @@ pub struct ListQ {
     /// 选中邮件分组时传分组 id，按分组规则筛收件箱
     #[serde(default)]
     group: Option<String>,
+    /// 时间范围：起止日期（YYYY-MM-DD，含当天）
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
 }
 
 pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
@@ -1291,16 +1363,19 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
     if acc.password.is_empty() {
         return ApiResponse::fail("密码没保存，请重新登录");
     }
-    let limit = q.limit.unwrap_or(40).clamp(1, 200);
+    let limit = q.limit.unwrap_or(80).clamp(1, 200);
     let offset = q.offset.unwrap_or(0);
+    let date_from = q.from.as_ref().and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
+    let date_to = q.to.as_ref().and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
     let kw = q.q.unwrap_or_default().trim().to_string();
-    let query = if kw.is_empty() {
-        "ALL".to_string()
-    } else {
-        format!("TEXT \"{}\"", kw.replace('"', " "))
-    };
+    let mut criteria: Vec<String> = Vec::new();
+    if !kw.is_empty() {
+        criteria.push(format!("TEXT \"{}\"", kw.replace('"', " ")));
+    }
+    criteria.extend(date_criteria(&q.from, &q.to));
+    let query = if criteria.is_empty() { "ALL".to_string() } else { criteria.join(" ") };
 
-    // 分组：按发件人和邮箱后缀规则过滤收件箱，服务端分页
+    // 分组：按发件人和邮箱后缀规则过滤收件箱，一次返回全部匹配邮件
     let group_id = q.group.unwrap_or_default().trim().to_string();
     // 当前账号下的全部分组：收件箱视图用它排除已归类的邮件
     let all_groups: Vec<MailGroup> = load_groups()
@@ -1317,7 +1392,7 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         };
         let pwd = acc.password.clone();
         let r = tokio::task::spawn_blocking(move || {
-            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&grp), &[])?;
+            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&grp), &[], date_from, date_to)?;
             v["group"] = json!(grp.name);
             Ok::<Value, String>(v)
         })
@@ -1336,7 +1411,7 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         .unwrap_or_else(|| "INBOX".to_string());
     let pwd = acc.password.clone();
     let r = tokio::task::spawn_blocking(move || {
-        imap_list(&acc, &pwd, &folder, &query, offset, limit, None, &all_groups)
+        imap_list(&acc, &pwd, &folder, &query, offset, limit, None, &all_groups, date_from, date_to)
     })
     .await
     .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));

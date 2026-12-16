@@ -387,6 +387,19 @@
   background: #f7f8fa;
 }
 
+.ml-date {
+  flex: none;
+  width: 132px;
+  height: 32px;
+  border: 1px solid #e3e7ee;
+  border-radius: 8px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  outline: none;
+  background: #f7f8fa;
+  color: var(--text);
+}
+
 .ml-search:focus {
   background: #fff;
   border-color: #b9cdfb;
@@ -409,7 +422,7 @@
 /* 列表 */
 
 .ml-list-wrap {
-  width: 356px;
+  width: 400px;
   flex: none;
   border-right: 1px solid var(--line);
   display: flex;
@@ -434,7 +447,7 @@
   display: flex;
   align-items: center;
   gap: 3px;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   padding: 3px;
   background: #f3f6fb;
@@ -454,7 +467,7 @@
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  flex: 1 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   justify-content: center;
   transition: background .15s, color .15s, box-shadow .15s;
@@ -472,38 +485,35 @@
   box-shadow: 0 1px 3px rgba(16, 24, 40, .08);
 }
 
+.ml-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  margin-left: 6px;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #eef2f8;
+  color: var(--sub);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.ml-tab.on .ml-tab-badge {
+  background: var(--primary);
+  color: #fff;
+}
+
 .ml-list {
   flex: 1;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-}
-
-.ml-pager {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 46px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--line);
-  background: #fff;
-}
-
-.ml-pager[hidden] { display: none; }
-
-.ml-pager .ml-btn {
-  height: 28px;
-  padding: 0 9px;
-}
-
-.ml-page-label {
-  color: var(--sub);
-  font-size: 11.5px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
 }
 
 .ml-item {
@@ -591,11 +601,16 @@
   line-height: 1.8;
 }
 
+.ml-scroll-status {
+  padding: 10px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 /* 较窄的工作区也给阅读栏保留空间。 */
 @media (max-width: 900px) {
-  .ml-list-wrap { width: min(356px, 46%); }
-  .ml-pager { flex-wrap: wrap; row-gap: 4px; }
-  .ml-page-label { order: -1; width: 100%; }
+  .ml-list-wrap { width: min(400px, 46%); }
   .ml-search { min-width: 0; }
   .ml-bar .ml-gap { flex: 0; }
 }
@@ -603,6 +618,7 @@
 @media (max-width: 720px) {
   .ml-bar { height: auto; flex-wrap: wrap; padding-block: 8px; }
   .ml-search { order: -1; flex: 1 0 100%; max-width: none; }
+  .ml-date { flex: 1; width: auto; }
   .ml-acc { flex: 1; min-width: 0; }
   .ml-bar .ml-gap { display: none; }
 }
@@ -850,7 +866,6 @@
 .ml-group-edit:hover, .ml-group-edit:focus-visible { color: var(--primary); background: var(--primary-weak); }
 .ml-group-children { margin: 2px 0 2px 22px; border-left: 1px solid #eef1f5; padding-left: 2px; }
 .ml-group-children .ml-empty { padding: 20px 12px; }
-.ml-group-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; color: var(--sub); font-size: 12px; }
 
 .ml-tab-add {
   height: 30px;
