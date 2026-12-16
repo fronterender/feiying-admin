@@ -4,6 +4,10 @@ pub mod audit_app;
 pub mod blessing;
 pub mod file_view;
 pub mod light;
+#[cfg(any(feature = "liman", feature = "qcc"))]
+mod chromium;
+#[cfg(feature = "qcc")]
+pub mod qcc;
 #[cfg(feature = "liman")]
 pub mod liman;
 #[cfg(feature = "liman")]

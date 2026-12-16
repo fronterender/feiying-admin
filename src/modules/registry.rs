@@ -66,6 +66,9 @@ impl Registry {
         #[cfg(feature = "mail")]
         modules.push(Box::new(MailModule::new()));
 
+        #[cfg(feature = "qcc")]
+        modules.push(Box::new(super::qcc::QccModule));
+
         // 占位：可开通模块
         #[cfg(feature = "stubs")]
         {

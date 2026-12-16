@@ -18,6 +18,7 @@ name: Build Windows EXE
 #      stubs       占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 #      pdf         PDF 批注
 #      mail        MD 邮箱（IMAP 收 / SMTP 发）
+#      qcc         企业查询（需本机安装 Chrome 或 Edge）
 #      all         全量（上面全部）
 #
 #  ★ SINGLE_FILE：true = 前端编进 exe，产物只有一个 platform.exe

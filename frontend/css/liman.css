@@ -162,6 +162,14 @@
   font-size: 12.5px;
 }
 
+.qcc-wrap h2 { margin: 0; }
+.qcc-wrap .lm-btn:disabled { opacity: .6; cursor: wait; }
+.qcc-results { margin: 12px 0 0; padding: 0 0 0 24px; }
+.qcc-results li { padding: 10px 0; border-top: 1px solid #eef0f2; overflow-wrap: anywhere; }
+.qcc-results p { margin: 5px 0 0; color: var(--sub); font-size: 12px; }
+.qcc-official { display: inline-block; margin-top: 10px; color: var(--primary); }
+.qcc-official[hidden], .qcc-results[hidden] { display: none; }
+
 .lm-banner.ok { background: #e8f7ec; color: #1c7d3f; }
 .lm-banner.bad { background: #fdeceb; color: #c02b22; }
 .lm-banner-t { flex: none; font-weight: 600; }

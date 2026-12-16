@@ -98,6 +98,8 @@ pub fn router(state: AppState) -> Router {
     let api = liman_routes(api);
     let api = pdf_routes(api);
     let api = mail_routes(api);
+    #[cfg(feature = "qcc")]
+    let api = api.route("/api/modules/qcc/search", post(crate::modules::qcc::search));
     let api = api.with_state(state);
 
     // 前后端分离：允许本机任意来源（独立端口 / file://）直接调用接口。

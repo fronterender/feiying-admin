@@ -42,6 +42,7 @@ impl Default for AppConfig {
                 "liman".to_string(),
                 "pdf".to_string(),
                 "mail".to_string(),
+                "qcc".to_string(),
             ],
             ai: AiConfig::default(),
         }
@@ -76,7 +77,12 @@ impl AppConfig {
         }
         let raw = std::fs::read_to_string(&p).unwrap_or_default();
         match serde_json::from_str::<AppConfig>(&raw) {
-            Ok(c) => c,
+            Ok(mut c) => {
+                // Upgrade existing installations without changing other module preferences.
+                #[cfg(feature = "qcc")]
+                c.enable("qcc");
+                c
+            },
             Err(_) => Self::default(),
         }
     }

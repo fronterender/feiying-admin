@@ -176,6 +176,7 @@ function openModule(key) {
   else if (key === "liman") renderLiman(m);
   else if (key === "pdf") renderPdf(m);
   else if (key === "mail") renderMail(m);
+  else if (key === "qcc") renderQcc();
   else renderWork(m);
   navSetPath(key);
 }
