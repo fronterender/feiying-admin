@@ -455,6 +455,8 @@
   background: #fff;
 }
 
+.ml-pager[hidden] { display: none; }
+
 .ml-pager .ml-btn {
   height: 28px;
   padding: 0 9px;
@@ -468,10 +470,21 @@
 }
 
 .ml-item {
+  display: block;
+  width: 100%;
   padding: 11px 14px 12px;
+  border: 0;
   border-bottom: 1px solid #f4f6f9;
+  background: transparent;
+  text-align: left;
+  font: inherit;
   cursor: pointer;
   position: relative;
+}
+
+.ml-item:focus-visible, .ml-group-toggle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
 }
 
 .ml-item:hover {
@@ -509,6 +522,7 @@
 }
 
 .ml-item-sub {
+  display: block;
   margin-top: 3px;
   font-size: 12.5px;
   color: var(--sub);
@@ -723,16 +737,35 @@
 
 /* ---------------- 邮件分组 ---------------- */
 
-.ml-tab-sep {
-  width: 1px;
-  height: 14px;
-  background: var(--line);
-  margin: 0 4px;
-  flex: none;
+.ml-group-tree, .ml-group-mail-list { list-style: none; margin: 0; padding: 0; }
+.ml-group-tree { padding: 4px 0; border-bottom: 1px solid var(--line); }
+.ml-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
 }
+.ml-group-toggle:hover { background: #f8fafd; }
+.ml-group-toggle[aria-expanded="true"] { color: var(--primary); background: var(--primary-weak); }
+.ml-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ml-group-arrow { flex: none; width: 7px; height: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); }
+.ml-group-toggle[aria-expanded="true"] .ml-group-arrow { transform: rotate(45deg); }
+.ml-group-children { margin-left: 20px; border-left: 1px solid var(--line); }
+.ml-group-children .ml-empty { padding: 20px 12px; }
+.ml-group-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; color: var(--sub); font-size: 12px; }
 
 .ml-tab-add {
   padding: 4px 8px;
+  border: 0;
+  background: transparent;
   border-radius: 7px;
   font-size: 12.5px;
   color: var(--muted);

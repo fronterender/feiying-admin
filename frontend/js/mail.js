@@ -284,24 +284,45 @@ function mlGroupRuleText(g) {
 }
 
 function mlTabsHtml() {
-  const grp = ML.groups
-    .map(
-      (g) => `<span class="ml-tab ${ML.group === g.id ? "on" : ""}" data-group="${mlEsc(g.id)}"
-        title="${mlEsc(mlGroupRuleText(g))}"
-        onclick="mlPickGroup('${mlEsc(g.id)}')">${mlEsc(g.name)}</span>`
-    )
-    .join("");
   return `
     <span class="ml-tab ${!ML.group && ML.folder === "INBOX" ? "on" : ""}" data-folder="INBOX" onclick="mlPickFolder('INBOX')">收件箱</span>
     <span class="ml-tab ${!ML.group && ML.folder === "Sent" ? "on" : ""}" data-folder="Sent" onclick="mlPickFolder('Sent')">已发送</span>
-    ${ML.groups.length ? '<span class="ml-tab-sep"></span>' : ""}
-    ${grp}
-    <span class="ml-tab-add" onclick="mlGroupMgr()" title="按发件人和邮箱后缀归类收件箱邮件">${ML.groups.length ? "＋分组" : "＋ 新建分组"}</span>`;
+    <button type="button" class="ml-tab-add" onclick="mlGroupMgr()" title="按发件人和邮箱后缀归类收件箱邮件">${ML.groups.length ? "管理分组" : "＋ 新建分组"}</button>`;
 }
 
 function mlRepaintTabs() {
   const el = document.getElementById("ml-tabs");
   if (el) el.innerHTML = mlTabsHtml();
+  mlRepaintGroupTree();
+}
+
+function mlRepaintGroupTree() {
+  const list = document.getElementById("ml-list");
+  if (!list) return;
+  const active = document.activeElement?.closest(".ml-group-node");
+  const focusGroup = active && list.contains(active) ? active.dataset.group : null;
+  const groups = ML.groups.map((g, i) => {
+    const open = ML.group === g.id;
+    return `<li class="ml-group-node" data-group="${mlEsc(g.id)}">
+      <button type="button" class="ml-group-toggle" aria-expanded="${open}" aria-controls="ml-group-children-${i}"
+        aria-label="${mlEsc(g.name)}" title="${mlEsc(mlGroupRuleText(g))}" onclick="mlPickGroup(this.closest('.ml-group-node').dataset.group)">
+        <span class="ml-group-arrow" aria-hidden="true"></span><span class="ml-group-name">${mlEsc(g.name)}</span>
+      </button>
+      <div class="ml-group-children" id="ml-group-children-${i}" ${open ? "" : "hidden"}>
+        ${open ? '<div id="ml-messages" class="ml-messages"></div>' : ""}
+      </div>
+    </li>`;
+  }).join("");
+  const oldMessages = list.querySelector("#ml-messages");
+  const scope = JSON.stringify([ML.folder, ML.group]);
+  const sameScope = list.dataset.scope === scope;
+  list.dataset.scope = scope;
+  list.innerHTML = `${groups ? `<ul class="ml-group-tree" aria-label="邮件分组">${groups}</ul>` : ""}
+    ${ML.group ? "" : '<div id="ml-messages" class="ml-messages"></div>'}`;
+  if (sameScope && oldMessages) list.querySelector("#ml-messages")?.replaceWith(oldMessages);
+  if (focusGroup) [...list.querySelectorAll(".ml-group-node")]
+    .find((node) => node.dataset.group === focusGroup)?.querySelector(".ml-group-toggle")?.focus({ preventScroll: true });
+  document.getElementById("ml-pager").hidden = !!ML.group;
 }
 
 function mlShell() {
@@ -322,7 +343,7 @@ function mlShell() {
     <div class="ml-list-wrap">
       <div class="ml-tabs" id="ml-tabs">${mlTabsHtml()}</div>
       <div class="ml-list" id="ml-list"></div>
-      <nav class="ml-pager" aria-label="邮件分页">
+      <nav class="ml-pager" id="ml-pager" aria-label="邮件分页">
         <button type="button" class="ml-btn" id="ml-prev" onclick="mlTurnPage(-1)" disabled>上一页</button>
         <span class="ml-page-label" id="ml-page-label" role="status">第 1 页</span>
         <button type="button" class="ml-btn" id="ml-next" onclick="mlTurnPage(1)" disabled>下一页</button>
@@ -330,6 +351,7 @@ function mlShell() {
     </div>
     <div class="ml-view" id="ml-view"></div>
   </div>`;
+  mlRepaintGroupTree();
   mlViewEmpty();
 }
 
@@ -353,7 +375,8 @@ function mlPickFolder(f) {
 }
 
 function mlPickGroup(id, reload = false) {
-  if (!reload && ML.group === id) return;
+  if (!ML.groups.some((g) => g.id === id)) return;
+  if (!reload && ML.group === id) return mlPickFolder("INBOX");
   ML.group = id;
   ML.folder = "INBOX";
   ML.uid = 0;
@@ -385,18 +408,22 @@ function mlListUrl(offset) {
 
 async function mlLoad(page) {
   const list = document.getElementById("ml-list");
-  if (!list) return;
+  const messages = document.getElementById("ml-messages");
+  if (!list || !messages) return;
   const seq = ++ML.loadSeq;
+  const append = !!ML.group && page > 1;
   if (page === undefined) {
     page = 1;
     ML.page = 1;
     ML.total = null;
     ML.hasMore = false;
     ML.items = [];
-    list.innerHTML = '<div class="ml-empty">正在收取…</div>';
+    messages.innerHTML = '<div class="ml-empty" role="status">正在收取…</div>';
+    list.scrollTop = 0;
   }
   ML.loading = true;
-  list.setAttribute("aria-busy", "true");
+  messages.setAttribute("aria-busy", "true");
+  if (append) mlPaintGroupMore();
   mlPaintPager();
 
   let r;
@@ -405,51 +432,79 @@ async function mlLoad(page) {
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
-  if (seq !== ML.loadSeq || !list.isConnected) return;
+  if (seq !== ML.loadSeq || !messages.isConnected) return;
   ML.loading = false;
-  list.removeAttribute("aria-busy");
+  messages.removeAttribute("aria-busy");
   if (!r || !r.success) {
     const message = r?.message || "收取失败";
-    if (ML.items.length) {
+    if (append) {
+      mlPaintGroupMore(message);
+    } else if (ML.items.length) {
       toast(message);
     } else {
-      list.innerHTML = `<div class="ml-empty">${mlEsc(message)} <button type="button" class="ml-btn" onclick="mlLoad()">重试</button></div>`;
+      messages.innerHTML = `<div class="ml-empty">${mlEsc(message)} <button type="button" class="ml-btn" onclick="mlLoad()">重试</button></div>`;
     }
     mlPaintPager();
     return;
   }
   const data = r.data || {};
-  if (page > 1 && !data.items?.length && !data.has_more) {
+  if (!append && page > 1 && !data.items?.length && !data.has_more) {
     // 邮件可能已在服务器上被移除，重新从首页读取。
     return mlLoad();
   }
   ML.page = page;
-  ML.items = data.items || [];
+  const items = data.items || [];
+  if (append) {
+    const loaded = new Set(ML.items.map((it) => it.uid));
+    const added = items.filter((it) => !loaded.has(it.uid));
+    ML.items.push(...added);
+    messages.querySelector(".ml-group-mail-list")?.insertAdjacentHTML("beforeend", added.map((it) => `<li>${mlItemHtml(it)}</li>`).join(""));
+  } else {
+    ML.items = items;
+  }
   ML.total = data.total ?? null;
   ML.hasMore = !!data.has_more;
   if (ML.uid && !ML.items.some((it) => it.uid === ML.uid)) {
     ML.uid = 0;
     if (ML.view === "read") mlViewEmpty();
   }
-  mlRenderList();
-  list.scrollTop = 0;
+  if (append) {
+    mlPaintGroupMore();
+  } else {
+    mlRenderList();
+    list.scrollTop = 0;
+  }
+}
+
+function mlPaintGroupMore(error = "") {
+  const more = document.getElementById("ml-group-more");
+  if (!more) return;
+  const note = more.querySelector("[role=status]");
+  const button = more.querySelector("button");
+  note.textContent = error || (ML.loading ? "正在加载更多…" : ML.hasMore
+    ? `已加载 ${ML.items.length} 封` : `全部已加载 · ${ML.items.length} 封`);
+  button.hidden = !ML.hasMore;
+  button.disabled = ML.loading;
+  button.textContent = error ? "重试加载" : "加载更多邮件";
 }
 
 function mlTurnPage(step) {
+  if (ML.group && step !== 1) return;
   if (ML.loading || (step === -1 && ML.page === 1) || (step === 1 && !ML.hasMore)) return;
   return mlLoad(ML.page + step);
 }
 
 function mlItemHtml(it) {
   return `
-    <div class="ml-item ${it.seen ? "" : "unread"} ${it.uid === ML.uid ? "on" : ""}" data-uid="${it.uid}" onclick="mlOpen(${it.uid})">
-      ${it.seen ? "" : '<i class="ml-dot"></i>'}
-      <div class="ml-item-hd">
+    <button type="button" class="ml-item ${it.seen ? "" : "unread"} ${it.uid === ML.uid ? "on" : ""}" data-uid="${it.uid}" onclick="mlOpen(${it.uid})"
+      aria-current="${it.uid === ML.uid}">
+      ${it.seen ? "" : '<i class="ml-dot" aria-hidden="true"></i>'}
+      <span class="ml-item-hd">
         <span class="ml-item-from">${mlEsc(mlShortFrom(it.from))}</span>
         <span class="ml-item-time">${mlEsc(it.time || "")}</span>
-      </div>
-      <div class="ml-item-sub">${mlEsc(it.subject || "（无主题）")}</div>
-    </div>`;
+      </span>
+      <span class="ml-item-sub">${mlEsc(it.subject || "（无主题）")}</span>
+    </button>`;
 }
 
 function mlPaintPager() {
@@ -464,32 +519,44 @@ function mlPaintPager() {
 }
 
 function mlRenderList() {
-  const list = document.getElementById("ml-list");
-  if (!list) return;
+  const messages = document.getElementById("ml-messages");
+  if (!messages) return;
   mlPaintPager();
   const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
   if (!ML.items.length) {
-    list.innerHTML = `<div class="ml-empty">${
+    messages.innerHTML = `<div class="ml-empty">${
       ML.q
         ? "没搜到匹配的邮件"
         : grp
-        ? `「${mlEsc(grp.name)}」里还没有符合条件的邮件（规则：${mlEsc(mlGroupRuleText(grp))}）`
+        ? `「${mlEsc(grp.name)}」里还没有符合条件的邮件`
         : "这个文件夹里没有邮件"
     }</div>`;
     return;
   }
-  list.innerHTML = ML.items.map(mlItemHtml).join("");
+  if (grp) {
+    messages.innerHTML = `<ul class="ml-group-mail-list" aria-label="${mlEsc(grp.name)}中的邮件">
+      ${ML.items.map((it) => `<li>${mlItemHtml(it)}</li>`).join("")}</ul>
+      <div class="ml-group-more" id="ml-group-more"><span role="status"></span>
+        <button type="button" class="ml-btn" onclick="mlTurnPage(1)">加载更多邮件</button>
+      </div>`;
+    mlPaintGroupMore();
+  } else {
+    messages.innerHTML = ML.items.map(mlItemHtml).join("");
+  }
 }
 
 // 只更新选中 / 未读状态，不重建整个列表（翻页后保持滚动位置）
 function mlSyncItemState() {
   const list = document.getElementById("ml-list");
   if (!list) return;
+  const byUid = new Map(ML.items.map((item) => [item.uid, item]));
   list.querySelectorAll(".ml-item").forEach((el) => {
     const uid = parseInt(el.dataset.uid, 10);
-    const it = ML.items.find((x) => x.uid === uid);
+    const it = byUid.get(uid);
     if (!it) return;
-    el.classList.toggle("on", it.uid === ML.uid);
+    const selected = it.uid === ML.uid;
+    el.classList.toggle("on", selected);
+    el.setAttribute("aria-current", String(selected));
     el.classList.toggle("unread", !it.seen);
     const dot = el.querySelector(".ml-dot");
     if (it.seen && dot) dot.remove();
