@@ -96,7 +96,7 @@ fn active_account() -> Option<Account> {
     s.accounts.iter().find(|a| a.id == s.active).cloned()
 }
 
-/* ---------------- 邮件分组（按发件人邮箱后缀归类） ---------------- */
+/* ---------------- 邮件分组（按发件人和邮箱后缀归类） ---------------- */
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct MailGroup {
@@ -105,6 +105,10 @@ pub struct MailGroup {
     /// 规则：邮箱后缀（已归一化，小写、去掉开头的 @），匹配发件人地址
     #[serde(default)]
     pub rules: Vec<String>,
+    #[serde(default)]
+    pub senders: Vec<String>,
+    #[serde(default)]
+    pub match_any: bool,
     /// 属于哪个账号（account id）
     #[serde(default)]
     pub account: String,
@@ -181,19 +185,95 @@ fn addr_of(from: &str) -> String {
     s.to_lowercase()
 }
 
-/// 发件人地址是否命中任一邮箱后缀规则
-fn from_matches(from: &str, rules: &[String]) -> bool {
-    let addr = addr_of(from);
-    if addr.is_empty() || !addr.contains('@') {
-        return false;
-    }
-    rules.iter().any(|r| {
-        let r = normalize_suffix(r);
-        if r.is_empty() {
-            return false;
+/// 不按空格拆分发件人，保留诸如 Jane Doe 的显示名。
+fn parse_senders(value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        for part in raw.split([',', '，', ';', '；', '\n', '、']) {
+            let name = part.trim().trim_matches('"').trim();
+            if !name.is_empty() && !out.iter().any(|s: &String| s.to_lowercase() == name.to_lowercase()) {
+                out.push(name.to_owned());
+            }
         }
-        addr == r || addr.ends_with(&format!("@{r}"))
-    })
+    };
+    match value {
+        Value::String(s) => push(s),
+        Value::Array(items) => items.iter().filter_map(Value::as_str).for_each(push),
+        _ => {}
+    }
+    out
+}
+
+impl MailGroup {
+    fn payload(&self) -> Value {
+        json!({"id": self.id, "name": self.name, "rules": self.rules,
+               "senders": self.senders, "match_any": self.match_any})
+    }
+
+    fn matches_from(&self, from: &str) -> bool {
+        let addr = addr_of(from);
+        let domain = addr.rsplit_once('@').map(|(_, host)| host);
+        let name = from.trim().strip_suffix('>').and_then(|s| s.rsplit_once('<'))
+            .map(|(name, _)| name.trim().trim_matches('"').trim().to_lowercase())
+            .unwrap_or_else(|| if domain.is_none() { from.trim().to_lowercase() } else { String::new() });
+        let sender_hit = self.senders.iter().any(|s| {
+            let key = addr_of(s);
+            if key.contains('@') { key == addr } else { !name.is_empty() && s.to_lowercase() == name }
+        });
+        let suffix_hit = domain.is_some_and(|host| self.rules.iter().any(|r| normalize_suffix(r) == host));
+        match (self.senders.is_empty(), self.rules.is_empty()) {
+            (true, true) => false,
+            (true, false) => suffix_hit,
+            (false, true) => sender_hit,
+            (false, false) if self.match_any => sender_hit || suffix_hit,
+            (false, false) => sender_hit && suffix_hit,
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_rule_tests {
+    use super::*;
+
+    #[test]
+    fn sender_list_keeps_names_and_deduplicates() {
+        assert_eq!(
+            parse_senders(&json!(" 张三，Jane Doe\nALICE@example.com;alice@example.com、李四 ")),
+            vec!["张三", "Jane Doe", "ALICE@example.com", "李四"]
+        );
+    }
+
+    #[test]
+    fn matches_senders_or_domains_according_to_mode() {
+        let mut group = MailGroup {
+            senders: parse_senders(&json!(["Jane Doe", "alice@example.com"])),
+            rules: parse_rules(Some(&json!("@EXAMPLE.com，@example.org"))),
+            ..MailGroup::default()
+        };
+        assert!(group.matches_from("\"Jane Doe\" <jane@example.org>"));
+        assert!(group.matches_from("Team <ALICE@example.com>"));
+        assert!(!group.matches_from("Jane Doe <jane@other.org>"));
+        assert!(!group.matches_from("HR <hr@example.com>"));
+        assert!(!group.matches_from("Jane Doe <jane@fakeexample.com>"));
+        group.match_any = true;
+        assert!(group.matches_from("Jane Doe <jane@other.org>"));
+        assert!(group.matches_from("HR <hr@example.com>"));
+        assert!(!group.matches_from("Jane Doe II <jane@fakeexample.com>"));
+        group.rules.clear();
+        assert!(group.matches_from("Alice <alice@example.com>"));
+        assert!(!group.matches_from("Alice <alice@example.com.evil.test>"));
+    }
+
+    #[test]
+    fn legacy_domain_only_group_remains_compatible() {
+        let group: MailGroup = serde_json::from_value(json!({
+            "id": "legacy", "name": "旧分组", "rules": ["example.com"]
+        })).unwrap();
+        assert!(group.senders.is_empty());
+        assert!(!group.match_any);
+        assert!(group.matches_from("Member <member@EXAMPLE.COM>"));
+        assert!(!group.matches_from("Member <member@notexample.com>"));
+    }
 }
 
 fn account_payload(a: &Account, active_id: &str) -> Value {
@@ -465,7 +545,7 @@ fn fetch_envelopes(s: &mut ImapSess, set: &str) -> Result<Vec<Value>, String> {
 }
 
 /// 分页取信。`offset` / `limit` 按 UID 倒序（最新在前）；
-/// `rules` 为 Some 时，只保留发件人地址命中邮箱后缀规则的邮件（用于分组）。
+/// `group` 为 Some 时，只保留符合分组条件的邮件。
 /// 返回 `{ items, total, offset, has_more }`；分组没扫完时 total 为 null。
 fn imap_list(
     acc: &Account,
@@ -474,7 +554,7 @@ fn imap_list(
     query: &str,
     offset: usize,
     limit: usize,
-    rules: Option<&[String]>,
+    group: Option<&MailGroup>,
 ) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
     s.select(folder)
@@ -492,14 +572,14 @@ fn imap_list(
         let _ = s.logout();
         return Ok(json!({
             "items": [],
-            "total": if rules.is_some() { Value::Null } else { json!(0) },
+            "total": 0,
             "offset": offset,
             "has_more": false,
         }));
     }
 
     // 普通文件夹：按 UID 倒序直接切片
-    if rules.is_none() {
+    let Some(group) = group else {
         let start = offset.min(uids.len());
         let end = (start + limit).min(uids.len());
         let mut items: Vec<Value> = Vec::new();
@@ -519,10 +599,9 @@ fn imap_list(
             "offset": start,
             "has_more": end < total_all,
         }));
-    }
+    };
 
-    // 分组：分块取信封，按发件人后缀过滤后分页；拿到多一封匹配就停，不用扫完全部
-    let rules = rules.unwrap();
+    // 分组：分块取信封，匹配分组条件后分页；多找到一封即停止。
     const CHUNK: usize = 100;
     let mut items: Vec<Value> = Vec::new();
     let mut matched_seen = 0usize;
@@ -540,7 +619,7 @@ fn imap_list(
         chunk_items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
         for it in chunk_items {
             let from = it["from"].as_str().unwrap_or("");
-            if !from_matches(from, rules) {
+            if !group.matches_from(from) {
                 continue;
             }
             if matched_seen >= offset {
@@ -999,7 +1078,7 @@ pub async fn groups() -> Json<ApiResponse<Value>> {
         .groups
         .iter()
         .filter(|x| x.account.is_empty() || x.account == acc.id)
-        .map(|x| json!({ "id": x.id, "name": x.name, "rules": x.rules }))
+        .map(MailGroup::payload)
         .collect();
     ApiResponse::ok(json!({ "groups": list }))
 }
@@ -1014,10 +1093,18 @@ pub async fn group_save(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         return ApiResponse::fail("请填分组名称");
     }
     let rules = parse_rules(body.get("rules"));
-    if rules.is_empty() {
-        return ApiResponse::fail("至少填一个邮箱后缀，比如 lusterinc.com");
-    }
     let mut g = load_groups();
+    let existing = g.groups.iter().find(|x| x.id == id && (x.account.is_empty() || x.account == acc.id));
+    if !id.is_empty() && existing.is_none() {
+        return ApiResponse::fail("找不到当前账号的分组");
+    }
+    let senders = body.get("senders").map(parse_senders)
+        .unwrap_or_else(|| existing.map(|x| x.senders.clone()).unwrap_or_default());
+    let match_any = body["match_any"].as_bool()
+        .unwrap_or_else(|| existing.is_some_and(|x| x.match_any));
+    if rules.is_empty() && senders.is_empty() {
+        return ApiResponse::fail("请至少填写一项：发件人或邮箱后缀");
+    }
     // 同一个账号下不允许重名
     if g.groups
         .iter()
@@ -1030,6 +1117,8 @@ pub async fn group_save(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         id: gid.clone(),
         name,
         rules,
+        senders,
+        match_any,
         account: acc.id.clone(),
     };
     match g.groups.iter_mut().find(|x| x.id == gid) {
@@ -1039,7 +1128,7 @@ pub async fn group_save(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     if !save_groups(&g) {
         return ApiResponse::fail("保存失败：数据目录不可写");
     }
-    ApiResponse::ok(json!({ "group": { "id": grp.id, "name": grp.name, "rules": grp.rules } }))
+    ApiResponse::ok(json!({ "group": grp.payload() }))
 }
 
 pub async fn group_remove(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
@@ -1091,7 +1180,7 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         format!("TEXT \"{}\"", kw.replace('"', " "))
     };
 
-    // 分组：按发件人邮箱后缀过滤收件箱，服务端分页
+    // 分组：按发件人和邮箱后缀规则过滤收件箱，服务端分页
     let group_id = q.group.unwrap_or_default().trim().to_string();
     if !group_id.is_empty() {
         let gs = load_groups();
@@ -1103,11 +1192,9 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
             return ApiResponse::fail("分组不存在，可能已被删除");
         };
         let pwd = acc.password.clone();
-        let rules = grp.rules.clone();
-        let gname = grp.name.clone();
         let r = tokio::task::spawn_blocking(move || {
-            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&rules))?;
-            v["group"] = json!(gname);
+            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&grp))?;
+            v["group"] = json!(grp.name);
             Ok::<Value, String>(v)
         })
         .await
