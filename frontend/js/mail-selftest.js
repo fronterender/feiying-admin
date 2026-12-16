@@ -49,11 +49,11 @@ async function apiPost(path, data) {
 async function setVisible(names) {
   await mlFolderSettings();
   const d=document.querySelector('.ml-folder-settings');
-  const fields=[...d.querySelectorAll('input[type=checkbox]')];
   if(names===null) d.querySelector('[data-reset]').click();
   else {
-    d.querySelector('[data-clear]').click();
-    fields.forEach(f=>{if(names.includes(f.value))f.click()});
+    const input=d.querySelector('textarea');
+    input.value=names.map(n=>mlFolderLabel(n)).join('\n');
+    input.dispatchEvent(new Event('input'));
   }
   await d.querySelector('form').onsubmit({preventDefault(){}});
 }
@@ -88,7 +88,7 @@ async function runChecks() {
   try {
     await startFixture();
     await check('未指定文件夹时内容区域为空','无目录、无邮件、无正文',()=>!buttons().length && !ids().length && !ML.folder && !el('ml-messages').textContent && !el('ml-view').textContent && listRequests === 0 ? '无目录、无邮件、无正文' : '仍显示内容');
-    await setVisible(['INBOX',SHIP,ACK,UNKNOWN,'Sent','工作目录']);
+    await setVisible(['INBOX',SHIP,ACK,UNKNOWN,'Sent']);
     await check('系统目录和空目录统一显示在收件箱下','收件箱 + 4 个可打开的目录',()=>{const nav=el('ml-tabs').closest('nav');return el('ml-tabs').textContent.trim()==='收件箱' && nav?.contains(el('ml-folder-tree')) && buttons().length===4 && buttons().find(b=>b.dataset.folder==='Sent')?.querySelector('.ml-tab-badge')?.textContent==='0'?'收件箱 + 4 个可打开的目录':'归属、数量或空目录显示错误';});
     await check('中文子文件夹可见，操作仍使用原始目录路径','INBOX/发货清单',()=>buttons().find(b=>b.dataset.folder===SHIP)?.title);
     await check('未知计数不误标为零','可见且无数字徽标',()=>{const b=buttons().find(b=>b.dataset.folder===UNKNOWN);return b&&!b.querySelector('.ml-tab-badge')?'可见且无数字徽标':'目录缺失或徽标错误';});
@@ -102,7 +102,10 @@ async function runChecks() {
     await check('目录请求失败可见，重试后恢复','保留目录 → 恢复',async()=>{failFolders=true;await mlRefreshFolders();mlRepaintFolders();const retained=buttons().length===4 && el('ml-folder-tree').textContent.includes('读取失败');failFolders=false;await mlRefreshFolders();mlRepaintFolders();return retained && buttons().length===4 && !ML.folderError?'保留目录 → 恢复':'未正确提示或恢复';});
     await check('页面重绘重新获取服务器全部目录','新请求，4 个目录，回执 4 封',async()=>{const before=folderRequests;box.get(ACK).push({...box.get(ACK)[0],uid:4});await mlPaint();const count=buttons().find(b=>b.dataset.folder===ACK)?.querySelector('.ml-tab-badge')?.textContent;return folderRequests===before+1 && buttons().length===4 && count==='4' ? '新请求，4 个目录，回执 4 封' : '目录未重新获取';});
     await check('刷新按钮也重新获取全部目录和当前列表','新请求，4 个目录，回执 5 封',async()=>{const before=folderRequests;box.get(ACK).push({...box.get(ACK)[0],uid:5});const refresh=document.querySelector('.ml-bar button[onclick="mlRefreshMailbox(this)"]');await mlRefreshMailbox(refresh);const count=buttons().find(b=>b.dataset.folder===ACK)?.querySelector('.ml-tab-badge')?.textContent;return folderRequests===before+1 && buttons().length===4 && count==='5' && !refresh.disabled && ids().length ? '新请求，4 个目录，回执 5 封' : '刷新未更新目录或列表';});
-    await check('多选显示名单并隐藏收件箱','仅2个目录，收件箱不显示',async()=>{await setVisible([SHIP,ACK]);return buttons().length===2 && buttons().every(b=>[SHIP,ACK].includes(b.dataset.folder)) && !el('ml-tabs').textContent.includes('收件箱')?'仅2个目录，收件箱不显示':'名单过滤失败'});
+    await check('手工输入中文名称自动补 INBOX 前缀','原始目录路径，完整中文',()=>{const r=mlResolveFolderNames('发货清单\n回执');return !r.errors.length&&r.names[0]===SHIP&&r.names[1]===ACK?'原始目录路径，完整中文':'匹配失败'});
+    await check('不存在的文件夹不擅自创建或保存','报告未找到',()=>mlResolveFolderNames('不存在的文件夹').errors.length===1?'报告未找到':'错误地接受名称');
+    await check('完整路径不重复补 INBOX','路径不变',()=>mlResolveFolderNames('INBOX/发货清单').names[0]===SHIP?'路径不变':'路径错误');
+    await check('手工输入多目录保存并隐藏收件箱','仅2个目录，收件箱不显示',async()=>{await setVisible([SHIP,ACK]);return buttons().length===2 && buttons().every(b=>[SHIP,ACK].includes(b.dataset.folder)) && !el('ml-tabs').textContent.includes('收件箱')?'仅2个目录，收件箱不显示':'名单过滤失败'});
     await check('保存后刷新仍按名单显示','2个目录',async()=>{await mlPaint();return `${buttons().length}个目录`});
     await check('数据收集只提供名单内目录','2个选项',async()=>{mlCollectOpen();const d=document.querySelector('.ml-collect');const n=d.querySelectorAll('select option').length;d.close();return `${n}个选项`});
     await check('清空名单不加载其他目录邮件','无目录，无邮件',async()=>{await setVisible([]);return !buttons().length && !ids().length && !ML.hasMore && !ML.folder && !el('ml-view').textContent && !el('ml-messages').textContent?'无目录，无邮件':'仍显示未选目录'});

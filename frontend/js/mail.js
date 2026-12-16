@@ -353,6 +353,32 @@ async function mlDoLogin() {
 
 /* ---------------- 主界面 ---------------- */
 
+// Resolve user-facing names to the exact server path (including modified UTF-7).
+// Do not invent a mailbox or silently pick one of several matches.
+function mlResolveFolderNames(text) {
+  const folders = mlAllFolders().filter(f => f.selectable !== false);
+  const names = [], errors = [];
+  const entries = [...new Set(String(text).split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
+  for (const input of entries) {
+    let matches = folders.filter(f => f.name === input || mlFolderLabel(f.name) === input ||
+      (input === '收件箱' && f.name.toUpperCase() === 'INBOX') ||
+      (input.toUpperCase() === 'INBOX' && f.name.toUpperCase() === 'INBOX'));
+    if (!matches.length && !/^inbox(?:[/.\\\\]|$)/i.test(input)) {
+      matches = folders.filter(f => {
+        const label = mlFolderLabel(f.name);
+        const prefix = label.match(/^inbox([/.\\\\])/i);
+        return prefix && label.slice(prefix[0].length) === input;
+      });
+    }
+    if (!matches.length && (ML.displayFolders || []).some(n => n === input || mlFolderLabel(n) === input)) {
+      matches = (ML.displayFolders || []).filter(n => n === input || mlFolderLabel(n) === input).map(name => ({name}));
+    }
+    if (matches.length === 1) names.push(matches[0].name);
+    else errors.push(matches.length ? `「${input}」匹配多个文件夹，请输入完整路径。` : `未找到「${input}」，请检查名称或刷新文件夹。`);
+  }
+  return {names: [...new Set(names)], errors};
+}
+
 async function mlFolderSettings() {
   const root = document.getElementById("ml-root");
   if (!root || root.querySelector(".ml-folder-settings")) return;
@@ -369,38 +395,42 @@ async function mlFolderSettings() {
   await mlRefreshFolders();
   if (!dialog.isConnected || account !== ML.active || demo !== ML.demo) { if (dialog.isConnected) dialog.close(); return; }
   const folders = mlAllFolders().filter(f => f.selectable !== false);
-  // Keep configured but temporarily unavailable paths so a failed refresh doesn't erase them.
-  const missing = (ML.displayFolders || []).filter(name => !folders.some(f => f.name === name));
-  folders.push(...missing.map(name => ({name, missing:true})));
+  const current = (ML.displayFolders || []).map(n => n.toUpperCase() === 'INBOX' ? '收件箱' : mlFolderLabel(n)).join('\n');
   dialog.innerHTML = `
     <form>
       <h2 id="ml-folder-settings-title">显示文件夹</h2>
-      <p>可多选；保存后只显示名单内的文件夹。不会移动或删除邮件。设置按邮箱账号保存。</p>
+      <p>手工输入文件夹名称，一行一个。服务器目录带 INBOX 前缀时自动补齐；也可输入完整路径。未指定时不显示内容，不会移动或删除邮件。</p>
       ${ML.folderError ? `<p class="ml-hint" role="status">${mlEsc(ML.folderError)}</p>` : ""}
-      <div class="ml-folder-settings-list">${folders.map(f => `
-        <label><input type="checkbox" value="${mlEsc(f.name)}" ${mlIsFolderVisible(f.name) ? "checked" : ""}>
-        <span>${f.name.toUpperCase() === 'INBOX' ? '收件箱' : mlEsc(mlFolderLabel(f.name))}${f.missing ? '（暂不可用）' : ''}</span>
-        <small>${Number.isInteger(f.count) ? f.count + ' 封' : ''}</small></label>`).join("")}</div>
+      <label class="ml-folder-settings-input" for="ml-folder-names"><span>要显示的文件夹</span>
+        <textarea id="ml-folder-names" rows="7" placeholder="邮件同步测试&#10;111/邮件同步测试&#10;收件箱">${mlEsc(current)}</textarea></label>
       <p role="status" data-setting-result></p>
       <div class="ml-folder-settings-actions">
-        <button type="button" class="ml-btn" data-all>全选</button>
         <button type="button" class="ml-btn" data-clear>清空</button>
-        <button type="button" class="ml-btn" data-reset>恢复显示全部</button>
+        <button type="button" class="ml-btn" data-reset>填入全部文件夹</button>
         <button type="button" class="ml-btn" data-cancel>取消</button>
         <button type="submit" class="ml-btn primary">保存</button>
       </div>
     </form>`;
-  const fields = [...dialog.querySelectorAll('input[type=checkbox]')];
-  dialog.querySelector('[data-all]').onclick = () => { fields.forEach(f => f.checked = true); };
-  dialog.querySelector('[data-clear]').onclick = () => { fields.forEach(f => f.checked = false); };
-  dialog.querySelector('[data-reset]').onclick = () => { fields.forEach(f => f.checked = true); };
+  const input = dialog.querySelector('textarea');
+  const out = dialog.querySelector('[data-setting-result]');
+  const preview = () => {
+    const result = mlResolveFolderNames(input.value);
+    out.textContent = result.errors.length ? result.errors.join(' ') :
+      result.names.length ? '将显示：' + result.names.map(mlFolderLabel).join('；') : '未指定文件夹，保存后不显示内容。';
+    return result;
+  };
+  input.oninput = preview;
+  dialog.querySelector('[data-clear]').onclick = () => { input.value = ''; preview(); };
+  dialog.querySelector('[data-reset]').onclick = () => { input.value = folders.map(f => f.name.toUpperCase() === 'INBOX' ? '收件箱' : mlFolderLabel(f.name)).join('\n'); preview(); };
   dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
+  preview();
   dialog.querySelector('form').onsubmit = async e => {
     e.preventDefault();
     const run = dialog.querySelector('[type=submit]');
     if (run.disabled || account !== ML.active || demo !== ML.demo) return;
-    const names = fields.filter(f => f.checked).map(f => f.value);
-    const out = dialog.querySelector('[data-setting-result]');
+    const result = preview();
+    if (result.errors.length) return;
+    const names = result.names;
     run.disabled = true;
     try {
       let r;
