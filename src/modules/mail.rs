@@ -550,6 +550,7 @@ fn fetch_envelopes(s: &mut ImapSess, set: &str) -> Result<Vec<Value>, String> {
 
 /// 分页取信。`offset` / `limit` 按 UID 倒序（最新在前）；
 /// `group` 为 Some 时，只保留符合分组条件的邮件。
+/// `exclude` 中的分组用于收件箱视图：命中其中任意一个分组的邮件不再出现在收件箱。
 /// 返回 `{ items, total, offset, has_more }`；分组没扫完时 total 为 null。
 fn imap_list(
     acc: &Account,
@@ -559,6 +560,7 @@ fn imap_list(
     offset: usize,
     limit: usize,
     group: Option<&MailGroup>,
+    exclude: &[MailGroup],
 ) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
     s.select(folder)
@@ -584,6 +586,49 @@ fn imap_list(
 
     // 普通文件夹：按 UID 倒序直接切片
     let Some(group) = group else {
+        if folder == "INBOX" && !exclude.is_empty() {
+            // 收件箱：命中任意分组规则的邮件归入对应分组，不再留在收件箱
+            const CHUNK: usize = 100;
+            let mut items: Vec<Value> = Vec::new();
+            let mut kept_seen = 0usize;
+            let mut has_more = false;
+            let mut scanned_all = true;
+            let mut idx = 0usize;
+            'outer: while idx < uids.len() {
+                let end = (idx + CHUNK).min(uids.len());
+                let set = uids[idx..end]
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut chunk_items = fetch_envelopes(&mut s, &set)?;
+                chunk_items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
+                for it in chunk_items {
+                    let from = it["from"].as_str().unwrap_or("");
+                    if exclude.iter().any(|g| g.matches_from(from)) {
+                        continue;
+                    }
+                    if kept_seen >= offset {
+                        if items.len() < limit {
+                            items.push(it);
+                        } else {
+                            has_more = true;
+                            scanned_all = false;
+                            break 'outer;
+                        }
+                    }
+                    kept_seen += 1;
+                }
+                idx = end;
+            }
+            let _ = s.logout();
+            return Ok(json!({
+                "items": items,
+                "total": if scanned_all { json!(kept_seen) } else { Value::Null },
+                "offset": offset,
+                "has_more": has_more,
+            }));
+        }
         let start = offset.min(uids.len());
         let end = (start + limit).min(uids.len());
         let mut items: Vec<Value> = Vec::new();
@@ -1186,18 +1231,22 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
 
     // 分组：按发件人和邮箱后缀规则过滤收件箱，服务端分页
     let group_id = q.group.unwrap_or_default().trim().to_string();
+    // 当前账号下的全部分组：收件箱视图用它排除已归类的邮件
+    let all_groups: Vec<MailGroup> = load_groups()
+        .groups
+        .into_iter()
+        .filter(|x| x.account.is_empty() || x.account == acc.id)
+        .collect();
     if !group_id.is_empty() {
-        let gs = load_groups();
-        let Some(grp) = gs
-            .groups
+        let Some(grp) = all_groups
             .into_iter()
-            .find(|x| x.id == group_id && (x.account.is_empty() || x.account == acc.id))
+            .find(|x| x.id == group_id)
         else {
             return ApiResponse::fail("分组不存在，可能已被删除");
         };
         let pwd = acc.password.clone();
         let r = tokio::task::spawn_blocking(move || {
-            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&grp))?;
+            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&grp), &[])?;
             v["group"] = json!(grp.name);
             Ok::<Value, String>(v)
         })
@@ -1216,7 +1265,7 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         .unwrap_or_else(|| "INBOX".to_string());
     let pwd = acc.password.clone();
     let r = tokio::task::spawn_blocking(move || {
-        imap_list(&acc, &pwd, &folder, &query, offset, limit, None)
+        imap_list(&acc, &pwd, &folder, &query, offset, limit, None, &all_groups)
     })
     .await
     .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));

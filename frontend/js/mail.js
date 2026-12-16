@@ -79,8 +79,13 @@ function mlDemoList(page) {
   const keyword = ML.q.toLowerCase();
   const folder = ML.folder === "Sent" ? ML.demo.sent : ML.demo.inbox;
   const group = ML.groups.find((g) => g.id === ML.group);
-  const items = folder.filter((mail) => (!ML.group || (group && mlDemoMatches(group, mail.from))) &&
-    (!keyword || [mail.subject, mail.from, mail.text].some((v) => v.toLowerCase().includes(keyword))));
+  const items = folder.filter((mail) => {
+    if (keyword && ![mail.subject, mail.from, mail.text].some((v) => v.toLowerCase().includes(keyword))) return false;
+    // 选中分组：只保留该组匹配的邮件；收件箱：已归入任意分组的邮件不再出现
+    if (ML.group) return group && mlDemoMatches(group, mail.from);
+    if (folder === ML.demo.inbox) return !ML.groups.some((g) => mlDemoMatches(g, mail.from));
+    return true;
+  });
   return { success: true, data: { items: items.slice((page - 1) * ML.pageSize, page * ML.pageSize),
     total: items.length, has_more: page * ML.pageSize < items.length } };
 }
