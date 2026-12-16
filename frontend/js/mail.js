@@ -10,10 +10,12 @@ const ML = {
   group: "",      // 选中的邮件分组 id；空 = 按文件夹看
   groups: [],
   items: [],
-  total: null,    // 总封数；分组没扫完时是 null（表示还有更多）
+  total: null,    // 分组没扫完时，服务端可能还不知道总数
   hasMore: false,
-  loadingMore: false,
+  loading: false,
   loadSeq: 0,     // 切换文件夹 / 搜索后让旧请求的响应作废
+  readSeq: 0,
+  page: 1,
   pageSize: 40,
   uid: 0,
   q: "",
@@ -287,8 +289,7 @@ function mlTabsHtml() {
     <span class="ml-tab ${!ML.group && ML.folder === "Sent" ? "on" : ""}" data-folder="Sent" onclick="mlPickFolder('Sent')">已发送</span>
     ${ML.groups.length ? '<span class="ml-tab-sep"></span>' : ""}
     ${grp}
-    <span class="ml-tab-add" onclick="mlGroupMgr()" title="按发件人邮箱后缀把邮件分到不同分组">${ML.groups.length ? "＋分组" : "＋ 新建分组"}</span>
-    <span class="ml-count" id="ml-count"></span>`;
+    <span class="ml-tab-add" onclick="mlGroupMgr()" title="按发件人邮箱后缀把邮件分到不同分组">${ML.groups.length ? "＋分组" : "＋ 新建分组"}</span>`;
 }
 
 function mlRepaintTabs() {
@@ -312,7 +313,12 @@ function mlShell() {
   <div class="ml-main">
     <div class="ml-list-wrap">
       <div class="ml-tabs" id="ml-tabs">${mlTabsHtml()}</div>
-      <div class="ml-list" id="ml-list" onscroll="mlOnScroll()"></div>
+      <div class="ml-list" id="ml-list"></div>
+      <nav class="ml-pager" aria-label="邮件分页">
+        <button type="button" class="ml-btn" id="ml-prev" onclick="mlTurnPage(-1)" disabled>上一页</button>
+        <span class="ml-page-label" id="ml-page-label" role="status">第 1 页</span>
+        <button type="button" class="ml-btn" id="ml-next" onclick="mlTurnPage(1)" disabled>下一页</button>
+      </nav>
     </div>
     <div class="ml-view" id="ml-view"></div>
   </div>`;
@@ -320,6 +326,7 @@ function mlShell() {
 }
 
 function mlViewEmpty() {
+  ++ML.readSeq;
   const v = document.getElementById("ml-view");
   if (!v) return;
   v.innerHTML = `<div class="ml-view-empty">左边选一封信看正文，<br>或者点右上角「写信」。</div>`;
@@ -368,91 +375,61 @@ function mlListUrl(offset) {
   );
 }
 
-async function mlLoad() {
+async function mlLoad(page) {
+  const list = document.getElementById("ml-list");
+  if (!list) return;
   const seq = ++ML.loadSeq;
-  ML.loadingMore = false;
-  ML.hasMore = false;
-  const list = document.getElementById("ml-list");
-  const count = document.getElementById("ml-count");
-  if (list) list.innerHTML = '<div class="ml-empty">正在收取…</div>';
-  if (count) count.textContent = "";
+  if (page === undefined) {
+    page = 1;
+    ML.page = 1;
+    ML.total = null;
+    ML.hasMore = false;
+    ML.items = [];
+    list.innerHTML = '<div class="ml-empty">正在收取…</div>';
+  }
+  ML.loading = true;
+  list.setAttribute("aria-busy", "true");
+  mlPaintPager();
 
-  let r = null;
+  let r;
   try {
-    r = await apiGet(mlListUrl(0));
+    r = await apiGet(mlListUrl((page - 1) * ML.pageSize));
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
-  if (seq !== ML.loadSeq) return; // 期间切换了文件夹 / 重新搜索，丢弃旧响应
-  if (!r.success) {
-    if (list) list.innerHTML = `<div class="ml-empty">${mlEsc(r.message || "收取失败")}</div>`;
+  if (seq !== ML.loadSeq || !list.isConnected) return;
+  ML.loading = false;
+  list.removeAttribute("aria-busy");
+  if (!r || !r.success) {
+    const message = r?.message || "收取失败";
+    if (ML.items.length) {
+      toast(message);
+    } else {
+      list.innerHTML = `<div class="ml-empty">${mlEsc(message)} <button type="button" class="ml-btn" onclick="mlLoad()">重试</button></div>`;
+    }
+    mlPaintPager();
     return;
   }
   const data = r.data || {};
+  if (page > 1 && !data.items?.length && !data.has_more) {
+    // 邮件可能已在服务器上被移除，重新从首页读取。
+    return mlLoad();
+  }
+  ML.page = page;
   ML.items = data.items || [];
-  ML.total = data.total === null || data.total === undefined ? null : data.total;
+  ML.total = data.total ?? null;
   ML.hasMore = !!data.has_more;
+  if (ML.uid && !ML.items.some((it) => it.uid === ML.uid)) {
+    ML.uid = 0;
+    if (ML.view === "read") mlViewEmpty();
+  }
   mlRenderList();
-  mlCheckFill();
+  list.scrollTop = 0;
 }
 
-async function mlLoadMore() {
-  if (ML.loadingMore || !ML.hasMore) return;
-  const seq = ML.loadSeq;
-  ML.loadingMore = true;
-  mlPaintFoot();
-  let r = null;
-  try {
-    r = await apiGet(mlListUrl(ML.items.length));
-  } catch (e) {
-    r = { success: false, message: "连不上本地服务：" + e.message };
-  }
-  if (seq !== ML.loadSeq) return;
-  ML.loadingMore = false;
-  if (!r.success) {
-    mlPaintFoot(r.message || "加载更多失败");
-    return;
-  }
-  const data = r.data || {};
-  const more = data.items || [];
-  const seen = new Set(ML.items.map((x) => x.uid));
-  const add = more.filter((x) => !seen.has(x.uid));
-  if (data.total !== null && data.total !== undefined) ML.total = data.total;
-  ML.hasMore = !!data.has_more;
-  if (!add.length && ML.hasMore) {
-    // 极端情况：服务端返回的都被去重了，继续再拉一页
-    mlPaintFoot();
-    mlLoadMore();
-    return;
-  }
-  ML.items = ML.items.concat(add);
-  const list = document.getElementById("ml-list");
-  const foot = document.getElementById("ml-foot");
-  if (list && foot) {
-    foot.insertAdjacentHTML("beforebegin", add.map(mlItemHtml).join(""));
-  } else {
-    mlRenderList();
-    return;
-  }
-  mlPaintCount();
-  mlPaintFoot();
-  mlCheckFill();
-}
-
-// 首屏没撑满列表区域（比如一页只有几封）时，自动继续加载
-function mlCheckFill() {
-  const list = document.getElementById("ml-list");
-  if (!list || !ML.hasMore || ML.loadingMore) return;
-  if (list.scrollHeight <= list.clientHeight + 4) mlLoadMore();
-}
-
-// 滚到接近底部自动加载下一页
-function mlOnScroll() {
-  const list = document.getElementById("ml-list");
-  if (!list || !ML.hasMore || ML.loadingMore) return;
-  if (list.scrollTop + list.clientHeight >= list.scrollHeight - 120) {
-    mlLoadMore();
-  }
+function mlTurnPage(step) {
+  if (ML.loading || (step === -1 && ML.page === 1) || (step === 1 && !ML.hasMore)) return;
+  return mlLoad(ML.page + step);
 }
 
 function mlItemHtml(it) {
@@ -467,54 +444,21 @@ function mlItemHtml(it) {
     </div>`;
 }
 
-function mlFootHtml(err) {
-  if (ML.loadingMore) {
-    return '<div class="ml-list-foot" id="ml-foot">正在加载更多…</div>';
-  }
-  if (err) {
-    return `<div class="ml-list-foot err" id="ml-foot" onclick="mlLoadMore()">${mlEsc(err)}，点此重试</div>`;
-  }
-  if (ML.hasMore) {
-    return '<div class="ml-list-foot" id="ml-foot">下滑加载更多</div>';
-  }
-  return ML.items.length ? '<div class="ml-list-foot" id="ml-foot">没有更多了</div>' : "";
-}
-
-function mlPaintFoot(err) {
-  const foot = document.getElementById("ml-foot");
-  if (!foot) return;
-  const tmp = document.createElement("div");
-  tmp.innerHTML = mlFootHtml(err);
-  const next = tmp.firstElementChild;
-  if (next) foot.replaceWith(next);
-}
-
-function mlPaintCount() {
-  const count = document.getElementById("ml-count");
-  if (!count) return;
-  const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
-  const n = ML.items.length;
-  const known = ML.total !== null && ML.total !== undefined;
-  const allLoaded = known && n >= ML.total;
-  if (ML.q) {
-    count.textContent = known ? `${ML.total} 封命中` : `${n} 封命中`;
-  } else if (grp) {
-    if (!known) count.textContent = `「${grp.name}」已显示 ${n} 封`;
-    else if (allLoaded) count.textContent = `「${grp.name}」${ML.total} 封`;
-    else count.textContent = `「${grp.name}」${ML.total} 封，已显示 ${n} 封`;
-  } else if (!known) {
-    count.textContent = `已显示 ${n} 封`;
-  } else if (allLoaded) {
-    count.textContent = `${ML.total} 封`;
-  } else {
-    count.textContent = `${ML.total} 封，已显示 ${n} 封`;
-  }
+function mlPaintPager() {
+  const label = document.getElementById("ml-page-label");
+  if (!label) return;
+  document.getElementById("ml-prev").disabled = ML.loading || ML.page === 1;
+  document.getElementById("ml-next").disabled = ML.loading || !ML.hasMore;
+  const pages = ML.total == null ? null : Math.max(1, Math.ceil(ML.total / ML.pageSize));
+  label.textContent = ML.loading ? "正在收取…" : pages == null
+    ? `第 ${ML.page} 页 · 本页 ${ML.items.length} 封`
+    : `${ML.page} / ${pages} 页 · 共 ${ML.total} 封`;
 }
 
 function mlRenderList() {
   const list = document.getElementById("ml-list");
   if (!list) return;
-  mlPaintCount();
+  mlPaintPager();
   const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
   if (!ML.items.length) {
     list.innerHTML = `<div class="ml-empty">${
@@ -526,7 +470,7 @@ function mlRenderList() {
     }</div>`;
     return;
   }
-  list.innerHTML = ML.items.map(mlItemHtml).join("") + mlFootHtml();
+  list.innerHTML = ML.items.map(mlItemHtml).join("");
 }
 
 // 只更新选中 / 未读状态，不重建整个列表（翻页后保持滚动位置）
@@ -553,6 +497,7 @@ function mlShortFrom(from) {
 }
 
 async function mlOpen(uid) {
+  const seq = ++ML.readSeq;
   ML.uid = uid;
   ML.view = "read";
   mlSyncItemState();
@@ -566,8 +511,9 @@ async function mlOpen(uid) {
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
-  if (!r.success) {
-    if (v) v.innerHTML = `<div class="ml-view-empty">${mlEsc(r.message || "打开失败")}</div>`;
+  if (seq !== ML.readSeq || !v?.isConnected || ML.view !== "read") return;
+  if (!r || !r.success) {
+    v.innerHTML = `<div class="ml-view-empty">${mlEsc(r?.message || "打开失败")}</div>`;
     return;
   }
   const it = ML.items.find((x) => x.uid === uid);

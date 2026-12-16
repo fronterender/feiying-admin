@@ -3,6 +3,7 @@
    ========================================================= */
 
 .content.ml-mode {
+  min-height: 0;
   padding: 0;
   overflow: hidden;
   display: flex;
@@ -386,6 +387,9 @@
   flex: 1;
   min-height: 0;
   display: flex;
+  overflow: hidden;
+  margin-bottom: clamp(12px, 2.5vh, 24px);
+  border-bottom: 1px solid var(--line);
 }
 
 /* 列表 */
@@ -431,17 +435,36 @@
   font-weight: 500;
 }
 
-.ml-count {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
 .ml-list {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.ml-pager {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 46px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  background: #fff;
+}
+
+.ml-pager .ml-btn {
+  height: 28px;
+  padding: 0 9px;
+}
+
+.ml-page-label {
+  color: var(--sub);
+  font-size: 11.5px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .ml-item {
@@ -516,17 +539,20 @@
   line-height: 1.8;
 }
 
-.ml-list-foot {
-  padding: 12px 14px 16px;
-  text-align: center;
-  color: var(--muted);
-  font-size: 11.5px;
-  user-select: none;
+/* 较窄的工作区也给阅读栏保留空间。 */
+@media (max-width: 900px) {
+  .ml-list-wrap { width: min(356px, 46%); }
+  .ml-pager { flex-wrap: wrap; row-gap: 4px; }
+  .ml-page-label { order: -1; width: 100%; }
+  .ml-search { min-width: 0; }
+  .ml-bar .ml-gap { flex: 0; }
 }
 
-.ml-list-foot.err {
-  color: #d9534f;
-  cursor: pointer;
+@media (max-width: 720px) {
+  .ml-bar { height: auto; flex-wrap: wrap; padding-block: 8px; }
+  .ml-search { order: -1; flex: 1 0 100%; max-width: none; }
+  .ml-acc { flex: 1; min-width: 0; }
+  .ml-bar .ml-gap { display: none; }
 }
 
 /* 阅读区 */
