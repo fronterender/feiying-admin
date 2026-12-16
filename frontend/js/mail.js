@@ -26,7 +26,7 @@ const ML = {
 
 // The preview uses only in-memory fixtures. Never fall back to the mail API in this mode.
 function mlDemoData() {
-  const group = { id: "demo-shipping", name: "演示发货组", rules: ["shipping.example.test"] };
+  const group = { id: "demo-shipping", name: "我的分组", rules: ["shipping.example.test"] };
   const examples = [
     ["设备序列号清单（演示）", "序列号明细.xlsx", "sn", ["产品", "SN 码"], [["演示设备 A", "00001234"], ["演示设备 B", "00001235"]]],
     ["发货明细（演示）", "发货明细.xlsx", "shipping", ["产品", "数量", "目的地"], [["演示设备 A", "2", "苏州"]]],
@@ -41,7 +41,7 @@ function mlDemoData() {
       from: example ? "演示物流组 <orders@shipping.example.test>" : "演示项目组 <team@example.test>",
       to: "演示收件箱 <preview@example.test>",
       date, time: date.slice(5), seen: i % 3 === 2,
-      text: example ? "这是模拟的发货邮件。你可以在「数据收集」里选择演示发货组，查看附件的汇总效果。" : "这是一封示例邮件，仅用于体验收件和阅读界面，不包含真实业务数据。",
+      text: example ? `这是模拟的发货邮件。你可以在「数据收集」里选择「${group.name}」，查看附件的汇总效果。` : "这是一封示例邮件，仅用于体验收件和阅读界面，不包含真实业务数据。",
       attachments: example ? [{ name: example[1], size: 4096 }] : [],
       group: example ? group.id : "",
     };
