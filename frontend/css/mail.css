@@ -516,6 +516,19 @@
   line-height: 1.8;
 }
 
+.ml-list-foot {
+  padding: 12px 14px 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.ml-list-foot.err {
+  color: #d9534f;
+  cursor: pointer;
+}
+
 /* 阅读区 */
 
 .ml-view {

@@ -412,40 +412,11 @@ fn addr_text(name: Option<&[u8]>, mailbox: Option<&[u8]>, host: Option<&[u8]>) -
     }
 }
 
-fn imap_list(
-    acc: &Account,
-    pwd: &str,
-    folder: &str,
-    query: &str,
-    limit: usize,
-) -> Result<Value, String> {
-    let mut s = imap_session(acc, pwd)?;
-    let mbox = s
-        .select(folder)
-        .map_err(|e| format!("打开文件夹 {folder} 失败：{e}"))?;
-    let mut uids: Vec<u32> = s
-        .uid_search(query)
-        .map_err(|e| format!("搜索失败：{e}"))?
-        .into_iter()
-        .collect();
-    uids.sort_unstable_by(|a, b| b.cmp(a));
-    uids.truncate(limit);
-
-    let total = mbox.exists;
-    if uids.is_empty() {
-        let _ = s.logout();
-        return Ok(json!({ "items": [], "total": total }));
-    }
-
-    let set = uids
-        .iter()
-        .map(|u| u.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
+/// 按 UID 集合取信封信息（主题 / 发件人 / 收件人 / 时间 / 已读 / 大小）
+fn fetch_envelopes(s: &mut ImapSess, set: &str) -> Result<Vec<Value>, String> {
     let fetched = s
-        .uid_fetch(&set, "(ENVELOPE FLAGS RFC822.SIZE)")
+        .uid_fetch(set, "(ENVELOPE FLAGS RFC822.SIZE)")
         .map_err(|e| format!("取信件信息失败：{e}"))?;
-
     let mut items: Vec<Value> = Vec::new();
     for f in fetched.iter() {
         let uid = match f.uid {
@@ -490,8 +461,108 @@ fn imap_list(
             "size": f.size.unwrap_or(0),
         }));
     }
+    Ok(items)
+}
+
+/// 分页取信。`offset` / `limit` 按 UID 倒序（最新在前）；
+/// `rules` 为 Some 时，只保留发件人地址命中邮箱后缀规则的邮件（用于分组）。
+/// 返回 `{ items, total, offset, has_more }`；分组没扫完时 total 为 null。
+fn imap_list(
+    acc: &Account,
+    pwd: &str,
+    folder: &str,
+    query: &str,
+    offset: usize,
+    limit: usize,
+    rules: Option<&[String]>,
+) -> Result<Value, String> {
+    let mut s = imap_session(acc, pwd)?;
+    s.select(folder)
+        .map_err(|e| format!("打开文件夹 {folder} 失败：{e}"))?;
+    let mut uids: Vec<u32> = s
+        .uid_search(query)
+        .map_err(|e| format!("搜索失败：{e}"))?
+        .into_iter()
+        .collect();
+    uids.sort_unstable_by(|a, b| b.cmp(a));
+    let total_all = uids.len();
+    let limit = limit.max(1);
+
+    if uids.is_empty() {
+        let _ = s.logout();
+        return Ok(json!({
+            "items": [],
+            "total": if rules.is_some() { Value::Null } else { json!(0) },
+            "offset": offset,
+            "has_more": false,
+        }));
+    }
+
+    // 普通文件夹：按 UID 倒序直接切片
+    if rules.is_none() {
+        let start = offset.min(uids.len());
+        let end = (start + limit).min(uids.len());
+        let mut items: Vec<Value> = Vec::new();
+        if start < end {
+            let set = uids[start..end]
+                .iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            items = fetch_envelopes(&mut s, &set)?;
+            items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
+        }
+        let _ = s.logout();
+        return Ok(json!({
+            "items": items,
+            "total": total_all,
+            "offset": start,
+            "has_more": end < total_all,
+        }));
+    }
+
+    // 分组：分块取信封，按发件人后缀过滤后分页；拿到多一封匹配就停，不用扫完全部
+    let rules = rules.unwrap();
+    const CHUNK: usize = 100;
+    let mut items: Vec<Value> = Vec::new();
+    let mut matched_seen = 0usize;
+    let mut has_more = false;
+    let mut scanned_all = true;
+    let mut idx = 0usize;
+    'outer: while idx < uids.len() {
+        let end = (idx + CHUNK).min(uids.len());
+        let set = uids[idx..end]
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut chunk_items = fetch_envelopes(&mut s, &set)?;
+        chunk_items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
+        for it in chunk_items {
+            let from = it["from"].as_str().unwrap_or("");
+            if !from_matches(from, rules) {
+                continue;
+            }
+            if matched_seen >= offset {
+                if items.len() < limit {
+                    items.push(it);
+                } else {
+                    has_more = true;
+                    scanned_all = false;
+                    break 'outer;
+                }
+            }
+            matched_seen += 1;
+        }
+        idx = end;
+    }
     let _ = s.logout();
-    Ok(json!({ "items": items, "total": total }))
+    Ok(json!({
+        "items": items,
+        "total": if scanned_all { json!(matched_seen) } else { Value::Null },
+        "offset": offset,
+        "has_more": has_more,
+    }))
 }
 
 /// 把 IMAP 的 `Mon, 15 Dec 2026 16:35:00 +0800` 削成 `12-15 16:35`。
@@ -996,6 +1067,9 @@ pub struct ListQ {
     q: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    /// 分页起点（按 UID 倒序，最新在前）；滚动加载更多时传已加载的条数
+    #[serde(default)]
+    offset: Option<usize>,
     /// 选中邮件分组时传分组 id，按分组规则筛收件箱
     #[serde(default)]
     group: Option<String>,
@@ -1008,7 +1082,8 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
     if acc.password.is_empty() {
         return ApiResponse::fail("密码没保存，请重新登录");
     }
-    let limit = q.limit.unwrap_or(30).clamp(1, 200);
+    let limit = q.limit.unwrap_or(40).clamp(1, 200);
+    let offset = q.offset.unwrap_or(0);
     let kw = q.q.unwrap_or_default().trim().to_string();
     let query = if kw.is_empty() {
         "ALL".to_string()
@@ -1016,7 +1091,7 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         format!("TEXT \"{}\"", kw.replace('"', " "))
     };
 
-    // 分组：先取收件箱最近一批信封，再按发件人邮箱后缀过滤
+    // 分组：按发件人邮箱后缀过滤收件箱，服务端分页
     let group_id = q.group.unwrap_or_default().trim().to_string();
     if !group_id.is_empty() {
         let gs = load_groups();
@@ -1031,21 +1106,9 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         let rules = grp.rules.clone();
         let gname = grp.name.clone();
         let r = tokio::task::spawn_blocking(move || {
-            const SCAN: usize = 300;
-            let v = imap_list(&acc, &pwd, "INBOX", &query, SCAN)?;
-            let all = v["items"].as_array().cloned().unwrap_or_default();
-            let mut matched: Vec<Value> = all
-                .into_iter()
-                .filter(|it| from_matches(it["from"].as_str().unwrap_or(""), &rules))
-                .collect();
-            let total = matched.len();
-            matched.truncate(limit);
-            Ok::<Value, String>(json!({
-                "items": matched,
-                "total": total,
-                "group": gname,
-                "scanned": SCAN,
-            }))
+            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&rules))?;
+            v["group"] = json!(gname);
+            Ok::<Value, String>(v)
         })
         .await
         .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
@@ -1061,9 +1124,11 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         .filter(|f| !f.is_empty())
         .unwrap_or_else(|| "INBOX".to_string());
     let pwd = acc.password.clone();
-    let r = tokio::task::spawn_blocking(move || imap_list(&acc, &pwd, &folder, &query, limit))
-        .await
-        .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
+    let r = tokio::task::spawn_blocking(move || {
+        imap_list(&acc, &pwd, &folder, &query, offset, limit, None)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
     match r {
         Ok(v) => ApiResponse::ok(v),
         Err(e) => ApiResponse::fail(e),

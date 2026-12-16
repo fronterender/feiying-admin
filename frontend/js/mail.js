@@ -10,7 +10,11 @@ const ML = {
   group: "",      // 选中的邮件分组 id；空 = 按文件夹看
   groups: [],
   items: [],
-  total: 0,
+  total: null,    // 总封数；分组没扫完时是 null（表示还有更多）
+  hasMore: false,
+  loadingMore: false,
+  loadSeq: 0,     // 切换文件夹 / 搜索后让旧请求的响应作废
+  pageSize: 40,
   uid: 0,
   q: "",
   view: "none",   // none | read | compose
@@ -308,7 +312,7 @@ function mlShell() {
   <div class="ml-main">
     <div class="ml-list-wrap">
       <div class="ml-tabs" id="ml-tabs">${mlTabsHtml()}</div>
-      <div class="ml-list" id="ml-list"></div>
+      <div class="ml-list" id="ml-list" onscroll="mlOnScroll()"></div>
     </div>
     <div class="ml-view" id="ml-view"></div>
   </div>`;
@@ -352,50 +356,166 @@ function mlSearch() {
   mlLoad();
 }
 
+function mlListUrl(offset) {
+  const base = ML.group
+    ? "/api/modules/mail/list?group=" + encodeURIComponent(ML.group)
+    : "/api/modules/mail/list?folder=" + encodeURIComponent(ML.folder);
+  return (
+    base +
+    "&offset=" + offset +
+    "&limit=" + ML.pageSize +
+    "&q=" + encodeURIComponent(ML.q)
+  );
+}
+
 async function mlLoad() {
+  const seq = ++ML.loadSeq;
+  ML.loadingMore = false;
+  ML.hasMore = false;
   const list = document.getElementById("ml-list");
   const count = document.getElementById("ml-count");
   if (list) list.innerHTML = '<div class="ml-empty">正在收取…</div>';
   if (count) count.textContent = "";
 
-  const url = ML.group
-    ? "/api/modules/mail/list?group=" +
-      encodeURIComponent(ML.group) +
-      "&limit=40&q=" +
-      encodeURIComponent(ML.q)
-    : "/api/modules/mail/list?folder=" +
-      encodeURIComponent(ML.folder) +
-      "&limit=40&q=" +
-      encodeURIComponent(ML.q);
   let r = null;
   try {
-    r = await apiGet(url);
+    r = await apiGet(mlListUrl(0));
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
+  if (seq !== ML.loadSeq) return; // 期间切换了文件夹 / 重新搜索，丢弃旧响应
   if (!r.success) {
     if (list) list.innerHTML = `<div class="ml-empty">${mlEsc(r.message || "收取失败")}</div>`;
     return;
   }
-  ML.items = (r.data && r.data.items) || [];
-  ML.total = (r.data && r.data.total) || 0;
+  const data = r.data || {};
+  ML.items = data.items || [];
+  ML.total = data.total === null || data.total === undefined ? null : data.total;
+  ML.hasMore = !!data.has_more;
   mlRenderList();
+  mlCheckFill();
+}
+
+async function mlLoadMore() {
+  if (ML.loadingMore || !ML.hasMore) return;
+  const seq = ML.loadSeq;
+  ML.loadingMore = true;
+  mlPaintFoot();
+  let r = null;
+  try {
+    r = await apiGet(mlListUrl(ML.items.length));
+  } catch (e) {
+    r = { success: false, message: "连不上本地服务：" + e.message };
+  }
+  if (seq !== ML.loadSeq) return;
+  ML.loadingMore = false;
+  if (!r.success) {
+    mlPaintFoot(r.message || "加载更多失败");
+    return;
+  }
+  const data = r.data || {};
+  const more = data.items || [];
+  const seen = new Set(ML.items.map((x) => x.uid));
+  const add = more.filter((x) => !seen.has(x.uid));
+  if (data.total !== null && data.total !== undefined) ML.total = data.total;
+  ML.hasMore = !!data.has_more;
+  if (!add.length && ML.hasMore) {
+    // 极端情况：服务端返回的都被去重了，继续再拉一页
+    mlPaintFoot();
+    mlLoadMore();
+    return;
+  }
+  ML.items = ML.items.concat(add);
+  const list = document.getElementById("ml-list");
+  const foot = document.getElementById("ml-foot");
+  if (list && foot) {
+    foot.insertAdjacentHTML("beforebegin", add.map(mlItemHtml).join(""));
+  } else {
+    mlRenderList();
+    return;
+  }
+  mlPaintCount();
+  mlPaintFoot();
+  mlCheckFill();
+}
+
+// 首屏没撑满列表区域（比如一页只有几封）时，自动继续加载
+function mlCheckFill() {
+  const list = document.getElementById("ml-list");
+  if (!list || !ML.hasMore || ML.loadingMore) return;
+  if (list.scrollHeight <= list.clientHeight + 4) mlLoadMore();
+}
+
+// 滚到接近底部自动加载下一页
+function mlOnScroll() {
+  const list = document.getElementById("ml-list");
+  if (!list || !ML.hasMore || ML.loadingMore) return;
+  if (list.scrollTop + list.clientHeight >= list.scrollHeight - 120) {
+    mlLoadMore();
+  }
+}
+
+function mlItemHtml(it) {
+  return `
+    <div class="ml-item ${it.seen ? "" : "unread"} ${it.uid === ML.uid ? "on" : ""}" data-uid="${it.uid}" onclick="mlOpen(${it.uid})">
+      ${it.seen ? "" : '<i class="ml-dot"></i>'}
+      <div class="ml-item-hd">
+        <span class="ml-item-from">${mlEsc(mlShortFrom(it.from))}</span>
+        <span class="ml-item-time">${mlEsc(it.time || "")}</span>
+      </div>
+      <div class="ml-item-sub">${mlEsc(it.subject || "（无主题）")}</div>
+    </div>`;
+}
+
+function mlFootHtml(err) {
+  if (ML.loadingMore) {
+    return '<div class="ml-list-foot" id="ml-foot">正在加载更多…</div>';
+  }
+  if (err) {
+    return `<div class="ml-list-foot err" id="ml-foot" onclick="mlLoadMore()">${mlEsc(err)}，点此重试</div>`;
+  }
+  if (ML.hasMore) {
+    return '<div class="ml-list-foot" id="ml-foot">下滑加载更多</div>';
+  }
+  return ML.items.length ? '<div class="ml-list-foot" id="ml-foot">没有更多了</div>' : "";
+}
+
+function mlPaintFoot(err) {
+  const foot = document.getElementById("ml-foot");
+  if (!foot) return;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = mlFootHtml(err);
+  const next = tmp.firstElementChild;
+  if (next) foot.replaceWith(next);
+}
+
+function mlPaintCount() {
+  const count = document.getElementById("ml-count");
+  if (!count) return;
+  const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
+  const n = ML.items.length;
+  const known = ML.total !== null && ML.total !== undefined;
+  const allLoaded = known && n >= ML.total;
+  if (ML.q) {
+    count.textContent = known ? `${ML.total} 封命中` : `${n} 封命中`;
+  } else if (grp) {
+    if (!known) count.textContent = `「${grp.name}」已显示 ${n} 封`;
+    else if (allLoaded) count.textContent = `「${grp.name}」${ML.total} 封`;
+    else count.textContent = `「${grp.name}」${ML.total} 封，已显示 ${n} 封`;
+  } else if (!known) {
+    count.textContent = `已显示 ${n} 封`;
+  } else if (allLoaded) {
+    count.textContent = `${ML.total} 封`;
+  } else {
+    count.textContent = `${ML.total} 封，已显示 ${n} 封`;
+  }
 }
 
 function mlRenderList() {
   const list = document.getElementById("ml-list");
-  const count = document.getElementById("ml-count");
   if (!list) return;
+  mlPaintCount();
   const grp = ML.group ? ML.groups.find((g) => g.id === ML.group) : null;
-  if (count) {
-    if (ML.q) {
-      count.textContent = `${ML.items.length} 封命中`;
-    } else if (grp) {
-      count.textContent = `「${grp.name}」${ML.total} 封，显示最近 ${ML.items.length} 封`;
-    } else {
-      count.textContent = ML.total ? `${ML.total} 封，显示最近 ${ML.items.length} 封` : "";
-    }
-  }
   if (!ML.items.length) {
     list.innerHTML = `<div class="ml-empty">${
       ML.q
@@ -406,19 +526,22 @@ function mlRenderList() {
     }</div>`;
     return;
   }
-  list.innerHTML = ML.items
-    .map(
-      (it) => `
-    <div class="ml-item ${it.seen ? "" : "unread"} ${it.uid === ML.uid ? "on" : ""}" onclick="mlOpen(${it.uid})">
-      ${it.seen ? "" : '<i class="ml-dot"></i>'}
-      <div class="ml-item-hd">
-        <span class="ml-item-from">${mlEsc(mlShortFrom(it.from))}</span>
-        <span class="ml-item-time">${mlEsc(it.time || "")}</span>
-      </div>
-      <div class="ml-item-sub">${mlEsc(it.subject || "（无主题）")}</div>
-    </div>`
-    )
-    .join("");
+  list.innerHTML = ML.items.map(mlItemHtml).join("") + mlFootHtml();
+}
+
+// 只更新选中 / 未读状态，不重建整个列表（翻页后保持滚动位置）
+function mlSyncItemState() {
+  const list = document.getElementById("ml-list");
+  if (!list) return;
+  list.querySelectorAll(".ml-item").forEach((el) => {
+    const uid = parseInt(el.dataset.uid, 10);
+    const it = ML.items.find((x) => x.uid === uid);
+    if (!it) return;
+    el.classList.toggle("on", it.uid === ML.uid);
+    el.classList.toggle("unread", !it.seen);
+    const dot = el.querySelector(".ml-dot");
+    if (it.seen && dot) dot.remove();
+  });
 }
 
 function mlShortFrom(from) {
@@ -432,7 +555,7 @@ function mlShortFrom(from) {
 async function mlOpen(uid) {
   ML.uid = uid;
   ML.view = "read";
-  mlRenderList();
+  mlSyncItemState();
   const v = document.getElementById("ml-view");
   if (v) v.innerHTML = '<div class="ml-view-empty">正在打开…</div>';
   let r = null;
@@ -450,7 +573,7 @@ async function mlOpen(uid) {
   const it = ML.items.find((x) => x.uid === uid);
   if (it && !it.seen) {
     it.seen = true;
-    mlRenderList();
+    mlSyncItemState();
   }
   mlRenderRead(r.data);
 }

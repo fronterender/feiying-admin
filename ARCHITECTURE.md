@@ -2741,3 +2741,16 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 - 前端 `mail.js`：`ML.group / ML.groups`，标签栏渲染分组 + 「＋分组」弹窗（改 / 删 / 新建）；分组时列表标题显示「分组名 N 封」；空分组提示规则内容。
 
 **验收**（IMAP 桩 4 封：2 封 lusterinc、1 封 qq、1 封 other）：规则 `@LusterInc.com` → 2 封（101/102）；`qq.com，163.com` → 1 封（103）；空名称 / 空规则 / 重名均给出中文提示；界面截图 `shots/mail-group-tabs.png`、`shots/mail-group-view.png`、`shots/mail-group-mgr.png`、`shots/mail-group-mgr-added.png`。
+
+## v5.34 邮箱列表滚动加载：看到全部邮件
+
+**问题**：列表固定只取最近 40 封，更早的邮件看不到。
+
+**改法**
+
+- 后端 `imap_list(acc,pwd,folder,query,offset,limit,rules)`：按 UID 倒序分页，返回 `{items,total,offset,has_more}`；`GET /list` 新增 `offset` 参数，`limit` 默认 40（最大 200）。普通文件夹直接按 UID 切片（`uid_search` 结果就是全量 UID 列表，不额外扫信）。
+- 分组分页：分组不再固定只扫 300 封，而是按 100 UID 一块往后扫，凑够 `offset+limit` 匹配再多看一封就停（`has_more=true`，此时 `total=null` 表示还有更多）；扫到底时返回精确 `total`。
+- 前端 `mail.js`：`ML.hasMore / loadingMore / loadSeq / pageSize`；`#ml-list` 监听 `onscroll`，距底 120px 触发 `mlLoadMore()` 追加下一页（只 append，不重建列表，保持滚动位置）；首屏不足一屏自动续载；底部显示「下滑加载更多 / 正在加载更多… / 没有更多了 / 失败点此重试」。`mlOpen` 改走 `mlSyncItemState()` 局部更新选中/已读，不重绘列表。
+- 计数文案：`95 封`（全部加载完）/ `95 封，已显示 40 封`；分组未扫完时 `「公司邮件」已显示 40 封`，扫到底显示 `「公司邮件」47 封`。
+
+**验收**（IMAP 桩 95 封，其中 47 封 lusterinc）：接口 offset 0/40/80 → 40/40/15 封，has_more true/true/false；分组 offset 0/40 → 40/7 封、total null→47；无头浏览器滚动：40 → 80 → 95（底部「没有更多了」）；分组 40 → 47。截图 `shots/mail-scroll-all.png`、`shots/mail-scroll-group.png`。
