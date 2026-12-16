@@ -314,6 +314,7 @@ function mlShell() {
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
     <button class="ml-btn" onclick="mlLoad()">刷新</button>
+    <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
     <button class="ml-btn primary" onclick="mlCompose()">写信</button>
     <button class="ml-btn" onclick="mlLogout()">退出</button>
   </div>
@@ -655,6 +656,157 @@ async function mlSend() {
   toast("已发送");
   mlViewEmpty();
   if (ML.folder === "Sent") mlLoad();
+}
+
+/* ---------------- 分组附件数据收集 ---------------- */
+
+function mlCollectOpen() {
+  const root = document.getElementById("ml-root");
+  if (!root || !ML.active || root.querySelector(".ml-collect")) return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "ml-collect";
+  dialog.setAttribute("aria-labelledby", "ml-collect-title");
+  const hasGroups = ML.groups.length > 0;
+  dialog.innerHTML = `
+    <form class="ml-collect-form">
+      <header class="ml-collect-head">
+        <h2 id="ml-collect-title">数据收集</h2>
+        <button class="ml-btn" type="button" data-close>关闭</button>
+      </header>
+      <div class="ml-collect-controls">
+        <label for="ml-collect-group">邮件分组</label>
+        <select id="ml-collect-group" ${hasGroups ? "required" : "disabled"} autofocus>
+          <option value="">${hasGroups ? "请选择分组" : "暂无分组，请先新建分组"}</option>
+          ${ML.groups.map((g) => `<option value="${mlEsc(g.id)}">${mlEsc(g.name)}</option>`).join("")}
+        </select>
+        <button class="ml-btn primary" type="submit" ${hasGroups ? "" : "disabled"}>执行</button>
+      </div>
+      <p class="ml-collect-status" role="status">扫描所选分组的全部收件邮件，不受邮箱分页影响，不会修改邮件状态。</p>
+      <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
+        <button class="ml-btn" type="button" role="tab" id="ml-collect-sn" aria-selected="true" aria-controls="ml-collect-grid" data-key="sn">SN 汇总表</button>
+        <button class="ml-btn" type="button" role="tab" id="ml-collect-shipping" aria-selected="false" aria-controls="ml-collect-grid" data-key="shipping" tabindex="-1">发货清单总表</button>
+      </div>
+      <div class="ml-collect-grid" id="ml-collect-grid" role="tabpanel" aria-labelledby="ml-collect-sn" tabindex="0"></div>
+      <div class="ml-collect-pager" hidden>
+        <button type="button" class="ml-btn" data-step="-1">上一页</button>
+        <span></span><button type="button" class="ml-btn" data-step="1">下一页</button>
+      </div>
+      <details class="ml-collect-issues" hidden><summary></summary><ul></ul></details>
+    </form>`;
+  root.append(dialog);
+  const select = dialog.querySelector("select");
+  const run = dialog.querySelector('[type="submit"]');
+  const status = dialog.querySelector("[role=status]");
+  const grid = dialog.querySelector("[role=tabpanel]");
+  const pager = dialog.querySelector(".ml-collect-pager");
+  const issues = dialog.querySelector("details");
+  const tabs = [...dialog.querySelectorAll("[role=tab]")];
+  const account = ML.active;
+  const size = 40;
+  const titles = { sn: "SN 汇总表", shipping: "发货清单总表" };
+  let key = "sn", data = null, busy = false;
+  const pages = { sn: 0, shipping: 0 };
+
+  function paint() {
+    const table = data?.[key];
+    tabs.forEach((tab) => {
+      const selected = tab.dataset.key === key;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      tab.textContent = titles[tab.dataset.key] + (data ? `（${data[tab.dataset.key].rows.length}）` : "");
+    });
+    grid.setAttribute("aria-labelledby", `ml-collect-${key}`);
+    grid.setAttribute("aria-busy", String(busy));
+    pager.hidden = true;
+    if (!table?.fields?.length) {
+      grid.innerHTML = `<p class="ml-collect-empty">${busy ? "正在读取分组邮件和 Excel 附件…" : data ? "暂未收集到此类 Excel 数据。" : "选择分组并执行后，汇总结果会显示在这里。"}</p>`;
+      return;
+    }
+    const start = pages[key] * size;
+    const rows = table.rows.slice(start, start + size);
+    // Render only the current page; all sheet content and source names are untrusted text.
+    grid.innerHTML = `<table><thead><tr><th scope="col">来源</th>${table.fields.map((f) => `<th scope="col">${mlEsc(f)}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map((r) => {
+        const s = data.sources[r.source];
+        const source = `${s.file} / ${s.sheet} · 第 ${r.line} 行`;
+        const values = new Map(r.cells);
+        return `<tr><td class="ml-collect-source" title="${mlEsc(s.subject)}">${mlEsc(source)}${s.subject ? `<small>${mlEsc(s.subject)}</small>` : ""}</td>${table.fields.map((_, i) => `<td>${mlEsc(values.get(i))}</td>`).join("")}</tr>`;
+      }).join("")}</tbody></table>`;
+    grid.scrollTop = 0;
+    grid.scrollLeft = 0;
+    const count = Math.max(1, Math.ceil(table.rows.length / size));
+    pager.hidden = count <= 1;
+    pager.querySelector("span").textContent = `第 ${pages[key] + 1} / ${count} 页 · ${table.rows.length} 行`;
+    pager.querySelector('[data-step="-1"]').disabled = pages[key] === 0;
+    pager.querySelector('[data-step="1"]').disabled = pages[key] + 1 >= count;
+  }
+
+  select.value = ML.groups.some((g) => g.id === ML.group) ? ML.group : "";
+  dialog.querySelector("[data-close]").onclick = () => dialog.close();
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  for (const tab of tabs) {
+    tab.onclick = () => { key = tab.dataset.key; paint(); };
+    tab.onkeydown = (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[1] : tabs.find((t) => t !== tab);
+      next.click();
+      next.focus();
+    };
+  }
+  pager.querySelectorAll("button").forEach((button) => {
+    button.onclick = () => { pages[key] += Number(button.dataset.step); paint(); };
+  });
+  select.onchange = () => {
+    data = null;
+    status.textContent = "点击「执行」收集此分组的 Excel 附件。";
+    status.classList.remove("warn");
+    issues.hidden = true;
+    paint();
+  };
+  dialog.querySelector("form").onsubmit = async (event) => {
+    event.preventDefault();
+    if (busy || !select.value || account !== ML.active) return;
+    const group = select.value;
+    busy = true;
+    data = null;
+    pages.sn = pages.shipping = 0;
+    run.disabled = select.disabled = true;
+    status.classList.remove("warn");
+    status.textContent = "正在收集，请稍候。分组邮件较多时可能需要几分钟。";
+    issues.hidden = true;
+    paint();
+    try {
+      // Excel contents are served only by the local same-origin endpoint.
+      const response = await fetch("/api/modules/mail/collect", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account, group }), cache: "no-store",
+      });
+      const r = await response.json();
+      if (!r?.success || !r.data) throw new Error(r?.message || "数据收集失败");
+      if (!dialog.open || !dialog.isConnected || account !== ML.active) return;
+      data = r.data;
+      status.textContent = `匹配 ${data.matching_mail} 封邮件 · 找到 ${data.excel_files} 个 Excel · 成功读取 ${data.parsed_files} 个` +
+        (data.issue_count ? ` · 有 ${data.issue_count} 项未完成，详见下方` : "");
+      status.classList.toggle("warn", data.issue_count > 0);
+      if (data.issue_count > 0) {
+        issues.hidden = false;
+        issues.open = false;
+        issues.querySelector("summary").textContent = `查看未完成项（${data.issues.length}${data.issue_count > data.issues.length ? ` / ${data.issue_count}` : ""}）`;
+        issues.querySelector("ul").innerHTML = data.issues.map((item) =>
+          `<li>${mlEsc([item.subject, item.file, item.message].filter(Boolean).join(" · "))}</li>`).join("");
+      }
+    } catch (e) {
+      status.classList.add("warn");
+      status.textContent = e instanceof SyntaxError || e instanceof TypeError ? "无法读取本机服务响应，请刷新页面后重试。" : e.message;
+    } finally {
+      busy = false;
+      run.disabled = select.disabled = false;
+      if (dialog.open && dialog.isConnected) paint();
+    }
+  };
+  paint();
+  dialog.showModal();
 }
 
 /* ---------------- 邮件分组 ---------------- */

@@ -16,6 +16,10 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[path = "mail_collect.rs"]
+mod collect;
+pub use collect::collect_data;
+
 fn data_dir() -> PathBuf {
     let p = crate::ws_relay::data_root()
         .join(".platform_data")

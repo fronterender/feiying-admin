@@ -21,7 +21,7 @@ liman = []
 # PDF 批注：仿 WPS 的划词高亮 + 引线批注卡片（文件与批注存本地数据目录）
 pdf = []
 # MD 邮箱：账号密码登录（IMAP 收件）+ SMTP 发信
-mail = []
+mail = ["dep:calamine", "dep:zip"]
 # 占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 stubs = []
 # 把 frontend/ 编进二进制：产出单个可执行文件，Windows 上就是单个 exe。
@@ -54,6 +54,8 @@ imap = { version = "2.4", features = ["native-tls"] }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "builder", "hostname"] }
 mail-parser = { version = "1.0.5", features = ["full_encoding"] }
 encoding_rs = "0.8"
+calamine = { version = "0.40", features = ["chrono"], optional = true }
+zip = { version = "9.1", default-features = false, optional = true }
 
 # 发布版本优化
 [profile.release]

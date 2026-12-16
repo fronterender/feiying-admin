@@ -58,10 +58,9 @@ pub fn frontend_dir() -> Option<PathBuf> {
 
 async fn no_cache(req: Request, next: Next) -> Response<Body> {
     let mut res = next.run(req).await;
-    res.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, must-revalidate"),
-    );
+    res.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-cache, must-revalidate"));
     res
 }
 
