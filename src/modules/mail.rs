@@ -139,6 +139,68 @@ fn guess_hosts(email: &str) -> (String, String) {
 enum Stream {
     Tls(Box<native_tls::TlsStream<TcpStream>>),
     Plain(TcpStream),
+    IdCompatible(Box<ImapIdStream<Stream>>),
+}
+
+/// imap-proto 0.10 cannot parse RFC 2971 untagged ID replies. Normalize only
+/// ID metadata while that command is active; tagged OK/NO/BAD remain untouched.
+struct ImapIdStream<T: std::io::Read + std::io::Write> {
+    inner: std::io::BufReader<T>,
+    active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pending: std::io::Cursor<Vec<u8>>,
+}
+impl<T: std::io::Read + std::io::Write> ImapIdStream<T> {
+    fn new(inner: T, active: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { inner: std::io::BufReader::new(inner), active, pending: std::io::Cursor::new(Vec::new()) }
+    }
+    fn id_line(&mut self, budget: &mut usize) -> std::io::Result<Vec<u8>> {
+        use std::io::{BufRead, Read};
+        let mut line = Vec::new();
+        // Bound a line as well as literal metadata; do not buffer a server-sized reply.
+        self.inner.by_ref().take((*budget + 1) as u64).read_until(b'\n', &mut line)?;
+        if line.len() > *budget || !line.ends_with(b"\r\n") {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid or oversized IMAP ID response"));
+        }
+        *budget -= line.len();
+        Ok(line)
+    }
+}
+impl<T: std::io::Read + std::io::Write> std::io::Read for ImapIdStream<T> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() { return Ok(0); }
+        if self.pending.position() < self.pending.get_ref().len() as u64 {
+            return self.pending.read(buf);
+        }
+        if !self.active.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.inner.read(buf);
+        }
+        let mut budget = 64 * 1024;
+        let mut line = self.id_line(&mut budget)?;
+        if line.len() >= 5 && line[..5].eq_ignore_ascii_case(b"* ID ") {
+            // Consume literals with their declared byte length; the following line
+            // may contain another literal or terminate the metadata response.
+            loop {
+                let tail = &line[..line.len() - 2];
+                if !tail.ends_with(b"}") { break; }
+                let Some(open) = tail.iter().rposition(|b| *b == b'{') else { break; };
+                let size = std::str::from_utf8(&tail[open + 1..tail.len() - 1]).ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|n| *n <= budget)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid IMAP ID literal"))?;
+                let mut literal = vec![0u8; size];
+                self.inner.read_exact(&mut literal)?;
+                budget -= size;
+                line = self.id_line(&mut budget)?;
+            }
+            line = b"* OK ID metadata received\r\n".to_vec();
+        }
+        self.pending = std::io::Cursor::new(line);
+        self.pending.read(buf)
+    }
+}
+impl<T: std::io::Read + std::io::Write> std::io::Write for ImapIdStream<T> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.inner.get_mut().write(buf) }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.get_mut().flush() }
 }
 
 impl std::io::Read for Stream {
@@ -146,6 +208,7 @@ impl std::io::Read for Stream {
         match self {
             Stream::Tls(s) => s.read(buf),
             Stream::Plain(s) => s.read(buf),
+            Stream::IdCompatible(s) => s.read(buf),
         }
     }
 }
@@ -155,12 +218,14 @@ impl std::io::Write for Stream {
         match self {
             Stream::Tls(s) => s.write(buf),
             Stream::Plain(s) => s.write(buf),
+            Stream::IdCompatible(s) => s.write(buf),
         }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
             Stream::Tls(s) => s.flush(),
             Stream::Plain(s) => s.flush(),
+            Stream::IdCompatible(s) => s.flush(),
         }
     }
 }
@@ -182,7 +247,8 @@ fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
 
-    let mut client = if imap_tls(acc) {
+    let id_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stream = if imap_tls(acc) {
         let mut tb = native_tls::TlsConnector::builder();
         if acc.insecure {
             // 内网服务器几乎都是自签证书、而且是用 IP 直连，默认校验一定过不去
@@ -207,16 +273,43 @@ fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
             };
             format!("TLS 握手失败：{s}\n{hint}")
         })?;
-        imap::Client::new(Stream::Tls(Box::new(stream)))
+        Stream::Tls(Box::new(stream))
     } else {
-        imap::Client::new(Stream::Plain(tcp))
+        Stream::Plain(tcp)
     };
+    let mut client = imap::Client::new(Stream::IdCompatible(Box::new(ImapIdStream::new(stream, id_active.clone()))));
     client
         .read_greeting()
         .map_err(|e| format!("IMAP 服务器没应答：{e}"))?;
-    client
+    let mut session = client
         .login(&acc.email, pwd)
-        .map_err(|(e, _)| format!("账号或密码不对：{e}"))
+        .map_err(|(e, _)| format!("邮箱登录失败：{}", imap_error(e)))?;
+    identify_imap_client(&mut session, &id_active)?;
+    Ok(session)
+}
+
+/// Advertise our actual client identity only when the server supports RFC 2971.
+/// No impersonation, no credentials/contact data in ID, no retry past an access denial.
+fn identify_imap_client<T: std::io::Read + std::io::Write>(session: &mut imap::Session<T>, active: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    let supports_id = session.capabilities()
+        .map_err(|e| format!("读取 IMAP 能力失败：{}", imap_error(e)))?
+        .has_str("ID");
+    if supports_id {
+        active.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = session.run_command_and_check_ok(format!(
+            "ID (\"name\" \"MD Mail\" \"version\" \"{}\" \"os\" \"{}\")",
+            env!("CARGO_PKG_VERSION"), std::env::consts::OS));
+        active.store(false, std::sync::atomic::Ordering::Relaxed);
+        result.map_err(|e| format!("登记邮件客户端失败：{}", imap_error(e)))?;
+    }
+    Ok(())
+}
+
+fn imap_error(error: impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    if text.to_ascii_lowercase().contains("unsafe login") {
+        format!("{text}。服务器拒绝了当前客户端访问，并非文件夹为空；请在 163 网页邮箱确认 IMAP/SMTP 已开启、使用客户端授权码，并完成账号安全验证。仍被拒绝时请联系邮箱服务商，不会改用其他客户端身份绕过限制")
+    } else { text }
 }
 
 /// RFC 2047 编码的主题 / 姓名，交给 mail-parser 解；遇到没编码的 8bit 头（GBK/GB18030）再兜一层。
@@ -380,8 +473,8 @@ fn imap_list(
     limit: usize,
 ) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
-    s.select(folder)
-        .map_err(|e| format!("打开文件夹 {folder} 失败：{e}"))?;
+    s.examine(folder)
+        .map_err(|e| format!("只读打开文件夹 {folder} 失败：{}", imap_error(e)))?;
     let mut uids: Vec<u32> = s
         .uid_search(query)
         .map_err(|e| format!("搜索失败：{e}"))?
@@ -469,7 +562,7 @@ fn mp_addr(a: &mail_parser::Address<'_>) -> String {
 fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
     s.select(folder)
-        .map_err(|e| format!("打开文件夹 {folder} 失败：{e}"))?;
+        .map_err(|e| format!("打开文件夹 {folder} 失败：{}", imap_error(e)))?;
     let fetched = s
         .uid_fetch(uid.to_string(), "(RFC822)")
         .map_err(|e| format!("读取邮件失败：{e}"))?;
@@ -541,41 +634,201 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
     }))
 }
 
-/// 列出当前账号下非空的用户自建文件夹；收件箱/已发送/草稿/垃圾/已删除等固定视图单独排除，空文件夹不展示。
 fn imap_folders(acc: &Account, pwd: &str) -> Result<Vec<Value>, String> {
     let mut s = imap_session(acc, pwd)?;
-    let mailboxes = s
-        .list(None::<&str>, Some("*"))
-        .map_err(|e| format!("列出文件夹失败：{e}"))?;
-    let mut folders: Vec<Value> = Vec::new();
-    for mb in mailboxes.iter() {
-        let name = mb.name().to_string();
-        let upper = name.to_uppercase();
-        if upper == "INBOX"
-            || upper.contains("SENT")
-            || upper.contains("DRAFT")
-            || upper.contains("JUNK")
-            || upper.contains("TRASH")
-            || upper.contains("DELETED")
-            || upper.contains("已发送")
-            || upper.contains("草稿")
-            || upper.contains("垃圾")
-            || upper.contains("已删除")
-        {
-            continue;
-        }
-        let count = s
-            .status(&name, "MESSAGES")
-            .ok()
-            .map(|st| st.exists as usize)
-            .unwrap_or(0);
-        if count == 0 {
-            continue;
-        }
-        folders.push(json!({ "name": name, "count": count }));
-    }
+    let folders = list_user_folders(&mut s);
     let _ = s.logout();
+    folders
+}
+
+fn list_user_folders<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>) -> Result<Vec<Value>, String> {
+    use imap::types::{NameAttribute, StatusAttribute, UnsolicitedResponse};
+    let mailboxes = s.list(None::<&str>, Some("*")).map_err(|e| format!("列出文件夹失败：{e}"))?;
+    let mut folders = Vec::new();
+    for mb in mailboxes.iter() {
+        let name = mb.name();
+        // LIST is the authority on what the authenticated user can see. A
+        // hierarchy-only parent is useful for navigation but cannot be opened.
+        let has_flag = |flag: &str| mb.attributes().iter().any(|a| matches!(a,
+            NameAttribute::Custom(v) if v.eq_ignore_ascii_case(flag)));
+        let selectable = !(mb.attributes().contains(&NameAttribute::NoSelect)
+            || has_flag("\\Noselect") || has_flag("\\NonExistent"));
+        let role = if name.eq_ignore_ascii_case("INBOX") { "inbox" }
+            else if has_flag("\\Sent") { "sent" } else { "" };
+        if !selectable {
+            folders.push(json!({ "name": name, "count": null, "selectable": false, "role": role }));
+            continue;
+        }
+        // imap 2.4 routes * STATUS to this channel. The returned Mailbox.exists
+        // is filled by * EXISTS (SELECT/EXAMINE), not by STATUS MESSAGES.
+        s.unsolicited_responses.try_iter().for_each(drop);
+        let ok = s.status(name, "(MESSAGES)").is_ok();
+        let count = s.unsolicited_responses.try_iter().filter_map(|response| match response {
+            UnsolicitedResponse::Status { mailbox, attributes } if ok && mailbox == name =>
+                attributes.into_iter().find_map(|a| match a {
+                    StatusAttribute::Messages(n) => Some(n),
+                    _ => None,
+                }),
+            _ => None,
+        }).last();
+        folders.push(json!({ "name": name, "count": count, "selectable": true, "role": role }));
+    }
     Ok(folders)
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn id_metadata_literals_preserve_final_security_status() {
+        use std::io::{Cursor, Read};
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let input = b"* ID (\"name\" {3}\r\n163 \"version\" \"1\")\r\nA4 NO permission denied\r\n";
+        let mut stream = ImapIdStream::new(Cursor::new(input.to_vec()), active);
+        let mut buf = [0; 512];
+        let len = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"* OK ID metadata received\r\n");
+        let len = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"A4 NO permission denied\r\n");
+        // Outside ID, the same text is forwarded unchanged (including mail content).
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut stream = ImapIdStream::new(Cursor::new(input.to_vec()), active);
+        let mut out = Vec::new(); stream.read_to_end(&mut out).unwrap();
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn client_identity_is_sent_only_when_advertised() {
+        for supports_id in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                write!(stream, "* OK fixture\r\n").unwrap();
+                for (prefix, data) in [("LOGIN", String::new()), ("CAPABILITY", format!("* CAPABILITY IMAP4rev1{}\r\n", if supports_id {" ID"} else {""}))] {
+                    let mut line = String::new(); reader.read_line(&mut line).unwrap();
+                    let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                    assert!(cmd.starts_with(prefix));
+                    write!(stream, "{data}{tag} OK done\r\n").unwrap();
+                }
+                let mut line = String::new(); reader.read_line(&mut line).unwrap();
+                let (mut tag, mut cmd) = line.trim_end().split_once(' ').unwrap();
+                if supports_id {
+                    assert_eq!(cmd, format!("ID (\"name\" \"MD Mail\" \"version\" \"{}\" \"os\" \"{}\")", env!("CARGO_PKG_VERSION"), std::env::consts::OS));
+                    write!(stream, "* ID NIL\r\n{tag} OK done\r\n").unwrap();
+                    line.clear(); reader.read_line(&mut line).unwrap();
+                    (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                }
+                assert_eq!(cmd, "EXAMINE \"INBOX\"");
+                // A remaining security rejection stays an error; no SELECT fallback.
+                write!(stream, "{tag} NO EXAMINE Unsafe Login\r\n").unwrap();
+            });
+            let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut client = imap::Client::new(ImapIdStream::new(TcpStream::connect(addr).unwrap(), active.clone()));
+            client.read_greeting().unwrap();
+            let mut s = client.login("fixture", "fixture").map_err(|(e,_)|e).unwrap();
+            identify_imap_client(&mut s, &active).unwrap();
+            let error = imap_error(s.examine("INBOX").unwrap_err());
+            assert!(error.contains("并非文件夹为空") && error.contains("服务器拒绝"));
+            server.join().unwrap();
+        }
+    }
+
+    // No account store: every call connects to this ephemeral loopback server.
+    #[test]
+    fn nested_folder_reads_all_envelopes_in_three_batches() {
+        const FOLDER: &str = "INBOX/&U9GNJ24FU1U-";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                write!(stream, "* OK fixture\r\n").unwrap();
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                    let mut data = String::new();
+                    if cmd.starts_with("LOGIN ") {} else if cmd == "CAPABILITY" {
+                        data = "* CAPABILITY IMAP4rev1\r\n".into();
+                    } else if cmd == format!("EXAMINE \"{FOLDER}\"") {
+                        data = "* 161 EXISTS\r\n".into();
+                    } else if cmd == "UID SEARCH ALL" {
+                        data = format!("* SEARCH {}\r\n", (1..=161).map(|u| u.to_string()).collect::<Vec<_>>().join(" "));
+                    } else if let Some(fetch) = cmd.strip_prefix("UID FETCH ") {
+                        let (uids, _) = fetch.split_once(' ').unwrap();
+                        for u in uids.split(',').rev() {
+                            data.push_str(&format!("* {u} FETCH (UID {u} FLAGS () RFC822.SIZE 12)\r\n"));
+                        }
+                    } else if cmd == "LOGOUT" {
+                        write!(stream, "* BYE done\r\n{tag} OK done\r\n").unwrap();
+                        break;
+                    } else { panic!("unexpected fixture command: {cmd}"); }
+                    write!(stream, "{data}{tag} OK done\r\n").unwrap();
+                }
+            }
+        });
+        let acc = Account { email: "demo@example.invalid".into(), imap_host: "127.0.0.1".into(), imap_port: port, ..Default::default() };
+        let mut ids = Vec::new();
+        for (offset, size, more) in [(0, 80, true), (80, 80, true), (160, 1, false)] {
+            let page = imap_list(&acc, "fixture", FOLDER, "ALL", offset, 80).unwrap();
+            assert_eq!(page["total"], 161);
+            assert_eq!(page["has_more"], more);
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(items.len(), size);
+            ids.extend(items.iter().map(|m| m["uid"].as_u64().unwrap()));
+        }
+        assert_eq!(ids, (1..=161).rev().collect::<Vec<_>>());
+        server.join().unwrap();
+    }
+
+    // Exercise the real imap crate, including where it delivers STATUS responses.
+    #[test]
+    fn folder_listing_keeps_nested_and_unknown_counts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut input = BufReader::new(stream.try_clone().unwrap());
+            write!(stream, "* OK test mailbox\r\n").unwrap();
+            for (command, data, status) in [
+                ("LOGIN", "", "OK"),
+                ("LIST", concat!("* LIST () \"/\" INBOX\r\n", "* LIST (\\Noselect) \"/\" Root\r\n", "* LIST () \"/\" \"INBOX/Project-Sent\"\r\n", "* LIST () \"/\" Empty\r\n", "* LIST () \"/\" Unknown\r\n", "* LIST () \"/\" Unreported\r\n"), "OK"),
+                ("STATUS \"INBOX\" (MESSAGES)", "* STATUS INBOX (MESSAGES 0)\r\n", "OK"),
+                ("STATUS \"INBOX/Project-Sent\" (MESSAGES)", "* STATUS \"INBOX/Project-Sent\" (MESSAGES 12)\r\n", "OK"),
+                ("STATUS \"Empty\" (MESSAGES)", "* STATUS Empty (MESSAGES 0)\r\n", "OK"),
+                ("STATUS \"Unknown\" (MESSAGES)", "", "NO"),
+                ("STATUS \"Unreported\" (MESSAGES)", "* STATUS Other (MESSAGES 0)\r\n", "OK"),
+            ] {
+                let mut line = String::new();
+                input.read_line(&mut line).unwrap();
+                let (tag, request) = line.trim_end().split_once(' ').unwrap();
+                if command.starts_with("STATUS") { assert_eq!(request, command); }
+                else { assert!(request.starts_with(command)); }
+                write!(stream, "{data}{tag} {status} done\r\n").unwrap();
+            }
+        });
+        let mut client = imap::Client::new(TcpStream::connect(addr).unwrap());
+        client.read_greeting().unwrap();
+        let mut session = client.login("demo", "demo").map_err(|(e, _)| e).unwrap();
+        let data = list_user_folders(&mut session).unwrap();
+        server.join().unwrap();
+        assert_eq!(data.len(), 6);
+        assert_eq!(data[0], json!({"name":"INBOX", "count":0, "role":"inbox", "selectable":true}));
+        assert_eq!(data[1]["selectable"], false);
+        assert_eq!(data[2]["name"], "INBOX/Project-Sent");
+        assert_eq!(data[2]["count"], 12);
+        assert_eq!(data[3]["name"], "Empty");
+        assert_eq!(data[3]["count"], 0);
+        assert!(data[4]["count"].is_null() && data[5]["count"].is_null());
+    }
 }
 
 /* ---------------- SMTP ---------------- */
@@ -932,7 +1185,6 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
 
     let folder = q
         .folder
-        .map(|f| f.trim().to_string())
         .filter(|f| !f.is_empty())
         .unwrap_or_else(|| "INBOX".to_string());
     let pwd = acc.password.clone();

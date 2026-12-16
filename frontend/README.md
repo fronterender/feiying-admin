@@ -42,6 +42,14 @@ python3 -m http.server 5173 --directory frontend
 - 模块元数据全部来自 `GET /api/modules`，前端不硬编码模块清单。
 - 页面每 2s `GET /api/ping`，后端 15s 收不到心跳会退出进程（本地单机模式）。
 
+## MD 邮箱自测
+
+从 MD 邮箱登录页进入「邮箱自测」，或在本机服务打开 `/mail-selftest.html`。它在单独的页面使用模拟接口，不加载真实账号或 API 客户端；可手动浏览样例，也可点击「运行全部自测」重复检查。逐项结果会同时显示预期和实际值。这里验证的是客户端行为，不代表正式邮箱连通。
+
+后端回归在项目根目录执行 `cargo test --locked mail`。使用临时回环端口模拟 IMAP 服务器，不需要生产账号和外部网络。
+
+MD 邮箱内的「真实连接检测」与模拟自测独立：只用当前账号的合法会话列出 IMAP 目录，并抽查一条邮件摘要；不打开正文，不收发邮件。未登录时不会连接 IMAP，也不能据此判断服务器从外网是否可达。
+
 ## 应用审计的数据来源
 
 - 真实查询：后端用 AppID / AppSecret 换 `tenant_access_token`，再 `GET /open-apis/application/v6/applications?page_size=50` 循环翻页直到 `has_more=false`，前端表格上方显示「飞书开放平台 · 循环 N 页」。

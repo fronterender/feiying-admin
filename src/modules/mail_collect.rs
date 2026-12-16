@@ -1,4 +1,4 @@
-//! Read Excel attachments from the whole inbox without changing mail flags.
+//! Read Excel attachments from a selected IMAP folder without changing mail flags.
 use super::{active_account, fetch_envelopes, imap_session, Account};
 use crate::error::ApiResponse;
 use axum::{
@@ -27,6 +27,8 @@ static SCAN: Semaphore = Semaphore::const_new(1);
 #[derive(Deserialize)]
 pub struct CollectRequest {
     account: String,
+    #[serde(default)]
+    folder: Option<String>,
 }
 
 // Router has permissive CORS for legacy modules. Do not expose Excel contents through it.
@@ -89,9 +91,13 @@ async fn collect_request(
     let Ok(permit) = SCAN.try_acquire() else {
         return ApiResponse::fail("已有数据收集在运行，请稍后重试");
     };
+    let folder = req
+        .folder
+        .filter(|f| !f.is_empty())
+        .unwrap_or_else(|| "INBOX".to_string());
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        scan_inbox(&acc)
+        scan_folder(&acc, &folder)
     })
     .await
     {
@@ -164,7 +170,7 @@ impl Budget {
         self.cells += 1;
         self.text += text.len();
         if self.cells > MAX_CELLS || self.text > MAX_TEXT {
-            return Err("数据量超过单次收集上限，未纳入此附件；可缩小分组范围后重试".into());
+            return Err("数据量超过单次收集上限，未纳入此附件；可缩小文件夹范围后重试".into());
         }
         Ok(())
     }
@@ -184,14 +190,14 @@ impl Collection {
     }
 }
 
-fn scan_inbox(account: &Account) -> Result<Collection, String> {
+fn scan_folder(account: &Account, folder: &str) -> Result<Collection, String> {
     let mut session = imap_session(account, &account.password)?;
     session
-        .examine("INBOX")
-        .map_err(|e| format!("只读打开收件箱失败：{e}"))?;
+        .examine(folder)
+        .map_err(|e| format!("只读打开文件夹「{folder}」失败：{}", super::imap_error(e)))?;
     let mut uids: Vec<_> = session
         .uid_search("ALL")
-        .map_err(|e| format!("扫描收件箱失败：{e}"))?
+        .map_err(|e| format!("扫描文件夹「{folder}」失败：{e}"))?
         .into_iter()
         .collect();
     uids.sort_unstable_by(|a, b| b.cmp(a));
