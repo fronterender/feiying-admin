@@ -598,7 +598,7 @@ const PWD_LEN_JS: &str = r#"(() => {
 /// 理文的「组织」是**下拉选择**、不是输入框：只往 `input[name*=org]` 塞值等于没选，
 /// 服务端一律回“账号或密码错误”。这里仍然：填完账号等系统按账号带出单位，
 /// 带出来了就以它为准，只有不一致才去动下拉。
-fn build_login_prep_js(account: &str, org: &str) -> String {
+fn build_login_prep_js(account: &str, org: &str, saved: bool) -> String {
     format!(
         r#"(async function(){{
   const ACC = {acc}, ORG = {org};
@@ -611,7 +611,7 @@ fn build_login_prep_js(account: &str, org: &str) -> String {
 
   // 记录登录接口的请求与响应：页面在客户内网、开发侧连不上，靠这段定位真因
   try {{
-    if (!window.__LM_NET__) {{
+    if ({record_net} && !window.__LM_NET__) {{
       const log = window.__LM_NET__ = [];
       const cut = (s) => (typeof s === 'string' ? s : '').slice(0, 600);
       const mask = (b) => b.replace(/("(?:password|pwd|passWord)"\s*:\s*")[^"]*(")/gi, '$1***$2');
@@ -797,7 +797,8 @@ fn build_login_prep_js(account: &str, org: &str) -> String {
   return out;
 }})()"#,
         acc = js_str(account),
-        org = js_str(org)
+        org = js_str(org),
+        record_net = !saved
     )
 }
 
@@ -917,6 +918,16 @@ async fn open_login_page(
     Ok(())
 }
 
+async fn check_profile_origin(cdp: &mut Cdp) -> Result<(), String> {
+    let actual = cdp.eval("location.origin").await?;
+    let expected = reqwest::Url::parse(super::liman::PROFILE_URL)
+        .map_err(|_| "理文预设地址无效".to_string())?.origin().ascii_serialization();
+    if actual.as_str() != Some(expected.as_str()) {
+        return Err("理文页面跳转到了其他站点，已停止自动填写密码".into());
+    }
+    Ok(())
+}
+
 /// 登录全过程：填账号 → 等单位带出 → 选账号类型/组织 → 真实键盘输密码 →
 /// 点登录（必要时补真实鼠标点击）→ 等进系统。
 /// 失败时把页面报错、接口请求响应、按钮信息一起带回去，内网环境也能远程定位。
@@ -928,10 +939,12 @@ async fn perform_login(
     t0: Instant,
     steps: &mut Vec<Value>,
     shots: &mut StepShots<'_>,
+    saved: bool,
 ) -> Result<Value, String> {
+    if saved { check_profile_origin(cdp).await?; }
     let want_len = password.chars().count() as i64;
 
-    let prep = cdp.eval(&build_login_prep_js(account, org)).await?;
+    let prep = cdp.eval(&build_login_prep_js(account, org, saved)).await?;
     if prep.get("ok").and_then(|x| x.as_bool()) != Some(true) {
         let reason = prep
             .get("reason")
@@ -961,18 +974,28 @@ async fn perform_login(
     }
 
     // 密码：insertText → 逐字符按键 → 原生 setter，三档兜底
+    if saved && cdp.eval(r#"(() => {
+        const fields = [...document.querySelectorAll('input[type=password]')];
+        const pw = fields.find(i => i.offsetParent !== null) || fields[0];
+        return !pw?.form || new URL(pw.form.action, location.href).origin === location.origin;
+    })()"#).await?.as_bool() != Some(true) {
+        return Err("理文登录表单指向其他站点，已停止自动登录".into());
+    }
+    if saved { check_profile_origin(cdp).await?; }
     let _ = cdp
         .call("Input.insertText", json!({ "text": password }))
         .await;
     let mut pwd_via = "keyboard";
     let mut pwd_len = read_pwd_len(cdp).await;
     if pwd_len != want_len {
+        if saved { check_profile_origin(cdp).await?; }
         let _ = clear_pwd(cdp).await;
         let _ = type_text(cdp, password).await;
         pwd_len = read_pwd_len(cdp).await;
         pwd_via = "keys";
     }
     if pwd_len != want_len {
+        if saved { check_profile_origin(cdp).await?; }
         let js = format!(
             r#"(() => {{
   const all = [...document.querySelectorAll('input[type=password]')];
@@ -991,6 +1014,7 @@ async fn perform_login(
     }
 
     shots.capture(cdp, "填好账号密码 · 点击登录前", t0, true).await;
+    if saved { check_profile_origin(cdp).await?; }
     let submit = cdp.eval(LOGIN_SUBMIT_JS).await?;
     let btn = submit.get("btn").cloned().unwrap_or(Value::Null);
     let mut draft = prep.get("draft").cloned().unwrap_or_else(|| json!({}));
@@ -1045,7 +1069,7 @@ async fn perform_login(
         .as_array()
         .map(|a| a.iter().any(|v| v.as_str().unwrap_or("").contains("密码")))
         .unwrap_or(false);
-    if state != "home" && pwd_empty {
+    if !saved && state != "home" && pwd_empty {
         let _ = clear_pwd(cdp).await;
         if let Some(rect) = prep.get("pwRect") {
             let (x, y) = (
@@ -1083,8 +1107,8 @@ async fn perform_login(
         hints = cdp.eval(PAGE_HINT_JS).await.unwrap_or(Value::Null);
     }
 
-    // 还停在登录页：补一次真实鼠标点击按钮
-    if state != "home" {
+    // 手动输入凭据的旧流程保留补点；预设账号不要自动重复提交。
+    if !saved && state != "home" {
         if let (Some(x), Some(y)) = (
             btn.get("x").and_then(|v| v.as_f64()),
             btn.get("y").and_then(|v| v.as_f64()),
@@ -1151,6 +1175,7 @@ pub async fn login_probe(
     password: &str,
     org_code: &str,
     headless: bool,
+    saved: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
     let br = Browser::launch_with(headless)?;
@@ -1170,7 +1195,7 @@ pub async fn login_probe(
     open_login_page(&mut cdp, login_url, t0, &mut steps).await?;
     shots.capture(&mut cdp, "打开登录页", t0, true).await;
 
-    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots).await?;
+    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots, saved).await?;
     let login_ok = lg["ok"].as_bool() == Some(true);
     shots.capture(&mut cdp, if login_ok { "登录成功 · 系统首页" } else { "登录未通过 · 当前页面" }, t0, !login_ok).await;
     let draft = lg.get("draft").cloned().unwrap_or(Value::Null);
@@ -1360,6 +1385,7 @@ pub async fn run(
     service_no: &str,
     headless: bool,
     capture_steps: bool,
+    saved: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
     let br = Browser::launch_with(headless)?;
@@ -1379,7 +1405,7 @@ pub async fn run(
     open_login_page(&mut cdp, login_url, t0, &mut steps).await?;
     shots.capture(&mut cdp, "打开登录页", t0, true).await;
 
-    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots).await?;
+    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots, saved).await?;
     let login_ok = lg["ok"].as_bool() == Some(true);
     shots.capture(&mut cdp, if login_ok { "登录成功 · 系统首页" } else { "登录未通过 · 当前页面" }, t0, !login_ok).await;
     let draft = lg.get("draft").cloned().unwrap_or(Value::Null);
@@ -1725,7 +1751,7 @@ document.getElementById('btn').addEventListener('click', function () {
     async fn mock_login_flow() {
         let port = serve().await;
         let url = format!("http://127.0.0.1:{port}/login.html");
-        let r = login_probe(&url, "LM036531", "abc123", "", true).await.unwrap();
+        let r = login_probe(&url, "LM036531", "abc123", "", true, false).await.unwrap();
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         let d = &r["draft"];
         assert_eq!(d["account"], "LM036531");

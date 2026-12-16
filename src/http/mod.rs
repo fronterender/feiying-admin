@@ -195,6 +195,7 @@ fn liman_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/liman/demo/login",
         post(crate::modules::liman::demo_login),
     )
+    .route("/api/modules/liman/profile", get(crate::modules::liman::profile_status))
     .route(
         "/api/modules/liman/run",
         post(crate::modules::liman::run_api),

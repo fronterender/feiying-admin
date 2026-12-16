@@ -119,6 +119,15 @@ fn migrate_to_data_root() {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(feature = "liman")]
+    if std::env::args().nth(1).as_deref() == Some("--set-liman-profile") {
+        if let Err(message) = crate::modules::liman::configure_local_profile() {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        println!("理文本机密码已加密保存");
+        return;
+    }
     migrate_legacy_dirs();
     // 用户用 PLATFORM_DATA 明确指定了数据目录时，不再从 exe 同级往回搬旧数据
     let explicit_root = std::env::var("PLATFORM_DATA")
@@ -295,7 +304,8 @@ async fn main() {
 
     // 长连接由用户在「凭证管理」里手动点「连接」，启动不做自动恢复
 
-    axum::serve(listener, app).await.expect("服务启动失败");
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await.expect("服务启动失败");
 }
 
 /// 谁在监听这个端口（macOS / Linux 都用 lsof，拿不到就返回 None）。

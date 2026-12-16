@@ -16,7 +16,9 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use axum::response::Html;
-use axum::extract::{Form, State};
+use axum::extract::{ConnectInfo, Form, State};
+use axum::http::HeaderMap;
+use std::net::SocketAddr;
 use axum::Json;
 use serde_json::{json, Value};
 
@@ -24,6 +26,120 @@ use super::{FieldSpec, FieldType, ModuleContext, ModuleError, ModuleMeta, WorkMo
 use crate::error::ApiResponse;
 
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+pub(crate) const PROFILE_URL: &str = "https://lmofsuat.leemanpaper.com/main/index.html";
+const PROFILE_ACCOUNT: &str = "LM036531";
+
+fn profile_path() -> std::path::PathBuf {
+    crate::ws_relay::event_dir().join("liman_profile.enc")
+}
+
+/// CLI only: read the password on stdin, never as a command-line argument.
+pub(crate) fn configure_local_profile() -> Result<(), String> {
+    let mut password = String::new();
+    std::io::stdin().read_line(&mut password).map_err(|_| "无法读取密码")?;
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.is_empty() { return Err("密码不能为空".into()); }
+    let path = profile_path();
+    std::fs::create_dir_all(path.parent().ok_or("找不到数据目录")?)
+        .map_err(|e| format!("无法创建数据目录：{e}"))?;
+    let key_path = path.with_extension("key");
+    let key = match std::fs::read(&key_path) {
+        Ok(bytes) => <[u8; 32]>::try_from(bytes).map_err(|_| "本机理文密钥无效")?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key: [u8; 32] = crate::credentials::random_bytes(32)
+                .and_then(|bytes| bytes.try_into().ok()).ok_or("无法生成理文密钥")?;
+            let mut file = new_profile_file(&key_path).map_err(|e| format!("无法建理文密钥：{e}"))?;
+            std::io::Write::write_all(&mut file, &key).and_then(|_| file.sync_all())
+                .map_err(|e| format!("无法保存理文密钥：{e}"))?;
+            key
+        }
+        Err(e) => return Err(format!("无法读取理文密钥：{e}")),
+    };
+    let (nonce, ct) = crate::credentials::encrypt(&key, password).ok_or("无法加密密码，未保存")?;
+    let body = json!({"v": "enc1", "nonce": nonce, "ct": ct}).to_string();
+    let suffix = crate::credentials::random_bytes(8).ok_or("无法生成临时文件名")?;
+    let suffix = suffix.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let tmp = path.with_extension(format!("{suffix}.tmp"));
+    let mut file = new_profile_file(&tmp).map_err(|e| format!("无法创建加密配置：{e}"))?;
+    let result = std::io::Write::write_all(&mut file, body.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, &path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("无法保存加密配置：{e}"));
+    }
+    Ok(())
+}
+
+fn new_profile_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn stored_password() -> Option<String> {
+    let envelope: Value = serde_json::from_slice(&std::fs::read(profile_path()).ok()?).ok()?;
+    if envelope["v"].as_str()? != "enc1" { return None; }
+    let key: [u8; 32] = std::fs::read(profile_path().with_extension("key")).ok()?.try_into().ok()?;
+    let nonce = envelope["nonce"].as_str()?;
+    if nonce.len() != 24 { return None; }
+    crate::credentials::decrypt(&key, nonce, envelope["ct"].as_str()?).filter(|s| !s.is_empty())
+}
+
+fn local_profile_allowed(peer: SocketAddr, headers: &HeaderMap) -> bool {
+    if !peer.ip().is_loopback() { return false; }
+    let host = match headers.get("host").and_then(|v| v.to_str().ok()) { Some(h) => h, None => return false };
+    let base = match reqwest::Url::parse(&format!("http://{host}/")) { Ok(u) => u, Err(_) => return false };
+    if !matches!(base.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        || !base.username().is_empty() || base.password().is_some() || base.path() != "/"
+        || base.query().is_some() || base.fragment().is_some() { return false; }
+    if let Some(origin) = headers.get("origin") {
+        if origin.to_str().ok() != Some(base.origin().ascii_serialization().as_str()) { return false; }
+    }
+    match headers.get("sec-fetch-site") {
+        None => true, // 本机 CLI
+        Some(value) => value == "same-origin",
+    }
+}
+
+pub async fn profile_status(ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Json<ApiResponse<Value>> {
+    ApiResponse::ok(json!({"url": PROFILE_URL, "account": PROFILE_ACCOUNT,
+        "has_password": local_profile_allowed(peer, &headers) && stored_password().is_some()}))
+}
+
+fn page_credentials(body: &Value, peer: SocketAddr, headers: &HeaderMap) -> Result<(String, String, String, bool), &'static str> {
+    if body["use_saved"].as_bool() == Some(true) {
+        if !local_profile_allowed(peer, headers) { return Err("请从本机页面使用已保存的理文账号"); }
+        let password = stored_password().ok_or("本机尚未保存理文密码，请填写密码")?;
+        return Ok((PROFILE_URL.into(), PROFILE_ACCOUNT.into(), password, true));
+    }
+    let url = body["url"].as_str().unwrap_or_default().trim();
+    let account = body["account"].as_str().unwrap_or_default().trim();
+    let password = body["password"].as_str().unwrap_or_default();
+    if url.is_empty() || account.is_empty() || password.is_empty() {
+        return Err("登录地址、LM 账号、密码都不能为空");
+    }
+    Ok((url.into(), account.into(), password.into(), false))
+}
+
+fn redact_profile_output(value: &mut Value, password: &str) {
+    match value {
+        Value::Object(obj) => {
+            obj.remove("netLog");
+            for value in obj.values_mut() { redact_profile_output(value, password); }
+        }
+        Value::Array(items) => { for item in items { redact_profile_output(item, password); } }
+        Value::String(s) if !s.starts_with("data:image/") && s.contains(password) => {
+            *s = s.replace(password, "***");
+        }
+        _ => {}
+    }
+}
 
 pub struct LimanModule;
 
@@ -494,31 +610,20 @@ pub struct TicketReq {
 /// 本机没有 Chrome/Edge 时退回 HTTP 探测版，只是看不到页面内容。
 pub async fn run_api(
     State(state): State<crate::state::AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Json<ApiResponse<Value>> {
-    let s = |k: &str| {
-        body.get(k)
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+    let s = |k: &str| body[k].as_str().unwrap_or_default().trim().to_owned();
+    let (url, account, password, saved) = match page_credentials(&body, peer, &headers) {
+        Ok(input) => input,
+        Err(e) => return ApiResponse::fail(e),
     };
-    let url = s("url");
-    let account = s("account");
-    let password = body
-        .get("password")
-        .and_then(|x| x.as_str())
-        .unwrap_or_default()
-        .to_string();
     let org_code = s("org_code");
     let login_method = {
         let m = s("login_method");
         if m.is_empty() { "lm".to_string() } else { m }
     };
-
-    if url.is_empty() || account.is_empty() || password.is_empty() {
-        return ApiResponse::fail("登录地址、LM 账号、密码都不能为空");
-    }
 
     let login_url = normalize_url(&url);
     let headless = read_headless(&body);
@@ -528,12 +633,17 @@ pub async fn run_api(
         &password,
         &org_code,
         headless,
+        saved,
     )
     .await
     {
-        Ok(v) => ApiResponse::ok(v),
+        Ok(mut v) => {
+            if saved { redact_profile_output(&mut v, &password); }
+            ApiResponse::ok(v)
+        }
         Err(e) => {
-            if !e.contains("没找到 Chrome") {
+            let e = if saved { e.replace(&password, "***") } else { e };
+            if saved || !e.contains("没找到 Chrome") {
                 return ApiResponse::ok(json!({
                     "ok": false,
                     "engine": "browser",
@@ -563,11 +673,11 @@ pub async fn run_api(
 }
 
 pub async fn ticket(http: &reqwest::Client, req: TicketReq) -> Value {
-    ticket_opt(http, req, true, false).await
+    ticket_opt(http, req, true, false, false).await
 }
 
 /// 页面请求可以收集截图；MCP 仍只返回结构化查询结果。
-pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool, capture_steps: bool) -> Value {
+pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool, capture_steps: bool, saved: bool) -> Value {
     if req.service_no.trim().is_empty() {
         return json!({
             "ok": false,
@@ -585,12 +695,17 @@ pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool, 
         req.service_no.trim(),
         headless,
         capture_steps,
+        saved,
     )
     .await
     {
-        Ok(v) => v,
+        Ok(mut v) => {
+            if saved { redact_profile_output(&mut v, &req.password); }
+            v
+        }
         Err(e) => {
-            if !e.contains("没找到 Chrome") {
+            let e = if saved { e.replace(&req.password, "***") } else { e };
+            if saved || !e.contains("没找到 Chrome") {
                 return json!({
                     "ok": false,
                     "engine": "browser",
@@ -1385,7 +1500,11 @@ async fn run_ticket(args: &Value) -> Result<Value, String> {
 }
 
 /// 页面上的「查询服务单」：同一套流程，供理文提单页面直接调用。
-pub async fn ticket_api(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+pub async fn ticket_api(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<ApiResponse<Value>> {
     let s = |k: &str| {
         body.get(k)
             .and_then(|x| x.as_str())
@@ -1397,14 +1516,14 @@ pub async fn ticket_api(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         let a = s("service_no");
         if a.is_empty() { s("serviceNo") } else { a }
     };
+    let (url, account, password, saved) = match page_credentials(&body, peer, &headers) {
+        Ok(input) => input,
+        Err(e) => return ApiResponse::fail(e),
+    };
     let req = TicketReq {
-        url: s("url"),
-        account: s("account"),
-        password: body
-            .get("password")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string(),
+        url,
+        account,
+        password,
         org_code: s("org_code"),
         login_method: {
             let m = s("login_method");
@@ -1425,7 +1544,7 @@ pub async fn ticket_api(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         }
     };
     let headless = read_headless(&body);
-    ApiResponse::ok(ticket_opt(&client, req, headless, true).await)
+    ApiResponse::ok(ticket_opt(&client, req, headless, true, saved).await)
 }
 
 async fn run_login(args: &Value) -> Result<Value, String> {

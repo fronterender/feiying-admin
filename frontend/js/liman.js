@@ -2,7 +2,7 @@
    理文提单：LM 账号自动登录理文行政办公系统 + 模块自带 MCP 服务
    ========================================================= */
 
-const LM = { running: false, lastRun: null, storeKey: "liman.form" };
+const LM = { running: false, lastRun: null, profileReady: false, hasPassword: false, storeKey: "liman.form" };
 
 function lmStore() {
   try {
@@ -14,11 +14,9 @@ function lmStore() {
 
 function lmRemember(v) {
   try {
-    // 只记地址、账号、组织，密码不落地
+    // 只记非敏感的表单偏好。
     const prev = lmStore();
     localStorage.setItem(LM.storeKey, JSON.stringify({
-      url: v.url,
-      account: v.account,
       org: v.org,
       ticket: v.ticket !== undefined ? v.ticket : (prev.ticket || ""),
     }));
@@ -31,8 +29,9 @@ function renderLiman(m) {
   area.classList.remove("log-mode");
 
   const mcp = `${location.origin}/api/liman/mcp`;
-  const demo = `${location.origin}/api/modules/liman/demo/login.html`;
   const saved = lmStore();
+  LM.profileReady = false;
+  LM.hasPassword = false;
 
   area.innerHTML = `
     <div class="lm-wrap">
@@ -58,12 +57,11 @@ function renderLiman(m) {
         </div>
         <div class="lm-form">
           <label class="lm-f wide"><span>登录地址</span>
-            <input id="lm-url" placeholder="https://lmofsuat.leemanpaper.com/main/login.html"
-                   value="${escapeHtml(saved.url || demo)}"></label>
+            <input id="lm-url" readonly placeholder="正在读取本机配置…"></label>
           <label class="lm-f"><span>LM 账号</span>
-            <input id="lm-account" autocomplete="username" value="${escapeHtml(saved.account || "")}"></label>
+            <input id="lm-account" readonly></label>
           <label class="lm-f"><span>密码</span>
-            <input id="lm-password" type="password" autocomplete="current-password" placeholder="只在内存里过一遍"></label>
+            <input id="lm-password" type="password" autocomplete="off" placeholder="正在读取本机配置…"></label>
           <label class="lm-f"><span>组织（自动带出）</span>
             <input id="lm-org" placeholder="留空即可，填账号后自动带出"
                    value="${escapeHtml(saved.org || "")}"></label>
@@ -108,7 +106,7 @@ function renderLiman(m) {
       <div class="lm-card">
         <div class="lm-head"><div class="lm-title">执行结果</div></div>
         <div class="lm-result" id="lm-result">
-          <div class="lm-empty">还没有执行。填写账号信息后，点击「开始登录」或「查询」。</div>
+          <div class="lm-empty">还没有执行。点击「开始登录」，或输入服务单号后点击「查询」。</div>
         </div>
       </div>
 
@@ -119,6 +117,33 @@ function renderLiman(m) {
     </div>`;
 
   lmRenderRun();
+  lmLoadProfile(document.getElementById("lm-url"));
+}
+
+async function lmLoadProfile(urlField) {
+  const passwordField = document.getElementById("lm-password");
+  try {
+    const r = await apiGet("/api/modules/liman/profile");
+    if (!r?.success || !r.data?.url || !r.data?.account) throw new Error("配置不可用");
+    if (!urlField?.isConnected) return;
+    urlField.value = r.data.url;
+    document.getElementById("lm-account").value = r.data.account;
+    LM.hasPassword = r.data.has_password === true;
+    LM.profileReady = true;
+    passwordField.readOnly = LM.hasPassword;
+    passwordField.value = "";
+    passwordField.placeholder = LM.hasPassword ? "已在本机保存，无需填写" : "请输入密码";
+  } catch (e) {
+    if (urlField?.isConnected) urlField.placeholder = "读取本机配置失败，请刷新页面";
+  }
+}
+
+function lmCredentials() {
+  if (!LM.profileReady) { toast("本机配置尚未就绪，请稍后重试或刷新页面"); return null; }
+  if (LM.hasPassword) return { use_saved: true };
+  const password = document.getElementById("lm-password")?.value || "";
+  if (!password) { toast("请输入密码；已保存的密码仅可在本机页面使用"); return null; }
+  return { url: lmVal("lm-url"), account: lmVal("lm-account"), password };
 }
 
 function lmRenderRun() {
@@ -175,14 +200,9 @@ function lmVal(id) {
 
 async function lmLogin() {
   if (LM.running) return;
-  const url = lmVal("lm-url");
-  const account = lmVal("lm-account");
-  const password = (document.getElementById("lm-password") || {}).value || "";
+  const credentials = lmCredentials();
+  if (!credentials) return;
   const org = lmVal("lm-org");
-
-  if (!url) { toast("先填登录地址"); return; }
-  if (!account) { toast("先填 LM 账号"); return; }
-  if (!password) { toast("先填密码"); return; }
 
   const headless = !lmHeaded();
   LM.running = true;
@@ -193,9 +213,7 @@ async function lmLogin() {
   let res = null;
   try {
     res = await apiPost("/api/modules/liman/run", {
-      url,
-      account,
-      password,
+      ...credentials,
       org_code: org,
       login_method: "lm",
       headless,
@@ -212,22 +230,17 @@ async function lmLogin() {
   if (btn) { btn.classList.remove("disabled"); btn.innerText = "开始登录"; }
 
   if (error) { toast(error); return; }
-  lmRemember({ url, account, org });
+  lmRemember({ org });
   toast(data.ok ? "登录成功，已拿到会话" : (data.message || "登录失败"));
 }
 
 async function lmTicket() {
   if (LM.running) return;
-  const url = lmVal("lm-url");
-  const account = lmVal("lm-account");
-  const org = lmVal("lm-org");
-  const password = (document.getElementById("lm-password") || {}).value || "";
   const no = lmVal("lm-ticket-no");
-
-  if (!url) { toast("先填登录地址"); return; }
-  if (!account) { toast("先填 LM 账号"); return; }
-  if (!password) { toast("先填密码"); return; }
   if (!no) { toast("先填服务单号"); return; }
+  const credentials = lmCredentials();
+  if (!credentials) return;
+  const org = lmVal("lm-org");
 
   LM.running = true;
   LM.lastRun = { label: "服务单查询", kind: "ticket", headless: true, pending: true };
@@ -250,9 +263,7 @@ async function lmTicket() {
   let res = null;
   try {
     res = await apiPost("/api/modules/liman/ticket", {
-      url,
-      account,
-      password,
+      ...credentials,
       org_code: org,
       login_method: "lm",
       service_no: no,
@@ -271,7 +282,7 @@ async function lmTicket() {
   if (LM.timer) { clearInterval(LM.timer); LM.timer = null; }
   if (btn) { btn.classList.remove("disabled"); btn.innerText = "查询"; }
   if (error) { toast(error); return; }
-  lmRemember({ url, account, org, ticket: no });
+  lmRemember({ org, ticket: no });
   toast(d.found ? "已返回第一条服务单" : (d.message || "没查到"));
 }
 
@@ -654,6 +665,5 @@ function lmCopyMcp() {
 }
 
 function lmOpenDemo() {
-  const url = lmVal("lm-url") || `${location.origin}/api/modules/liman/demo/login.html`;
-  window.open(url, "_blank");
+  window.open(`${location.origin}/api/modules/liman/demo/login.html`, "_blank", "noopener");
 }
