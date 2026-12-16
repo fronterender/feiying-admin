@@ -21,7 +21,68 @@ const ML = {
   q: "",
   view: "none",   // none | read | compose
   draft: null,
+  demo: null,
 };
+
+// The preview uses only in-memory fixtures. Never fall back to the mail API in this mode.
+function mlDemoData() {
+  const group = { id: "demo-shipping", name: "我的分组", rules: ["shipping.example.test"] };
+  const examples = [
+    ["设备序列号清单（演示）", "序列号明细.xlsx", "sn", ["产品", "SN 码"], [["演示设备 A", "00001234"], ["演示设备 B", "00001235"]]],
+    ["发货明细（演示）", "发货明细.xlsx", "shipping", ["产品", "数量", "目的地"], [["演示设备 A", "2", "苏州"]]],
+    ["配件发货通知（演示）", "配件清单.xlsx", "shipping", ["产品", "数量", "目的地"], [["演示配件", "5", "杭州"]]],
+  ];
+  const inbox = Array.from({ length: 48 }, (_, i) => {
+    const example = examples[i];
+    const date = `2026-01-${i < 24 ? "15" : "14"} ${String(23 - (i % 24)).padStart(2, "0")}:30`;
+    return {
+      uid: 48 - i,
+      subject: example?.[0] || `演示邮件 ${i + 1} · ${["项目进度", "服务通知", "交付提醒"][i % 3]}`,
+      from: example ? "演示物流组 <orders@shipping.example.test>" : "演示项目组 <team@example.test>",
+      to: "演示收件箱 <preview@example.test>",
+      date, time: date.slice(5), seen: i % 3 === 2,
+      text: example ? `这是模拟的发货邮件。你可以在「数据收集」里选择「${group.name}」，查看附件的汇总效果。` : "这是一封示例邮件，仅用于体验收件和阅读界面，不包含真实业务数据。",
+      attachments: example ? [{ name: example[1], size: 4096 }] : [],
+      group: example ? group.id : "",
+    };
+  });
+  const collection = {
+    matching_mail: examples.length, excel_files: examples.length, parsed_files: examples.length,
+    issue_count: 0, issues: [], sources: [], sn: { fields: [], rows: [] }, shipping: { fields: [], rows: [] },
+  };
+  examples.forEach(([, file, key, fields, rows], i) => {
+    const mail = inbox[i];
+    collection.sources.push({ subject: mail.subject, sent_at: mail.date, file, sheet: "明细" });
+    collection[key].fields = fields;
+    rows.forEach((cells, line) => collection[key].rows.push({ source: i, line: line + 2, cells: cells.map((v, j) => [j, v]) }));
+  });
+  const sent = [{ ...inbox[0], uid: 1, subject: "交付信息确认（演示）", from: inbox[0].to,
+    to: inbox[0].from, seen: true, text: "这是一封模拟的已发送邮件，没有实际投递。", attachments: [] }];
+  return { group, inbox, sent, collection };
+}
+
+function mlResetMailboxView() {
+  Object.assign(ML, { folder: "INBOX", group: "", groups: [], items: [], total: null,
+    hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
+  ++ML.loadSeq;
+  ++ML.readSeq;
+}
+
+function mlSkipLogin() {
+  if (ML.demo || !document.getElementById("ml-skip-btn") || document.getElementById("ml-login-btn")?.disabled) return;
+  mlResetMailboxView();
+  ML.demo = mlDemoData();
+  mlPaint();
+}
+
+function mlDemoList(page) {
+  const keyword = ML.q.toLowerCase();
+  const folder = ML.folder === "Sent" ? ML.demo.sent : ML.demo.inbox;
+  const items = folder.filter((mail) => (!ML.group || mail.group === ML.group) &&
+    (!keyword || [mail.subject, mail.from, mail.text].some((v) => v.toLowerCase().includes(keyword))));
+  return { success: true, data: { items: items.slice((page - 1) * ML.pageSize, page * ML.pageSize),
+    total: items.length, has_more: page * ML.pageSize < items.length } };
+}
 
 function mlEsc(s) {
   return escapeHtml(s == null ? "" : String(s));
@@ -38,7 +99,7 @@ async function renderMail() {
   content.classList.add("ml-mode");
   content.innerHTML =
     '<div class="ml-root" id="ml-root"><div class="ml-loading">正在加载…</div></div>';
-  await mlRefreshAccounts();
+  if (!ML.demo) await mlRefreshAccounts();
   await mlPaint();
 }
 
@@ -69,6 +130,11 @@ async function mlRefreshGroups() {
 }
 
 async function mlPaint() {
+  if (ML.demo) {
+    ML.groups = [ML.demo.group];
+    mlShell();
+    return mlLoad();
+  }
   const acc = mlAcc();
   if (!acc || !acc.has_password) {
     ML.groups = [];
@@ -107,6 +173,8 @@ function mlLoginView(errText, okText) {
     <div class="ml-card">
       <div class="ml-card-hd">MD 邮箱</div>
       <div class="ml-card-sub">用邮箱账号密码登录，收件走 IMAP、发信走 SMTP，账号只存在本机。</div>
+      <button type="button" class="ml-btn wide ml-skip" id="ml-skip-btn" onclick="mlSkipLogin()">跳过验证</button>
+      <p class="ml-skip-note">仅进入演示邮箱，不验证或连接正式账号。</p>
       <label class="ml-field"><span>邮箱地址</span>
         <input id="ml-email" placeholder="name@company.com" value="${preset ? mlEsc(preset.email) : ""}">
       </label>
@@ -180,6 +248,7 @@ function mlUseSaved(id) {
 }
 
 async function mlDoLogin() {
+  if (ML.demo) return;
   const email = (document.getElementById("ml-email").value || "").trim();
   const pwd = document.getElementById("ml-pwd").value || "";
   const hint = document.getElementById("ml-hint");
@@ -227,7 +296,9 @@ async function mlDoLogin() {
       "发件一般是 465（SSL 直连）、587（STARTTLS）或 25（不加密）";
     return;
   }
+  const skip = document.getElementById("ml-skip-btn");
   btn.disabled = true;
+  if (skip) skip.disabled = true;
   btn.textContent = "正在连服务器…";
   hint.className = "ml-hint busy";
   hint.textContent = "正在用 IMAP 登录校验，通常 1-5 秒" + (autoPort.length ? "（端口留空，按 " + autoPort.join("、") + "）" : "");
@@ -257,11 +328,12 @@ async function mlDoLogin() {
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
-  if (!r.success) {
+  if (!r?.success) {
     btn.disabled = false;
+    if (skip) skip.disabled = false;
     btn.textContent = "登录";
     hint.className = "ml-hint";
-    hint.textContent = r.message || "登录失败";
+    hint.textContent = r?.message || "登录失败";
     return;
   }
   await mlRefreshAccounts();
@@ -287,8 +359,8 @@ function mlTabsHtml() {
   return `
     <span class="ml-tab ${!ML.group && ML.folder === "INBOX" ? "on" : ""}" data-folder="INBOX" onclick="mlPickFolder('INBOX')">收件箱</span>
     <span class="ml-tab ${!ML.group && ML.folder === "Sent" ? "on" : ""}" data-folder="Sent" onclick="mlPickFolder('Sent')">已发送</span>
-    <button type="button" class="ml-tab-add ml-tab-create" onclick="mlGroupMgr('', true)">＋ 添加分组</button>
-    ${ML.groups.length ? '<button type="button" class="ml-tab-add" onclick="mlGroupMgr()">管理分组</button>' : ""}`;
+    ${ML.demo ? "" : '<button type="button" class="ml-tab-add ml-tab-create" onclick="mlGroupMgr(\'\', true)">＋ 添加分组</button>'}
+    ${!ML.demo && ML.groups.length ? '<button type="button" class="ml-tab-add" onclick="mlGroupMgr()">管理分组</button>' : ""}`;
 }
 
 function mlRepaintTabs() {
@@ -328,17 +400,18 @@ function mlRepaintGroupTree() {
 
 function mlShell() {
   const root = document.getElementById("ml-root");
-  const acc = mlAcc();
+  const mailbox = ML.demo ? "演示收件箱" : (mlAcc()?.email || "");
   root.innerHTML = `
+  ${ML.demo ? '<div class="ml-demo-banner"><strong>测试环境</strong><span>仅使用模拟数据，不连接正式邮箱</span></div>' : ""}
   <div class="ml-bar">
-    <span class="ml-acc" title="${mlEsc(acc ? acc.email : "")}">${mlEsc(acc ? acc.email : "")}</span>
+    <span class="ml-acc" title="${mlEsc(mailbox)}">${mlEsc(mailbox)}</span>
     <input class="ml-search" id="ml-q" placeholder="搜主题、发件人、正文（回车）" value="${mlEsc(ML.q)}"
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
     <button class="ml-btn" onclick="mlLoad()">刷新</button>
     <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
     <button class="ml-btn primary" onclick="mlCompose()">写信</button>
-    <button class="ml-btn" onclick="mlLogout()">退出</button>
+    <button class="ml-btn" onclick="mlLogout()">${ML.demo ? "返回登录" : "退出"}</button>
   </div>
   <div class="ml-main">
     <div class="ml-list-wrap">
@@ -429,7 +502,7 @@ async function mlLoad(page) {
 
   let r;
   try {
-    r = await apiGet(mlListUrl((page - 1) * ML.pageSize));
+    r = ML.demo ? mlDemoList(page) : await apiGet(mlListUrl((page - 1) * ML.pageSize));
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
@@ -581,9 +654,12 @@ async function mlOpen(uid) {
   if (v) v.innerHTML = '<div class="ml-view-empty">正在打开…</div>';
   let r = null;
   try {
-    r = await apiGet(
-      "/api/modules/mail/read?uid=" + uid + "&folder=" + encodeURIComponent(ML.folder)
-    );
+    if (ML.demo) {
+      const mail = ML.items.find((item) => item.uid === uid);
+      r = mail ? { success: true, data: mail } : { success: false, message: "未找到演示邮件" };
+    } else {
+      r = await apiGet("/api/modules/mail/read?uid=" + uid + "&folder=" + encodeURIComponent(ML.folder));
+    }
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
@@ -672,7 +748,7 @@ function mlCompose(reply) {
     </div>
     <textarea class="ml-cp-body" id="ml-body" placeholder="正文…">${mlEsc(sd.body || "")}</textarea>
     <div class="ml-cp-ft">
-      <button class="ml-btn primary" id="ml-send-btn" onclick="mlSend()">发送</button>
+      <button class="ml-btn primary" id="ml-send-btn" onclick="mlSend()">${ML.demo ? "模拟发送" : "发送"}</button>
       <button class="ml-btn" onclick="mlViewEmpty()">取消</button>
       <span class="ml-hint" id="ml-send-hint" style="margin-top:0"></span>
     </div>
@@ -700,6 +776,17 @@ async function mlSend() {
   if (!body.trim()) {
     hint.className = "ml-hint";
     hint.textContent = "正文是空的";
+    return;
+  }
+  if (ML.demo) {
+    const date = new Date().toLocaleString("sv-SE").slice(0, 16);
+    const uid = (ML.demo.sent[0]?.uid || 0) + 1;
+    ML.demo.sent.unshift({ uid, to, from: "演示收件箱 <preview@example.test>", subject,
+      date, time: date.slice(5), seen: true, text: body, attachments: [] });
+    ML.draft = null;
+    toast("模拟发送成功，未投递真实邮件");
+    mlViewEmpty();
+    if (ML.folder === "Sent") mlLoad();
     return;
   }
   ML.draft = { to, cc, subject, body };
@@ -730,7 +817,8 @@ async function mlSend() {
 
 function mlCollectOpen() {
   const root = document.getElementById("ml-root");
-  if (!root || !ML.active || root.querySelector(".ml-collect")) return;
+  if (!root || (!ML.demo && !ML.active) || root.querySelector(".ml-collect")) return;
+  const demo = ML.demo;
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
@@ -749,7 +837,7 @@ function mlCollectOpen() {
         </select>
         <button class="ml-btn primary" type="submit" ${hasGroups ? "" : "disabled"}>执行</button>
       </div>
-      <p class="ml-collect-status" role="status">扫描所选分组的全部收件邮件，不受邮箱分页影响，不会修改邮件状态。</p>
+      <p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "扫描所选分组的全部收件邮件，不受邮箱分页影响，不会修改邮件状态。"}</p>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
         <button class="ml-btn" type="button" role="tab" id="ml-collect-sn" aria-selected="true" aria-controls="ml-collect-grid" data-key="sn">SN 汇总表</button>
         <button class="ml-btn" type="button" role="tab" id="ml-collect-shipping" aria-selected="false" aria-controls="ml-collect-grid" data-key="shipping" tabindex="-1">发货清单总表</button>
@@ -835,7 +923,7 @@ function mlCollectOpen() {
   };
   dialog.querySelector("form").onsubmit = async (event) => {
     event.preventDefault();
-    if (busy || !select.value || account !== ML.active) return;
+    if (busy || !select.value || account !== ML.active || demo !== ML.demo) return;
     const group = select.value;
     busy = true;
     data = null;
@@ -846,14 +934,18 @@ function mlCollectOpen() {
     issues.hidden = true;
     paint();
     try {
-      // Excel contents are served only by the local same-origin endpoint.
-      const response = await fetch("/api/modules/mail/collect", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ account, group }), cache: "no-store",
-      });
-      const r = await response.json();
+      let r;
+      if (demo) {
+        r = group === demo.group.id ? { success: true, data: demo.collection } : { success: false, message: "未找到演示分组" };
+      } else {
+        const response = await fetch("/api/modules/mail/collect", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ account, group }), cache: "no-store",
+        });
+        r = await response.json();
+      }
       if (!r?.success || !r.data) throw new Error(r?.message || "数据收集失败");
-      if (!dialog.open || !dialog.isConnected || account !== ML.active) return;
+      if (!dialog.open || !dialog.isConnected || account !== ML.active || demo !== ML.demo) return;
       data = r.data;
       status.textContent = `匹配 ${data.matching_mail} 封邮件 · 找到 ${data.excel_files} 个 Excel · 成功读取 ${data.parsed_files} 个` +
         (data.issue_count ? ` · 有 ${data.issue_count} 项未完成，详见下方` : "");
@@ -907,6 +999,7 @@ function mlGroupFields(g = {}) {
 }
 
 function mlGroupMgr(okText = "", createOnly = false) {
+  if (ML.demo) return;
   let mask = document.getElementById("ml-gmask");
   if (!mask) {
     mask = document.createElement("div");
@@ -952,6 +1045,7 @@ function mlGroupMgr(okText = "", createOnly = false) {
 }
 
 async function mlGroupSave(id, btn) {
+  if (ML.demo) return;
   const mask = document.getElementById("ml-gmask");
   if (!mask) return;
   const row = id
@@ -998,6 +1092,7 @@ async function mlGroupSave(id, btn) {
 }
 
 async function mlGroupDel(id, btn) {
+  if (ML.demo) return;
   const g = ML.groups.find((x) => x.id === id);
   if (!g) return;
   if (!window.confirm(`删除分组「${g.name}」？分组里的邮件不会被删除，只是不再归类显示。`)) return;
@@ -1036,6 +1131,12 @@ async function mlGroupDel(id, btn) {
 /* ---------------- 账号操作 ---------------- */
 
 async function mlLogout() {
+  if (ML.demo) {
+    ML.demo = null;
+    mlResetMailboxView();
+    mlLoginView();
+    return;
+  }
   try {
     await apiPost("/api/modules/mail/logout", {});
   } catch (e) {
@@ -1052,6 +1153,7 @@ async function mlLogout() {
 }
 
 async function mlRemove(id) {
+  if (ML.demo) return;
   try {
     await apiPost("/api/modules/mail/remove", { id });
   } catch (e) {

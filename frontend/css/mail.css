@@ -255,6 +255,20 @@
   font-size: 13.5px;
 }
 
+.ml-btn.wide.ml-skip { margin-top: 8px; }
+.ml-skip-note { margin: 6px 0 0; text-align: center; color: var(--sub); font-size: 12px; }
+.ml-demo-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  flex: none;
+  gap: 4px 10px;
+  padding: 8px 16px;
+  background: #fff7df;
+  border-bottom: 1px solid #f0dfab;
+  color: #684b0e;
+}
+
 .ml-hint {
   margin-top: 12px;
   font-size: 12px;
