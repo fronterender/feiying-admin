@@ -752,7 +752,10 @@
 /* ---------------- 邮件分组 ---------------- */
 
 .ml-group-tree, .ml-group-mail-list { list-style: none; margin: 0; padding: 0; }
-.ml-group-tree { padding: 4px 0; border-bottom: 1px solid var(--line); }
+.ml-group-section { border-bottom: 1px solid var(--line); }
+.ml-group-directory { margin-left: 18px; border-left: 1px solid var(--line); }
+.ml-group-directory[hidden] { display: none; }
+.ml-group-no-groups { margin: 0; padding: 8px 14px 12px; color: var(--sub); font-size: 12px; }
 .ml-group-toggle {
   display: flex;
   align-items: center;
