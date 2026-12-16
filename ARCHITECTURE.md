@@ -827,13 +827,15 @@ frontend/
 
 ## 工具页（侧栏「工具」）
 
-`?page=tools`（子页 `&tab=mcp|miaoda|proxy`），`frontend/js/tools.js` + `src/tools.rs` + `src/mcp_proxy.rs`。侧栏放在工作台分组（模块广场、日志检索之后）。
+`?page=tools`（子页 `&tab=mcp|miaoda|hana|proxy|test`），`frontend/js/tools.js` + `src/tools.rs` + `src/mcp_proxy.rs`。侧栏放在工作台分组（模块广场、日志检索之后）。
 
 **MCP 连接测试**（`POST /api/tools/mcp/probe`，body `{url, headers}`）：向 streamable HTTP 端点发一次 JSON-RPC `initialize`（`protocolVersion=2025-06-18`，clientInfo `feiying-platform`），`Accept: application/json, text/event-stream`；响应为 SSE 时逐行取 `data:` 里的 JSON。成功后返回 `server.name/version`、`protocolVersion`、`mcp-session-id`、耗时与传输类型，页面显示「握手成功 + 服务/协议/耗时/传输/会话」；失败返回 `ok:false` 与原因（超时、HTTP 状态、非 JSON-RPC、JSON-RPC error），并附截断的原始响应。只验连通性，不做 `tools/list` 或调用。
 
 **妙搭数据库连接**（`GET/POST /api/tools/miaoda/conns`、`DELETE /api/tools/miaoda/conns/{id}`）：字段 `kind(mysql|postgres)/name/host/port/db/user/password/note`，整文件加密保存；表单可粘贴整串连接地址（`postgresql://user:pass@host:5432/db`、`mysql://...`、`jdbc:` 前缀或裸 `host:5432/db`）自动解析出各字段，切换类型时端口在 3306/5432 之间跟随。
 
 **测试连接**（`POST /api/tools/miaoda/test`，body `{id?, kind, host, port, db, user, password?}`）：真实握手 + 查版本。PostgreSQL 走 `tokio-postgres` + rustls TLS（`sslmode=require`，`select version()`），MySQL 走 `mysql_async`（`SELECT VERSION()`），整体 10 秒超时。表单上的「测试连接」用当前填写的值（不必先保存），列表行上的「测试」传 `id`，密码由后端从已存配置补齐。成功返回 `{ok, ms, version}`，失败 `{ok:false, ms, error}`（连接被拒/超时/认证失败/TLS 证书不受信都转成中文提示）。妙搭的 PG 网关强制 SSL，明文握手会被拒（`invalid value for parameter "ssl": "required"`），所以 PG 侧固定先发 SSLRequest 再走 TLS，根证书取自系统钥匙串。。整文件 `.data/miaoda_conns.json` 加密落盘（0600），列表只回 `hasPassword`，密码不出现在页面上；编辑时密码留空表示不改动。前端三列表单，列表行支持编辑 / 删除。
+
+**SAP HANA 租户数据库**（`src/tools.rs`，`hdbconnect` 驱动）：表单字段 `name/host/port(默认 30015)/user/password/tls(off|insecure)/note`，配置整文件加密存 `.data/hana_conns.json`（0600），列表只回 `hasPassword`，编辑时密码留空表示不改动。接口：`GET/POST /api/tools/hana/conns`、`DELETE /api/tools/hana/conns/{id}`；`POST /api/tools/hana/test`（握手 + `SELECT VERSION FROM M_DATABASE`，失败兜底 `DUMMY`，再读 `CURRENT_SCHEMA` 与 `SYS.SCHEMAS` 模式列表）；`POST /api/tools/hana/tables`（`SYS.TABLES` + `SYS.VIEWS` 合并去重排序）；`POST /api/tools/hana/columns`（`SYS.TABLE_COLUMNS`，空结果回退 `SYS.VIEW_COLUMNS`）；`POST /api/tools/hana/query`（只读：只放行 `SELECT / WITH / EXPLAIN`，多语句拦截，行数默认 200、上限 1000，超出标记截断）。驱动是同步实现，包在 `spawn_blocking` + 超时里跑（连接/元数据 15–20 秒，查询 30 秒）；请求表单值优先，缺的字段（尤其密码）按 `id` 从已存配置补齐；认证失败、连接被拒、超时、DNS 解析、TLS 握手都翻成中文提示。前端：模式（Schema）下拉 + 表名筛选 + 左侧表/视图列表 + 右侧字段 chips 与结果表格 + SQL 输入框；点表自动跑 `SELECT TOP 100 * FROM "SCHEMA"."TABLE"`。
 
 **MCP 转发**（`src/mcp_proxy.rs`）：平台自己当一个 MCP 网关，对外暴露 `http://127.0.0.1:8899/api/mcp`，把客户端的 JSON-RPC 原样转发给一个上游 MCP 服务。
 
@@ -2754,3 +2756,16 @@ PDFV.annots = PDFV.annots.filter((x) => !(x.draft && !x.note));
 - 计数文案：`95 封`（全部加载完）/ `95 封，已显示 40 封`；分组未扫完时 `「公司邮件」已显示 40 封`，扫到底显示 `「公司邮件」47 封`。
 
 **验收**（IMAP 桩 95 封，其中 47 封 lusterinc）：接口 offset 0/40/80 → 40/40/15 封，has_more true/true/false；分组 offset 0/40 → 40/7 封、total null→47；无头浏览器滚动：40 → 80 → 95（底部「没有更多了」）；分组 40 → 47。截图 `shots/mail-scroll-all.png`、`shots/mail-scroll-group.png`。
+
+## v5.35 工具页新增 SAP HANA 租户数据库
+
+**需求**：在「工具」里加一个 SAP HANA 租户库工具，填用户名、密码、服务器地址、端口登录后查数据库和数据表。
+
+**实现**
+
+- 依赖：`Cargo.toml` 加 `hdbconnect = "0.33"`（纯 Rust rustls，默认带 sync/async）。
+- 后端 `src/tools.rs`：`HanaConn` 配置存 `.data/hana_conns.json`（secure_store 加密 0600）；`HanaCredReq` 表单值优先、按 id 补已存密码；`hana_connect` 走 `ConnectParamsBuilder`，`tls=insecure` 时跳过证书校验。接口：连接配置增删查、`/test`（版本/当前模式/模式列表）、`/tables`、`/columns`、`/query`；同步驱动放 `spawn_blocking` 内并加超时；错误按认证失败/拒绝/超时/DNS/TLS 分类转中文。
+- 查询安全：只允许 `SELECT / WITH / EXPLAIN`，拦截 `;` 多语句；SQL 字面量单引号转义；标识符双引号转义；结果行截断到上限。
+- 前端 `tools.js`/`tools.css`：新增 `tool-tab-hana` 标签与面板；保存/编辑/删除/连接，测试成功自动加载模式与表；左侧表名筛选列表，右侧字段列表 + 结果表格（NULL 标记、截断提示、行计数与耗时），底部 SQL 框执行只读查询。
+
+**验收**：本机无真实 HANA 环境——接口自检：空表单拦「请填写服务器地址」；不可达端口返回中文「连接被拒绝」提示；保存/列表/按 id 补密码取表/删除链路正常；`DELETE FROM T` 被拦「只支持查询语句」。无头浏览器：面板 11 个控件就位、函数绑定、无 JS 异常，失败连接红条提示正常。截图 `shots/hana-tab.png`、`shots/hana-test-fail.png`。真实库连通与表/字段/数据浏览需用客户 HANA 环境验收。

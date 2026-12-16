@@ -126,3 +126,43 @@
 
 .tool-btn.danger { color: #d83931; border-color: #ffd8d4; }
 .tool-btn.danger:hover { background: #fff1ee; }
+
+/* SAP HANA 租户数据库 */
+.hana-bar { display: flex; align-items: flex-end; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid #f2f3f5; margin-bottom: 12px; flex-wrap: wrap; }
+.hana-schema-f { width: 240px; }
+.hana-status { font-size: 12.5px; color: var(--sub); padding-bottom: 9px; }
+.hana-status.bad { color: #d4380d; word-break: break-all; }
+.hana-split { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 14px; }
+.hana-side { border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; min-height: 360px; max-height: 640px; overflow: hidden; }
+.hana-side-head { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #f2f3f5; font-size: 12.5px; color: #4e5969; }
+.hana-side-head input { height: 30px; border: 1px solid var(--line); border-radius: 7px; padding: 0 8px; font-size: 12.5px; outline: none; font-family: inherit; }
+.hana-side-head input:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+.hana-tables { flex: 1; overflow: auto; padding: 4px; }
+.hana-tbl-item { display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 7px; cursor: pointer; font-size: 12.5px; color: #1f2329; }
+.hana-tbl-item:hover { background: #f7f8fa; }
+.hana-tbl-item.active { background: #eef4ff; color: #2f6bff; }
+.hana-tbl-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hana-tbl-type { font-size: 11px; color: var(--muted); flex: none; }
+.hana-tbl-item.active .hana-tbl-type { color: #2f6bff; }
+.hana-main { min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.hana-tbl-head { font-size: 13.5px; font-weight: 600; color: #1f2329; min-height: 20px; }
+.hana-tbl-full { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hana-result { min-height: 36px; }
+.hana-cols { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; padding: 8px 10px; background: #f7f8fa; border-radius: 8px; }
+.hana-cols-title { font-size: 12px; color: #8f959e; margin-right: 2px; }
+.hana-col { font-size: 12px; color: #1f2329; background: #fff; border: 1px solid #e5e6eb; border-radius: 5px; padding: 2px 6px; white-space: nowrap; }
+.hana-col em { font-style: normal; color: #8f959e; font-size: 11px; margin-left: 2px; }
+.hana-grid-meta { font-size: 12px; color: #8f959e; margin-bottom: 6px; }
+.hana-grid-wrap { border: 1px solid var(--line); border-radius: 8px; overflow: auto; max-height: 420px; }
+.hana-grid { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+.hana-grid th { position: sticky; top: 0; background: #f7f8fa; text-align: left; font-weight: 600; color: #4e5969; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; z-index: 1; }
+.hana-grid td { padding: 7px 10px; border-bottom: 1px solid #f2f3f5; color: #1f2329; white-space: nowrap; max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+.hana-grid tr:last-child td { border-bottom: none; }
+.hana-grid tbody tr:hover td { background: #fafbfc; }
+.hana-grid-empty { text-align: center; color: #8f959e; padding: 22px 10px !important; }
+.hana-null { color: #b0b6bf; font-style: italic; }
+.hana-err { font-size: 12.5px; color: #d4380d; background: #fff7f5; border: 1px solid #ffd8d0; border-radius: 8px; padding: 10px 12px; word-break: break-all; line-height: 1.6; }
+.hana-sql { border-top: 1px solid #f2f3f5; padding-top: 10px; }
+.hana-sql-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; color: #8f959e; }
+.hana-sql textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; line-height: 1.55; color: #1f2329; background: #fff; outline: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hana-sql textarea:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }

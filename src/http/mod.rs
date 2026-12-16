@@ -53,6 +53,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tools/miaoda/conns/:id", delete(crate::tools::remove_conn))
         .route("/api/tools/miaoda/test", post(crate::tools::test_conn))
         .route(
+            "/api/tools/hana/conns",
+            get(crate::tools::hana_list_conns).post(crate::tools::hana_save_conn),
+        )
+        .route("/api/tools/hana/conns/:id", delete(crate::tools::hana_remove_conn))
+        .route("/api/tools/hana/test", post(crate::tools::hana_test))
+        .route("/api/tools/hana/tables", post(crate::tools::hana_tables))
+        .route("/api/tools/hana/columns", post(crate::tools::hana_columns))
+        .route("/api/tools/hana/query", post(crate::tools::hana_query))
+        .route(
             "/api/tools/mcp/proxy",
             get(crate::mcp_proxy::get_cfg).post(crate::mcp_proxy::save_cfg),
         )

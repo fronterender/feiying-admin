@@ -46,6 +46,7 @@ tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
 mysql_async = "0.37.1"
+hdbconnect = "0.33"
 rust-embed = { version = "8", optional = true }
 lopdf = "0.48.0"
 native-tls = "0.2"
