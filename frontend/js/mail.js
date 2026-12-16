@@ -397,62 +397,93 @@ function mlGroupRuleText(g) {
 
 function mlTabsHtml() {
   return `
-    <span class="ml-tab ${!ML.group && ML.folder === "INBOX" ? "on" : ""}" data-folder="INBOX" onclick="mlPickFolder('INBOX')">收件箱</span>
-    <span class="ml-tab ${!ML.group && ML.folder === "Sent" ? "on" : ""}" data-folder="Sent" onclick="mlPickFolder('Sent')">已发送</span>
-    <button type="button" class="ml-tab-add ml-tab-create" onclick="mlGroupMgr('', true)">＋ 添加分组</button>
-    ${ML.groups.length ? '<button type="button" class="ml-tab-add" onclick="mlGroupMgr()">管理分组</button>' : ""}`;
+    <div class="ml-folder-tabs" role="tablist" aria-label="邮箱视图">
+      <button type="button" role="tab" class="ml-tab ${!ML.groupsOpen && ML.folder === "INBOX" ? "on" : ""}"
+        aria-selected="${!ML.groupsOpen && ML.folder === "INBOX"}" aria-controls="ml-list" onclick="mlPickFolder('INBOX')">收件箱</button>
+      <button type="button" role="tab" class="ml-tab ${!ML.groupsOpen && ML.folder === "Sent" ? "on" : ""}"
+        aria-selected="${!ML.groupsOpen && ML.folder === "Sent"}" aria-controls="ml-list" onclick="mlPickFolder('Sent')">已发送</button>
+      <button type="button" role="tab" class="ml-tab ${ML.groupsOpen ? "on" : ""}"
+        aria-selected="${ML.groupsOpen}" aria-controls="ml-list" onclick="mlPickGroups()">我的分组</button>
+    </div>
+    ${ML.groupsOpen ? '<button type="button" class="ml-tab-add ml-tab-create" onclick="mlGroupMgr(\'\', true)">＋ 添加分组</button>' : ""}`;
 }
 
 function mlRepaintTabs() {
   const el = document.getElementById("ml-tabs");
-  if (el) el.innerHTML = mlTabsHtml();
+  if (el) {
+    const focused = el.contains(document.activeElement) && document.activeElement.getAttribute("onclick");
+    el.innerHTML = mlTabsHtml();
+    if (focused) [...el.querySelectorAll("button")].find((button) => button.getAttribute("onclick") === focused)?.focus({ preventScroll: true });
+  }
   mlRepaintGroupTree();
 }
 
-function mlToggleGroups(button) {
-  ML.groupsOpen = !ML.groupsOpen;
-  button.setAttribute("aria-expanded", String(ML.groupsOpen));
-  document.getElementById("ml-group-directory").hidden = !ML.groupsOpen;
-  if (!ML.groupsOpen && ML.group) mlPickFolder("INBOX");
+function mlPickGroups() {
+  if (ML.groupsOpen && ML.group) {
+    ML.group = "";
+    ML.uid = 0;
+    ML.items = [];
+    ML.total = null;
+    ML.hasMore = false;
+    ML.page = 1;
+    ML.loading = false;
+    mlRepaintTabs();
+    mlViewEmpty();
+    return;
+  }
+  if (ML.groupsOpen) return;
+  ML.groupsOpen = true;
+  ML.group = "";
+  ML.folder = "INBOX";
+  ML.uid = 0;
+  ML.items = [];
+  ML.total = null;
+  ML.hasMore = false;
+  ML.page = 1;
+  ML.loading = false;
+  mlRepaintTabs();
+  mlViewEmpty();
+  mlLoad();
+}
+
+function mlEditGroup(id) {
+  if (ML.groups.some((g) => g.id === id)) mlGroupMgr("", false, id);
 }
 
 function mlRepaintGroupTree() {
   const list = document.getElementById("ml-list");
   if (!list) return;
-  const focused = document.activeElement;
-  const focusDirectory = focused?.matches(".ml-group-directory-toggle") && list.contains(focused);
-  const active = focused?.closest(".ml-group-node");
+  const active = document.activeElement?.closest(".ml-group-node");
   const focusGroup = active && list.contains(active) ? active.dataset.group : null;
   const groups = ML.groups.map((g, i) => {
     const open = ML.group === g.id;
     return `<li class="ml-group-node" data-group="${mlEsc(g.id)}">
-      <button type="button" class="ml-group-toggle" aria-expanded="${open}" aria-controls="ml-group-children-${i}"
-        aria-label="${mlEsc(g.name)}" title="${mlEsc(mlGroupRuleText(g))}" onclick="mlPickGroup(this.closest('.ml-group-node').dataset.group)">
-        <span class="ml-group-arrow" aria-hidden="true"></span><span class="ml-group-name">${mlEsc(g.name)}</span>
-      </button>
+      <div class="ml-group-heading">
+        <button type="button" class="ml-group-toggle" aria-expanded="${open}" aria-controls="ml-group-children-${i}"
+          aria-label="${mlEsc(g.name)}" title="${mlEsc(mlGroupRuleText(g))}" onclick="mlPickGroup(this.closest('.ml-group-node').dataset.group)">
+          <span class="ml-group-arrow" aria-hidden="true"></span><span class="ml-group-name">${mlEsc(g.name)}</span>
+        </button>
+        <button type="button" class="ml-group-edit" aria-label="编辑${mlEsc(g.name)}"
+          onclick="mlEditGroup(this.closest('.ml-group-node').dataset.group)">编辑</button>
+      </div>
       <div class="ml-group-children" id="ml-group-children-${i}" ${open ? "" : "hidden"}>
         ${open ? '<div id="ml-messages" class="ml-messages"></div>' : ""}
       </div>
     </li>`;
   }).join("");
   const oldMessages = list.querySelector("#ml-messages");
-  const scope = JSON.stringify([ML.folder, ML.group]);
+  const scope = JSON.stringify([ML.groupsOpen, ML.folder, ML.group]);
   const sameScope = list.dataset.scope === scope;
   list.dataset.scope = scope;
-  list.innerHTML = `<div class="ml-group-section">
-    <button type="button" class="ml-group-toggle ml-group-directory-toggle" aria-expanded="${ML.groupsOpen}"
-      aria-controls="ml-group-directory" onclick="mlToggleGroups(this)">
-      <span class="ml-group-arrow" aria-hidden="true"></span><span>我的分组</span>
-    </button>
-    <div id="ml-group-directory" class="ml-group-directory" ${ML.groupsOpen ? "" : "hidden"}>
-      ${groups ? `<ul class="ml-group-tree" aria-label="我的分组列表">${groups}</ul>` : '<p class="ml-group-no-groups">还没有分组，点击「添加分组」创建。</p>'}
-    </div>
-  </div>${ML.group ? "" : '<div id="ml-messages" class="ml-messages"></div>'}`;
+  list.innerHTML = ML.groupsOpen
+    ? `<div id="ml-group-directory" class="ml-group-directory">
+        ${ML.groups.length ? `<ul class="ml-group-tree" aria-label="我的分组列表">${groups}</ul>` : '<p class="ml-group-no-groups">还没有分组，点击「添加分组」创建。</p>'}
+      </div>`
+    : '<div id="ml-messages" class="ml-messages"></div>';
   if (sameScope && oldMessages) list.querySelector("#ml-messages")?.replaceWith(oldMessages);
-  if (focusDirectory) list.querySelector(".ml-group-directory-toggle")?.focus({ preventScroll: true });
-  else if (focusGroup) [...list.querySelectorAll(".ml-group-node")]
+  if (focusGroup) [...list.querySelectorAll(".ml-group-node")]
     .find((node) => node.dataset.group === focusGroup)?.querySelector(".ml-group-toggle")?.focus({ preventScroll: true });
-  document.getElementById("ml-pager").hidden = !!ML.group;
+  document.getElementById("ml-pager").hidden = ML.groupsOpen;
 }
 
 function mlShell() {
@@ -495,7 +526,8 @@ function mlViewEmpty() {
 }
 
 function mlPickFolder(f) {
-  if (!ML.group && ML.folder === f) return;
+  if (!ML.groupsOpen && ML.folder === f) return;
+  ML.groupsOpen = false;
   ML.group = "";
   ML.folder = f;
   ML.uid = 0;
@@ -507,7 +539,18 @@ function mlPickFolder(f) {
 
 function mlPickGroup(id, reload = false) {
   if (!ML.groups.some((g) => g.id === id)) return;
-  if (!reload && ML.group === id) return mlPickFolder("INBOX");
+  if (!reload && ML.group === id) {
+    ML.group = "";
+    ML.uid = 0;
+    ML.items = [];
+    ML.total = null;
+    ML.hasMore = false;
+    ML.page = 1;
+    ML.loading = false;
+    mlRepaintTabs();
+    mlViewEmpty();
+    return;
+  }
   ML.groupsOpen = true;
   ML.group = id;
   ML.folder = "INBOX";
@@ -539,6 +582,14 @@ function mlListUrl(offset) {
 }
 
 async function mlLoad(page) {
+  if (ML.groupsOpen && !ML.group) {
+    const demo = ML.demo, account = ML.active;
+    const seq = ++ML.loadSeq;
+    if (!demo) await mlRefreshGroups();
+    if (seq !== ML.loadSeq || demo !== ML.demo || account !== ML.active) return;
+    mlRepaintTabs();
+    return;
+  }
   const list = document.getElementById("ml-list");
   const messages = document.getElementById("ml-messages");
   if (!list || !messages) return;
@@ -621,6 +672,7 @@ function mlPaintGroupMore(error = "") {
 }
 
 function mlTurnPage(step) {
+  if (ML.groupsOpen && !ML.group) return;
   if (ML.group && step !== 1) return;
   if (ML.loading || (step === -1 && ML.page === 1) || (step === 1 && !ML.hasMore)) return;
   return mlLoad(ML.page + step);
@@ -1057,7 +1109,9 @@ function mlGroupFields(g = {}) {
     </div>`;
 }
 
-function mlGroupMgr(okText = "", createOnly = false) {
+function mlGroupMgr(okText = "", createOnly = false, editId = "") {
+  const selected = ML.groups.find((g) => g.id === editId);
+  if (!createOnly && !selected) return;
   let mask = document.getElementById("ml-gmask");
   if (!mask) {
     mask = document.createElement("div");
@@ -1068,7 +1122,7 @@ function mlGroupMgr(okText = "", createOnly = false) {
     };
     document.body.appendChild(mask);
   }
-  const rows = createOnly ? "" : ML.groups
+  const rows = createOnly ? "" : [selected]
     .map(
       (g) => `
     <div class="ml-grow" data-id="${mlEsc(g.id)}">
@@ -1082,7 +1136,7 @@ function mlGroupMgr(okText = "", createOnly = false) {
     .join("");
   mask.innerHTML = `
   <div class="ml-modal" role="dialog" aria-modal="true" aria-labelledby="ml-group-title" onclick="event.stopPropagation()">
-    <div class="ml-modal-hd" id="ml-group-title">${createOnly ? "添加分组" : "管理分组"}</div>
+    <div class="ml-modal-hd" id="ml-group-title">${createOnly ? "添加分组" : "编辑分组"}</div>
     <div class="ml-modal-sub">邮箱后缀和发件人名称至少填一项。多个发件人可用逗号或换行分隔，匹配任意一个名称即可。两项都填时，默认同时满足，也可选择满足任一。</div>
     <div class="ml-glist">
       ${createOnly ? `<form class="ml-grow ml-gnew" onsubmit="event.preventDefault(); mlGroupSave('', this.querySelector('button[type=submit]'))">
@@ -1097,7 +1151,7 @@ function mlGroupMgr(okText = "", createOnly = false) {
     </div>
   </div>`;
   mask.style.display = "flex";
-  if (createOnly) mask.querySelector(".ml-gname")?.focus();
+  mask.querySelector(".ml-gname")?.focus();
   const h = document.getElementById("ml-g-hint");
   if (h && okText) h.className = "ml-hint ok";
 }
@@ -1148,7 +1202,7 @@ async function mlGroupSave(id, btn) {
     mlPickGroup(group.id);
     return;
   }
-  mlGroupMgr("已保存");
+  mlGroupClose();
   if (ML.group === group.id) mlPickGroup(group.id, true);
   else mlRepaintTabs();
 }
@@ -1190,12 +1244,16 @@ async function mlGroupDel(id, btn) {
     ML.folder = "INBOX";
     ML.uid = 0;
     ML.items = [];
+    ML.total = null;
+    ML.hasMore = false;
+    ML.page = 1;
+    ML.loading = false;
     mlViewEmpty();
   }
-  mlGroupMgr("已删除");
+  mlGroupClose();
   mlRepaintTabs();
-  if (wasActive) mlLoad();
-  else mlRenderList();
+  if (wasActive && !ML.groupsOpen) mlLoad();
+  else if (!ML.groupsOpen) mlRenderList();
 }
 
 /* ---------------- 账号操作 ---------------- */
