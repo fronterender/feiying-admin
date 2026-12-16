@@ -222,7 +222,10 @@ impl MailGroup {
             .unwrap_or_else(|| if domain.is_none() { from.trim().to_lowercase() } else { String::new() });
         let sender_hit = self.senders.iter().any(|s| {
             let key = addr_of(s);
-            if key.contains('@') { key == addr } else { !name.is_empty() && s.to_lowercase() == name }
+            if key.contains('@') { return key == addr; }
+            let kw = s.trim().trim_matches('"').to_lowercase();
+            !name.is_empty() && !kw.is_empty()
+                && (name.contains(&kw) || kw.contains(&name))
         });
         let suffix_hit = domain.is_some_and(|host| self.rules.iter().any(|r| normalize_suffix(r) == host));
         match (self.senders.is_empty(), self.rules.is_empty()) {
@@ -262,7 +265,8 @@ mod group_rule_tests {
         group.match_any = true;
         assert!(group.matches_from("Jane Doe <jane@other.org>"));
         assert!(group.matches_from("HR <hr@example.com>"));
-        assert!(!group.matches_from("Jane Doe II <jane@fakeexample.com>"));
+        // 名称为模糊包含：Jane Doe II 也能命中关键字 Jane Doe
+        assert!(group.matches_from("Jane Doe II <jane@other.org>"));
         group.rules.clear();
         assert!(group.matches_from("Alice <alice@example.com>"));
         assert!(!group.matches_from("Alice <alice@example.com.evil.test>"));

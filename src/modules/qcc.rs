@@ -1,6 +1,6 @@
-//! 企业查询：独立无头会话中的单次企业搜索，只读页面可见结果。
+//! 企业查询：复用当前浏览器新标签的单次企业搜索，只读页面可见结果，并记录步骤截图。
 use super::{
-    chromium::{Browser, Cdp},
+    chromium::{discover_remote_browser, Cdp},
     ModuleContext, ModuleError, ModuleMeta, WorkModule,
 };
 use crate::{error::ApiResponse, state::AppState};
@@ -156,26 +156,43 @@ pub async fn search(
     let Ok(permit) = RUN_SLOT.try_acquire() else {
         return ApiResponse::fail("已有企业查询正在运行，请稍后重试");
     };
-    let browser = match tokio::task::spawn_blocking(Browser::launch_qcc).await {
-        Ok(Ok(browser)) => browser,
-        Ok(Err(message)) => return ApiResponse::fail(message),
-        Err(_) => return ApiResponse::fail("无头浏览器启动失败"),
+    let remote = match discover_remote_browser().await {
+        Ok(remote) => remote,
+        Err(message) => return ApiResponse::fail(message),
+    };
+    let mut browser_cdp = match remote.attach_browser().await {
+        Ok(cdp) => cdp,
+        Err(message) => return ApiResponse::fail(message),
+    };
+    let target_id = match browser_cdp.create_target("about:blank").await {
+        Ok(id) => id,
+        Err(message) => return ApiResponse::fail(message),
     };
     let started = Instant::now();
     let result = timeout(Duration::from_secs(55), async {
-        let mut cdp = Cdp::attach(browser.port)
+        let mut cdp = Cdp::attach_target(remote.port, &target_id)
             .await
-            .map_err(|_| "无法连接本机无头浏览器".to_string())?;
-        search_page(&mut cdp, &url, company, site, site.origins(), browser.port).await
+            .map_err(|_| "无法连接本机浏览器的新标签页".to_string())?;
+        cdp.call("Page.enable", json!({})).await.map_err(|_| "无法初始化标签页".to_string())?;
+        let mut shots: Vec<Value> = Vec::new();
+        let out = search_page(
+            &mut cdp,
+            &url,
+            company,
+            site,
+            site.origins(),
+            remote.port,
+            &mut shots,
+        )
+        .await?;
+        Ok::<(Value, Vec<Value>), String>((out, shots))
     })
     .await;
-    let _ = tokio::task::spawn_blocking(move || {
-        drop(browser);
-        drop(permit);
-    })
-    .await;
+    let _ = browser_cdp.close_target(&target_id).await;
+    let _ = permit;
     match result {
-        Ok(Ok(mut result)) => {
+        Ok(Ok((mut result, shots))) => {
+            result["screenshots"] = json!(shots);
             result["site"] = json!(site.name());
             result["company"] = json!(company);
             result["elapsed_ms"] = json!(started.elapsed().as_millis());
@@ -244,6 +261,17 @@ fn blocked(status: &str) -> Option<Value> {
     Some(json!({"status":status,"message":message,"firms":[]}))
 }
 
+/// 采集一张步骤截图，最多保留 8 张；截图只随本次响应返回，不落盘。
+async fn take_shot(cdp: &mut Cdp, shots: &mut Vec<Value>, step: &str, started: Instant) {
+    if shots.len() >= 8 {
+        return;
+    }
+    if let Some(image) = cdp.screenshot().await {
+        let ms = started.elapsed().as_millis() as u64;
+        shots.push(json!({ "step": step, "ms": ms, "image": image }));
+    }
+}
+
 async fn search_page(
     cdp: &mut Cdp,
     url: &Url,
@@ -251,7 +279,9 @@ async fn search_page(
     site: Site,
     origins: &[&str],
     port: u16,
+    shots: &mut Vec<Value>,
 ) -> Result<Value, String> {
+    let started = Instant::now();
     let nav = cdp
         .call("Page.navigate", json!({"url":url.as_str()}))
         .await
@@ -259,6 +289,8 @@ async fn search_page(
     if nav.get("errorText").is_some() {
         return Err("无法打开查询网站，请检查网络或在官网重试".into());
     }
+    sleep(Duration::from_millis(600)).await;
+    take_shot(cdp, shots, "打开网站首页", started).await;
     let original = cdp.call("Target.getTargetInfo", json!({})).await?["targetInfo"]["targetId"]
         .as_str()
         .ok_or("无法识别搜索标签页")?
@@ -301,6 +333,7 @@ async fn search_page(
         };
         let status = state["status"].as_str().unwrap_or_default();
         if let Some(value) = blocked(status) {
+            take_shot(cdp, shots, "页面被拦截", started).await;
             return Ok(value);
         }
         match status {
@@ -314,10 +347,12 @@ async fn search_page(
             "covered" => covered = true,
             "input" if phase == "input" => {
                 click(cdp, &state).await.map_err(|_| "无法聚焦企业搜索框")?;
+                take_shot(cdp, shots, "聚焦搜索框（输入前）", started).await;
                 // Select within the observed search box before inserting, independent of OS shortcuts.
                 let selection = observe(cdp, "select", origins, site).await?;
                 let selection_status = selection["status"].as_str().unwrap_or_default();
                 if let Some(value) = blocked(selection_status) {
+                    take_shot(cdp, shots, "页面被拦截", started).await;
                     return Ok(value);
                 }
                 if selection_status != "selected" {
@@ -327,6 +362,7 @@ async fn search_page(
                 cdp.call("Input.insertText", json!({"text":company}))
                     .await
                     .map_err(|_| "无法填写企业名称")?;
+                take_shot(cdp, shots, "填写企业名称（提交前）", started).await;
                 phase = "submit";
                 covered = false;
             }
@@ -346,8 +382,12 @@ async fn search_page(
                 phase = "results";
                 covered = false;
             }
-            "done" => return Ok(json!({"status":"ok","firms":state["firms"],"closed_ads":closed})),
+            "done" => {
+                take_shot(cdp, shots, "搜索结果页", started).await;
+                return Ok(json!({"status":"ok","firms":state["firms"],"closed_ads":closed}));
+            }
             "empty" => {
+                take_shot(cdp, shots, "搜索结果页（无匹配）", started).await;
                 return Ok(
                     json!({"status":"empty","firms":[],"message":"查询页面未找到匹配的企业。","closed_ads":closed}),
                 )
@@ -367,6 +407,7 @@ async fn search_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::chromium::Browser;
 
     #[test]
     fn restricts_start_to_official_homepage() {
@@ -418,7 +459,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut cdp = Cdp::attach(browser.port).await.unwrap();
+        cdp.call("Page.enable", json!({})).await.unwrap();
         let url = Url::parse(&origin).unwrap();
+        let mut shots = Vec::new();
         let result = search_page(
             &mut cdp,
             &url,
@@ -426,6 +469,7 @@ mod tests {
             Site::Tianyancha,
             &[&origin],
             browser.port,
+            &mut shots,
         )
         .await
         .unwrap();
@@ -436,6 +480,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("样例地址"));
+        let mut shots2 = Vec::new();
         let result = search_page(
             &mut cdp,
             &url.join("/blocked").unwrap(),
@@ -443,6 +488,7 @@ mod tests {
             Site::Tianyancha,
             &[&origin],
             browser.port,
+            &mut shots2,
         )
         .await
         .unwrap();

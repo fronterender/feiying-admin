@@ -131,6 +131,8 @@ function navSetPath(key, extra) {
         url += `&${k}=${encodeURIComponent(v)}`;
       }
     }
+    // 嵌入内容模式：导航后仍保留 mode=content，避免外壳重新露出
+    if (document.documentElement.getAttribute("data-embed") === "content") url += "&mode=content";
     history.replaceState(null, "", url);
   } catch (e) { /* 忽略 */ }
 }

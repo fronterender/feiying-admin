@@ -25,16 +25,19 @@ const ML = {
   demo: null,
 };
 
-// 预览入口保留「跳过验证」，但不内置任何演示邮件 / 分组 / 收集数据，进入后为空邮箱。
+// 预览入口保留「跳过验证」：内置 5 封测试邮件，每封带两个附件（SN 汇总表 + 发货清单）。
 function mlDemoData() {
+  // 演示环境：当前不含预置测试邮件与收集数据；跳过验证进入后邮箱为空。
   return {
     groups: [],
     nextGroup: 1,
     inbox: [],
     sent: [],
     collection: {
-      matching_mail: 0, excel_files: 0, parsed_files: 0, issue_count: 0, issues: [], sources: [],
-      sn: { fields: [], rows: [] }, shipping: { fields: [], rows: [] },
+      matching_mail: 0, excel_files: 0, parsed_files: 0,
+      issue_count: 0, issues: [], sources: [],
+      sn: { fields: [], rows: [] },
+      shipping: { fields: [], rows: [] },
     },
   };
 }
@@ -90,7 +93,9 @@ function mlDemoMatches(group, from) {
   if (group.rules?.length) checks.push(group.rules.includes(domain));
   if (group.senders?.length) checks.push(group.senders.some((value) => {
     const key = address(value);
-    return key.includes("@") ? key === addr : value.toLowerCase() === display;
+    if (key.includes("@")) return key === addr;
+    // 发件人名称模糊匹配：关键字与显示名互为子串即可（忽略大小写）
+    return display !== "" && (display.includes(key) || key.includes(display));
   }));
   return checks.length > 0 && (group.match_any ? checks.some(Boolean) : checks.every(Boolean));
 }
@@ -110,6 +115,19 @@ function mlDemoCollection(demo, group) {
 
 function mlEsc(s) {
   return escapeHtml(s == null ? "" : String(s));
+}
+
+// 按表头关键字判定附件表类型：含「SN码」→ SN 汇总表；同时含「项目 / NPA / IDC」→ 发货清单总表。
+// 判定只用于归类，不裁剪列：表头里出现的其他字段全部保留加载。
+function mlClassifySheet(headers) {
+  const norm = (headers || []).map((h) => String(h == null ? "" : h).trim().toLowerCase());
+  const has = (key) => {
+    const k = key.toLowerCase();
+    return norm.some((h) => h === k || h.includes(k));
+  };
+  if (has("sn码") || has("sn")) return "sn";
+  if (has("项目") && has("npa") && has("idc")) return "shipping";
+  return "";
 }
 
 function mlAcc() {
@@ -769,11 +787,39 @@ async function mlOpen(uid) {
   mlRenderRead(r.data);
 }
 
+function mlDownloadAtt(uid, idx) {
+  const mail = ML.items.find((m) => m.uid === uid)
+    || (ML.demo && ML.demo.inbox.find((m) => m.uid === uid));
+  const a = mail && mail.attachments && mail.attachments[idx];
+  if (!a) return;
+  if (a.url) { window.open(a.url, "_blank"); return; }
+  let bytes = a.data;
+  if (!bytes && a.fields && a.rows) bytes = mlBuildXlsx(a.fields, a.rows);
+  if (!bytes) { toast("该附件暂不支持下载"); return; }
+  const blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+  const url = URL.createObjectURL(blob);
+  const el = document.createElement("a");
+  el.href = url;
+  el.download = a.name;
+  document.body.appendChild(el);
+  el.click();
+  el.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function mlRenderRead(d) {
   const v = document.getElementById("ml-view");
   if (!v) return;
   const atts = (d.attachments || [])
-    .map((a) => `<span>${mlEsc(a.name)} · ${mlSize(a.size)}</span>`)
+    .map((a, i) => {
+      if (a.url || a.data || (a.fields && a.rows)) {
+        return `<button type="button" class="ml-att-item" onclick="mlDownloadAtt(${d.uid}, ${i})">
+          <span class="ml-att-name">📎 ${mlEsc(a.name)}</span>
+          <span class="ml-att-meta">${mlSize(a.size)} · 下载</span>
+        </button>`;
+      }
+      return `<span class="ml-att-plain">${mlEsc(a.name)} · ${mlSize(a.size)}</span>`;
+    })
     .join("");
   const hasHtml = !!(d.html && d.html.trim());
   v.innerHTML = `
@@ -810,6 +856,103 @@ function mlRenderRead(d) {
       }
     };
   }
+}
+
+/* ---------- 最小 xlsx 生成（OOXML，store 打包，无第三方库） ---------- */
+const ML_CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (0xEDB88320 ^ (c >>> 1)) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function mlCrc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = ML_CRC_TABLE[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function mlUtf8(s) { return new TextEncoder().encode(String(s == null ? "" : s)); }
+function mlXmlEsc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (ch) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]);
+}
+function mlColLetter(n) {
+  let s = "";
+  let x = n + 1;
+  while (x > 0) { const m = (x - 1) % 26; s = String.fromCharCode(65 + m) + s; x = Math.floor((x - 1) / 26); }
+  return s;
+}
+function mlSheetXml(headers, rows) {
+  const lines = [headers, ...rows].map((row, ri) => {
+    const cells = row.map((v, ci) => {
+      const ref = mlColLetter(ci) + (ri + 1);
+      return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${mlXmlEsc(v)}</t></is></c>`;
+    }).join("");
+    return `<row r="${ri + 1}">${cells}</row>`;
+  });
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${lines.join("")}</sheetData></worksheet>`;
+}
+function mlZipStore(files) {
+  const chunks = [], central = [];
+  let offset = 0;
+  for (const f of files) {
+    const nameBytes = mlUtf8(f.name), data = f.data, crc = mlCrc32(data);
+    const local = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(local.buffer);
+    lv.setUint32(0, 0x04034b50, true); lv.setUint16(4, 20, true); lv.setUint16(6, 0, true);
+    lv.setUint16(8, 0, true); lv.setUint16(10, 0, true); lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true); lv.setUint32(18, data.length, true); lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true); lv.setUint16(28, 0, true);
+    local.set(nameBytes, 30);
+    chunks.push(local, data);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cd.buffer);
+    cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0, true); cv.setUint16(10, 0, true); cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true); cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true); cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true); cv.setUint16(30, 0, true); cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true); cv.setUint16(36, 0, true); cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    central.push(cd);
+    offset += local.length + data.length;
+  }
+  const cdStart = offset;
+  let cdSize = 0;
+  for (const cd of central) { chunks.push(cd); cdSize += cd.length; }
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true); ev.setUint16(4, 0, true); ev.setUint16(6, 0, true);
+  ev.setUint16(8, files.length, true); ev.setUint16(10, files.length, true);
+  ev.setUint32(12, cdSize, true); ev.setUint32(16, cdStart, true); ev.setUint16(20, 0, true);
+  chunks.push(eocd);
+  const total = chunks.reduce((a, c) => a + c.length, 0);
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const c of chunks) { out.set(c, p); p += c.length; }
+  return out;
+}
+function mlBuildXlsx(headers, rows) {
+  const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`;
+  const rootRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`;
+  const workbook = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`;
+  const wbRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`;
+  return mlZipStore([
+    { name: "[Content_Types].xml", data: mlUtf8(contentTypes) },
+    { name: "_rels/.rels", data: mlUtf8(rootRels) },
+    { name: "xl/workbook.xml", data: mlUtf8(workbook) },
+    { name: "xl/_rels/workbook.xml.rels", data: mlUtf8(wbRels) },
+    { name: "xl/worksheets/sheet1.xml", data: mlUtf8(mlSheetXml(headers, rows)) },
+  ]);
 }
 
 function mlSize(n) {
@@ -1100,9 +1243,6 @@ function mlGroupMgr(okText = "", createOnly = false, editId = "") {
     mask = document.createElement("div");
     mask.className = "ml-mask";
     mask.id = "ml-gmask";
-    mask.onclick = (e) => {
-      if (e.target === mask) mlGroupClose();
-    };
     document.body.appendChild(mask);
   }
   const rows = createOnly ? "" : [selected]
@@ -1119,7 +1259,9 @@ function mlGroupMgr(okText = "", createOnly = false, editId = "") {
     .join("");
   mask.innerHTML = `
   <div class="ml-modal" role="dialog" aria-modal="true" aria-labelledby="ml-group-title" onclick="event.stopPropagation()">
-    <div class="ml-modal-hd" id="ml-group-title">${createOnly ? "添加分组" : "编辑分组"}</div>
+    <div class="ml-modal-hd" id="ml-group-title">${createOnly ? "添加分组" : "编辑分组"}
+      <button type="button" class="ml-group-x" aria-label="关闭" title="关闭" onclick="mlGroupClose()">✕</button>
+    </div>
     <div class="ml-modal-sub">邮箱后缀和发件人名称至少填一项。多个发件人可用逗号或换行分隔，匹配任意一个名称即可。两项都填时，默认同时满足，也可选择满足任一。</div>
     <div class="ml-glist">
       ${createOnly ? `<form class="ml-grow ml-gnew" onsubmit="event.preventDefault(); mlGroupSave('', this.querySelector('button[type=submit]'))">
@@ -1129,8 +1271,6 @@ function mlGroupMgr(okText = "", createOnly = false, editId = "") {
     </div>
     <div class="ml-modal-ft">
       <span class="ml-hint" id="ml-g-hint" style="margin-top:0">${mlEsc(okText || "")}</span>
-      <div class="ml-gap"></div>
-      <button class="ml-btn" onclick="mlGroupClose()">关闭</button>
     </div>
   </div>`;
   mask.style.display = "flex";

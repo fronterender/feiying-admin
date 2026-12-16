@@ -47,8 +47,6 @@ function renderPdf() {
     <div class="pd-home" id="pd-home">
       <div class="pd-home-hd">
         <b>项目</b><span class="pd-home-n" id="pd-home-n"></span>
-        <div class="pd-spacer"></div>
-        <button class="pd-tool primary" onclick="pdNewProject()">新建项目</button>
       </div>
       <div class="pd-home-list" id="pd-home-list"></div>
       <input type="file" id="pd-first-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnFirstFile(this)">
@@ -158,7 +156,7 @@ function renderPdf() {
   pdInitLib();
   PDFV.cur = null;
   pdShowHome();
-  pdLoadFiles().then(pdRenderHome);
+  pdLoadFiles().then(pdAfterLoad);
 }
 
 /* ---------------- pdf.js ---------------- */
@@ -198,6 +196,17 @@ function pdBackHome() {
   pdLoadFiles().then(pdRenderHome);
 }
 
+/** 首次进入：只有一个已有文档的项目时，直接打开内部审阅页；否则留在项目列表。 */
+function pdAfterLoad() {
+  const files = PDFV.files || [];
+  const openable = files.filter((f) => (f.versions || []).length > 0 || f.pending);
+  if (files.length === 1 && openable.length === 1) {
+    pdOpenProject(files[0].id);
+    return;
+  }
+  pdRenderHome();
+}
+
 async function pdRenderHome() {
   const list = document.getElementById("pd-home-list");
   const cnt = document.getElementById("pd-home-n");
@@ -207,8 +216,7 @@ async function pdRenderHome() {
   if (!files.length) {
     list.innerHTML = `<div class="pd-home-empty">
       <b>还没有项目</b>
-      <div>先建项目，再把这个项目的 PDF 传进来。一个项目一份 PDF、一条版本线。</div>
-      <button class="pd-tool primary" onclick="pdNewProject()">新建项目</button>
+      <div>一个项目一份 PDF、一条版本线。</div>
     </div>`;
     return;
   }

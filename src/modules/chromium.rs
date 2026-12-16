@@ -105,6 +105,7 @@ fn candidates(env: &str) -> Vec<PathBuf> {
 
 impl Browser {
     #[cfg(feature = "qcc")]
+    #[allow(dead_code)] // 仅供 qcc 集成测试的隔离浏览器夹具使用
     pub fn launch_qcc() -> Result<Self, String> {
         Self::launch_isolated(true, "QCC_BROWSER", "qcc", false)
     }
@@ -224,6 +225,32 @@ impl Cdp {
         Self::attach_page(port, Some(id)).await
     }
 
+    /// 连接到浏览器级调试端点（`/json/version` 的 webSocketDebuggerUrl），用于新建 / 关闭标签页。
+    #[cfg(feature = "qcc")]
+    pub async fn attach_browser(ws_url: &str) -> Result<Self, String> {
+        let (ws, _) = connect_async(ws_url)
+            .await
+            .map_err(|e| format!("连浏览器调试端点失败：{e}"))?;
+        Ok(Self { ws, id: 0 })
+    }
+
+    /// 在当前浏览器里新建一个空白标签页，返回 targetId（browser 级连接调用）。
+    #[cfg(feature = "qcc")]
+    pub async fn create_target(&mut self, url: &str) -> Result<String, String> {
+        let r = self.call("Target.createTarget", json!({ "url": url })).await?;
+        r.get("targetId")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "未拿到新标签页 id".to_string())
+    }
+
+    /// 关闭之前新建的标签页（browser 级连接调用）。
+    #[cfg(feature = "qcc")]
+    pub async fn close_target(&mut self, id: &str) -> Result<(), String> {
+        self.call("Target.closeTarget", json!({ "targetId": id })).await?;
+        Ok(())
+    }
+
     async fn attach_page(port: u16, id: Option<&str>) -> Result<Self, String> {
         let list_url = format!("http://127.0.0.1:{port}/json/list");
         let client = reqwest::Client::builder()
@@ -331,5 +358,73 @@ impl Cdp {
             .and_then(|x| x.get("value"))
             .cloned()
             .unwrap_or(Value::Null))
+    }
+
+    /// 当前页面截图，返回 `data:image/jpeg;base64,...`；失败或过大时返回 None。
+    pub async fn screenshot(&mut self) -> Option<String> {
+        let shot = self
+            .call(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": 80, "captureBeyondViewport": false }),
+            )
+            .await
+            .ok()?;
+        shot.get("data")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 512 * 1024)
+            .map(|s| format!("data:image/jpeg;base64,{s}"))
+    }}
+
+/// 已开启远程调试端口的本机浏览器：复用当前浏览器，不另起独立进程。
+#[cfg(feature = "qcc")]
+pub struct RemoteBrowser {
+    pub port: u16,
+    browser_ws: String,
+}
+
+#[cfg(feature = "qcc")]
+const REMOTE_PORTS: [u16; 5] = [9222, 9223, 9224, 9229, 9333];
+
+#[cfg(feature = "qcc")]
+async fn probe_version(port: u16) -> Option<Value> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .ok()?;
+    let url = format!("http://127.0.0.1:{port}/json/version");
+    client.get(&url).send().await.ok()?.json::<Value>().await.ok()
+}
+
+/// 探测本机正在运行、且开启了远程调试端口的 Chrome / Edge。
+/// 端口可用环境变量 `QCC_DEBUG_PORT` 指定；否则依次尝试常见调试端口。
+#[cfg(feature = "qcc")]
+pub async fn discover_remote_browser() -> Result<RemoteBrowser, String> {
+    let mut ports: Vec<u16> = Vec::new();
+    if let Ok(p) = std::env::var("QCC_DEBUG_PORT") {
+        if let Ok(n) = p.trim().parse::<u16>() {
+            ports.push(n);
+        }
+    }
+    ports.extend_from_slice(&REMOTE_PORTS);
+    for port in ports {
+        let Some(v) = probe_version(port).await else {
+            continue;
+        };
+        let ws = v
+            .get("webSocketDebuggerUrl")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default();
+        if ws.starts_with("ws://") || ws.starts_with("wss://") {
+            return Ok(RemoteBrowser { port, browser_ws: ws.to_string() });
+        }
+    }
+    Err("未发现开启远程调试端口的本机浏览器。请用调试模式启动 Chrome / Edge，或设置 QCC_DEBUG_PORT 后重试。".to_string())
+}
+
+#[cfg(feature = "qcc")]
+impl RemoteBrowser {
+    pub async fn attach_browser(&self) -> Result<Cdp, String> {
+        Cdp::attach_browser(&self.browser_ws).await
     }
 }

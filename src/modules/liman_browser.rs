@@ -55,19 +55,6 @@ impl Cdp {
             .and_then(|x| x.as_i64())
             .ok_or_else(|| "拿不到 frame 执行上下文".to_string())
     }
-
-    async fn screenshot(&mut self) -> Option<String> {
-        let shot = self
-            .call(
-                "Page.captureScreenshot",
-                json!({ "format": "jpeg", "quality": 80, "captureBeyondViewport": false }),
-            )
-            .await
-            .ok()?;
-        shot.get("data").and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty() && s.len() <= 512 * 1024)
-            .map(|s| format!("data:image/jpeg;base64,{s}"))
-    }
 }
 
 /// 截图只随本次网页请求返回，不写磁盘，也不作为 MCP 文本输出。
