@@ -335,16 +335,8 @@ fn mail_routes(r: Router<AppState>) -> Router<AppState> {
     .route("/api/modules/mail/collect", post(crate::modules::mail::collect_data))
     .route("/api/modules/mail/send", post(crate::modules::mail::send))
     .route(
-        "/api/modules/mail/groups",
-        get(crate::modules::mail::groups),
-    )
-    .route(
-        "/api/modules/mail/group/save",
-        post(crate::modules::mail::group_save),
-    )
-    .route(
-        "/api/modules/mail/group/remove",
-        post(crate::modules::mail::group_remove),
+        "/api/modules/mail/folders",
+        get(crate::modules::mail::folders),
     )
 }
 

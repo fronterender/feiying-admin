@@ -1,5 +1,5 @@
-//! Read Excel attachments from one virtual inbox group without changing mail flags.
-use super::{active_account, fetch_envelopes, imap_session, load_groups, Account, MailGroup};
+//! Read Excel attachments from the whole inbox without changing mail flags.
+use super::{active_account, fetch_envelopes, imap_session, Account};
 use crate::error::ApiResponse;
 use axum::{
     extract::ConnectInfo,
@@ -27,7 +27,6 @@ static SCAN: Semaphore = Semaphore::const_new(1);
 #[derive(Deserialize)]
 pub struct CollectRequest {
     account: String,
-    group: String,
 }
 
 // Router has permissive CORS for legacy modules. Do not expose Excel contents through it.
@@ -87,19 +86,12 @@ async fn collect_request(
     if acc.password.is_empty() {
         return ApiResponse::fail("密码没保存，请重新登录");
     }
-    let Some(group) = load_groups()
-        .groups
-        .into_iter()
-        .find(|g| g.id == req.group && (g.account.is_empty() || g.account == acc.id))
-    else {
-        return ApiResponse::fail("分组不存在，请刷新后重新选择");
-    };
     let Ok(permit) = SCAN.try_acquire() else {
         return ApiResponse::fail("已有数据收集在运行，请稍后重试");
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        scan_group(&acc, &group)
+        scan_inbox(&acc)
     })
     .await
     {
@@ -192,7 +184,7 @@ impl Collection {
     }
 }
 
-fn scan_group(account: &Account, group: &MailGroup) -> Result<Collection, String> {
+fn scan_inbox(account: &Account) -> Result<Collection, String> {
     let mut session = imap_session(account, &account.password)?;
     session
         .examine("INBOX")
@@ -235,9 +227,6 @@ fn scan_group(account: &Account, group: &MailGroup) -> Result<Collection, String
         }
         envelopes.sort_unstable_by_key(|e| std::cmp::Reverse(e["uid"].as_u64()));
         for e in envelopes {
-            if !group.matches_from(e["from"].as_str().unwrap_or_default()) {
-                continue;
-            }
             let Some(uid) = e["uid"].as_u64().and_then(|n| u32::try_from(n).ok()) else {
                 continue;
             };

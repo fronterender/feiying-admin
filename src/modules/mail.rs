@@ -100,270 +100,6 @@ fn active_account() -> Option<Account> {
     s.accounts.iter().find(|a| a.id == s.active).cloned()
 }
 
-/* ---------------- 邮件分组（按发件人和邮箱后缀归类） ---------------- */
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-pub struct MailGroup {
-    pub id: String,
-    pub name: String,
-    /// 规则：邮箱后缀（已归一化，小写、去掉开头的 @），匹配发件人地址
-    #[serde(default)]
-    pub rules: Vec<String>,
-    #[serde(default)]
-    pub senders: Vec<String>,
-    #[serde(default)]
-    pub match_any: bool,
-    /// 属于哪个账号（account id）
-    #[serde(default)]
-    pub account: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct GroupStore {
-    #[serde(default)]
-    groups: Vec<MailGroup>,
-}
-
-fn groups_path() -> PathBuf {
-    data_dir().join("groups.json")
-}
-
-fn load_groups() -> GroupStore {
-    crate::secure_store::read_json(&groups_path())
-        .and_then(|v| serde_json::from_value::<GroupStore>(v).ok())
-        .unwrap_or_default()
-}
-
-fn save_groups(g: &GroupStore) -> bool {
-    match serde_json::to_string_pretty(g) {
-        Ok(t) => crate::secure_store::write_text(&groups_path(), &t),
-        Err(_) => false,
-    }
-}
-
-/// 邮箱后缀归一化：去空白、去开头的 @ / .、转小写
-fn normalize_suffix(s: &str) -> String {
-    s.trim()
-        .trim_start_matches('@')
-        .trim()
-        .trim_start_matches('.')
-        .trim()
-        .to_lowercase()
-}
-
-/// 规则输入：字符串（逗号 / 分号 / 换行分隔）或字符串数组
-fn parse_rules(v: Option<&Value>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |raw: &str| {
-        let s = normalize_suffix(raw);
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
-        }
-    };
-    match v {
-        Some(Value::String(s)) => {
-            for part in s.split([',', '，', ';', '；', '\n', ' ', '\t', '、']) {
-                push(part);
-            }
-        }
-        Some(Value::Array(a)) => {
-            for it in a {
-                if let Some(s) = it.as_str() {
-                    push(s);
-                }
-            }
-        }
-        _ => {}
-    }
-    out
-}
-
-/// 归一化人名 / 邮箱本地名：转小写并去掉点号、空格、引号等非字母数字字符，
-/// 这样 `BenjaminBJ.Teng` 与 `BenjaminBJ Teng` 能互相匹配。
-fn norm_name(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
-}
-
-/// 解析发件人串，返回 `(邮箱, 域名, 邮箱本地名, 显示名)`。
-/// 兼容 `名字 <a@b.com>`、`a@b.com (名字)`、`a@b.com "名字"` 以及裸邮箱。
-fn split_from(from: &str) -> (String, String, String, String) {
-    let s = from.trim();
-    let mut addr = String::new();
-    let mut display = String::new();
-
-    if let (Some(i), Some(j)) = (s.rfind('<'), s.rfind('>')) {
-        if i < j {
-            addr = s[i + 1..j].trim().to_lowercase();
-            display = s[..i].trim().trim_matches('"').trim().to_string();
-        }
-    }
-
-    if addr.is_empty() {
-        if let Some(at) = s.find('@') {
-            let after = &s[at + 1..];
-            let host_end = after
-                .find(|c: char| c == ' ' || c == '(' || c == '"')
-                .unwrap_or(after.len());
-            let before = &s[..at];
-            let local_start = before
-                .rfind(|c: char| c == ' ' || c == '(' || c == '"')
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            let local = before[local_start..].trim();
-            addr = format!("{}@{}", local, &after[..host_end]).to_lowercase();
-            display = after[host_end..]
-                .trim()
-                .trim_matches(|c: char| c == '(' || c == ')' || c == '"' || c == ' ')
-                .to_string();
-        } else {
-            display = s.trim_matches('"').trim().to_string();
-        }
-    }
-
-    let (domain, local) = addr
-        .rsplit_once('@')
-        .map(|(l, h)| (h.to_string(), l.to_string()))
-        .unwrap_or_default();
-    (addr, domain, local, display)
-}
-
-/// 从 `名字 <a@b.com>` / `a@b.com` 里取出邮件地址（小写）
-fn addr_of(from: &str) -> String {
-    split_from(from).0
-}
-
-/// 不按空格拆分发件人，保留诸如 Jane Doe 的显示名。
-fn parse_senders(value: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut push = |raw: &str| {
-        for part in raw.split([',', '，', ';', '；', '\n', '、']) {
-            let name = part.trim().trim_matches('"').trim();
-            if !name.is_empty() && !out.iter().any(|s: &String| s.to_lowercase() == name.to_lowercase()) {
-                out.push(name.to_owned());
-            }
-        }
-    };
-    match value {
-        Value::String(s) => push(s),
-        Value::Array(items) => items.iter().filter_map(Value::as_str).for_each(push),
-        _ => {}
-    }
-    out
-}
-
-impl MailGroup {
-    fn payload(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "rules": self.rules,
-               "senders": self.senders, "match_any": self.match_any})
-    }
-
-    fn matches_from(&self, from: &str) -> bool {
-        let (addr, domain, local, display) = split_from(from);
-        let sender_hit = self.senders.iter().any(|raw| {
-            let key = addr_of(raw);
-            if key.contains('@') { return key == addr; }
-            let kw = norm_name(raw);
-            if kw.is_empty() { return false; }
-            let d = norm_name(&display);
-            let l = norm_name(&local);
-            d.contains(&kw) || l.contains(&kw)
-        });
-        let suffix_hit = !domain.is_empty()
-            && self.rules.iter().any(|r| normalize_suffix(r) == domain);
-        match (self.senders.is_empty(), self.rules.is_empty()) {
-            (true, true) => false,
-            (true, false) => suffix_hit,
-            (false, true) => sender_hit,
-            (false, false) if self.match_any => sender_hit || suffix_hit,
-            (false, false) => sender_hit && suffix_hit,
-        }
-    }
-}
-
-#[cfg(test)]
-mod group_rule_tests {
-    use super::*;
-
-    #[test]
-    fn sender_list_keeps_names_and_deduplicates() {
-        assert_eq!(
-            parse_senders(&json!(" 张三，Jane Doe\nALICE@example.com;alice@example.com、李四 ")),
-            vec!["张三", "Jane Doe", "ALICE@example.com", "李四"]
-        );
-    }
-
-    #[test]
-    fn matches_senders_or_domains_according_to_mode() {
-        let mut group = MailGroup {
-            senders: parse_senders(&json!(["Jane Doe", "alice@example.com"])),
-            rules: parse_rules(Some(&json!("@EXAMPLE.com，@example.org"))),
-            ..MailGroup::default()
-        };
-        assert!(group.matches_from("\"Jane Doe\" <jane@example.org>"));
-        assert!(group.matches_from("Team <ALICE@example.com>"));
-        assert!(!group.matches_from("Jane Doe <jane@other.org>"));
-        assert!(!group.matches_from("HR <hr@example.com>"));
-        assert!(!group.matches_from("Jane Doe <jane@fakeexample.com>"));
-        group.match_any = true;
-        assert!(group.matches_from("Jane Doe <jane@other.org>"));
-        assert!(group.matches_from("HR <hr@example.com>"));
-        // 名称为模糊包含：Jane Doe II 也能命中关键字 Jane Doe
-        assert!(group.matches_from("Jane Doe II <jane@other.org>"));
-        group.rules.clear();
-        assert!(group.matches_from("Alice <alice@example.com>"));
-        assert!(!group.matches_from("Alice <alice@example.com.evil.test>"));
-    }
-
-    #[test]
-    fn legacy_domain_only_group_remains_compatible() {
-        let group: MailGroup = serde_json::from_value(json!({
-            "id": "legacy", "name": "旧分组", "rules": ["example.com"]
-        })).unwrap();
-        assert!(group.senders.is_empty());
-        assert!(!group.match_any);
-        assert!(group.matches_from("Member <member@EXAMPLE.COM>"));
-        assert!(!group.matches_from("Member <member@notexample.com>"));
-    }
-
-    #[test]
-    fn matches_localpart_and_parenthesized_display() {
-        // 规则填邮箱本地名（带点号），显示名带空格；归一化去点 / 去空格后应命中
-        let group = MailGroup {
-            senders: parse_senders(&json!(["BenjaminBJ.Teng"])),
-            rules: vec![],
-            ..MailGroup::default()
-        };
-        assert!(group.matches_from("\"BenjaminBJ Teng\" <benjaminbj.teng@coherent.com>"));
-        // Outlook 变体：邮箱在前、括号显示名在后
-        assert!(group.matches_from("benjaminbj.teng@coherent.com (BenjaminBJ Teng)"));
-        assert!(!group.matches_from("Other <other@coherent.com>"));
-
-        // 后缀规则在括号变体下也能正确剥离域名
-        let domain_only = MailGroup {
-            rules: parse_rules(Some(&json!("@coherent.com"))),
-            ..MailGroup::default()
-        };
-        assert!(domain_only.matches_from("benjaminbj.teng@coherent.com (BenjaminBJ Teng)"));
-        assert!(!domain_only.matches_from("benjaminbj.teng@notcoherent.com (BenjaminBJ Teng)"));
-    }
-
-    #[test]
-    fn date_range_closed_bounds() {
-        let from = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
-        let to = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        assert!(in_date_range("Mon, 14 Dec 2026 10:00:00 +0800", &Some(from), &Some(to)));
-        assert!(in_date_range("Tue, 15 Dec 2026 23:59:00 +0800", &Some(from), &Some(to)));
-        assert!(!in_date_range("Wed, 16 Dec 2026 00:10:00 +0800", &Some(from), &Some(to)));
-        assert!(!in_date_range("Sun, 13 Dec 2026 23:00:00 +0800", &Some(from), &Some(to)));
-        // 解析不出日期时放行，不误删
-        assert!(in_date_range("", &Some(from), &Some(to)));
-        // 未设边界时全部放行
-        assert!(in_date_range("Mon, 14 Dec 2026 10:00:00 +0800", &None, &None));
-    }
-}
 
 fn account_payload(a: &Account, active_id: &str) -> Value {
     json!({
@@ -634,9 +370,7 @@ fn fetch_envelopes(s: &mut ImapSess, set: &str) -> Result<Vec<Value>, String> {
 }
 
 /// 列出文件夹内邮件，按 offset/limit 分批返回；`total` 为邮件总量（徽标用）。
-/// `group` 为 Some 时，只保留符合分组条件的邮件。
-/// `exclude` 中的分组用于收件箱视图：命中其中任意一个分组的邮件不再出现在收件箱。
-/// 返回 `{ items, total, offset, has_more }`；分组未扫完时 total 为 null。
+/// 返回 `{ items, total, offset, has_more }`。
 fn imap_list(
     acc: &Account,
     pwd: &str,
@@ -644,10 +378,6 @@ fn imap_list(
     query: &str,
     offset: usize,
     limit: usize,
-    group: Option<&MailGroup>,
-    exclude: &[MailGroup],
-    date_from: Option<chrono::NaiveDate>,
-    date_to: Option<chrono::NaiveDate>,
 ) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
     s.select(folder)
@@ -671,164 +401,25 @@ fn imap_list(
         }));
     }
 
-    // 普通文件夹：按 offset/limit 分批，total 始终给文件夹邮件总量
-    let Some(group) = group else {
-        if folder == "INBOX" && !exclude.is_empty() {
-            // 收件箱：命中任意分组规则的邮件归入对应分组，其余按批保留
-            const CHUNK: usize = 100;
-            let mut items: Vec<Value> = Vec::new();
-            let mut kept = 0usize;
-            let mut has_more = false;
-            let mut idx = 0usize;
-            'outer: while idx < uids.len() {
-                let end = (idx + CHUNK).min(uids.len());
-                let set = uids[idx..end]
-                    .iter()
-                    .map(|u| u.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut chunk_items = fetch_envelopes(&mut s, &set)?;
-                chunk_items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
-                for it in chunk_items {
-                    let from = it["from"].as_str().unwrap_or("");
-                    if exclude.iter().any(|g| g.matches_from(from)) {
-                        continue;
-                    }
-                    if !in_date_range(it["date"].as_str().unwrap_or(""), &date_from, &date_to) {
-                        continue;
-                    }
-                    if kept >= offset {
-                        if items.len() < limit {
-                            items.push(it);
-                        } else {
-                            has_more = true;
-                            break 'outer;
-                        }
-                    }
-                    kept += 1;
-                }
-                idx = end;
-            }
-            let _ = s.logout();
-            return Ok(json!({
-                "items": items,
-                "total": total_all,
-                "offset": offset,
-                "has_more": has_more,
-            }));
-        }
-        let start = offset.min(total_all);
-        let end = (start + limit).min(total_all);
-        let mut items: Vec<Value> = Vec::new();
-        if start < end {
-            let set = uids[start..end]
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            items = fetch_envelopes(&mut s, &set)?;
-            items.retain(|it| in_date_range(it["date"].as_str().unwrap_or(""), &date_from, &date_to));
-            items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
-        }
-        let _ = s.logout();
-        return Ok(json!({
-            "items": items,
-            "total": total_all,
-            "offset": start,
-            "has_more": end < total_all,
-        }));
-    };
-
-    // 分组：分块取信封，按批保留匹配邮件
-    const CHUNK: usize = 100;
+    let start = offset.min(total_all);
+    let end = (start + limit).min(total_all);
     let mut items: Vec<Value> = Vec::new();
-    let mut matched = 0usize;
-    let mut has_more = false;
-    let mut scanned_all = true;
-    let mut idx = 0usize;
-    'outer: while idx < uids.len() {
-        let end = (idx + CHUNK).min(uids.len());
-        let set = uids[idx..end]
+    if start < end {
+        let set = uids[start..end]
             .iter()
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let mut chunk_items = fetch_envelopes(&mut s, &set)?;
-        chunk_items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
-        for it in chunk_items {
-            let from = it["from"].as_str().unwrap_or("");
-            if !group.matches_from(from) {
-                continue;
-            }
-            if !in_date_range(it["date"].as_str().unwrap_or(""), &date_from, &date_to) {
-                continue;
-            }
-            if matched >= offset {
-                if items.len() < limit {
-                    items.push(it);
-                } else {
-                    has_more = true;
-                    scanned_all = false;
-                    break 'outer;
-                }
-            }
-            matched += 1;
-        }
-        idx = end;
+        items = fetch_envelopes(&mut s, &set)?;
+        items.sort_by(|a, b| b["uid"].as_u64().cmp(&a["uid"].as_u64()));
     }
     let _ = s.logout();
     Ok(json!({
         "items": items,
-        "total": if scanned_all { json!(matched) } else { Value::Null },
-        "offset": offset,
-        "has_more": has_more,
+        "total": total_all,
+        "offset": start,
+        "has_more": end < total_all,
     }))
-}
-
-/// 把 YYYY-MM-DD 起止日期转成 IMAP SINCE / BEFORE 条件（含结束当天）。
-fn date_criteria(from: &Option<String>, to: &Option<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    let fmt = |d: chrono::NaiveDate| d.format("%e-%b-%Y").to_string().trim().to_string();
-    if let Some(f) = from.as_ref().filter(|s| !s.trim().is_empty()) {
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(f.trim(), "%Y-%m-%d") {
-            out.push(format!("SINCE {}", fmt(d)));
-        }
-    }
-    if let Some(t) = to.as_ref().filter(|s| !s.trim().is_empty()) {
-        if let Ok(d) = chrono::NaiveDate::parse_from_str(t.trim(), "%Y-%m-%d") {
-            let next = d + chrono::Duration::days(1);
-            out.push(format!("BEFORE {}", fmt(next)));
-        }
-    }
-    out
-}
-
-/// 把信封原始日期解析成本地日期（解析失败返回 None）。
-fn mail_local_date(raw: &str) -> Option<chrono::NaiveDate> {
-    let s = raw.trim();
-    if let Ok(d) = chrono::DateTime::parse_from_rfc2822(s) {
-        return Some(d.with_timezone(&chrono::Local).date().naive_local());
-    }
-    if let Ok(nd) = chrono::NaiveDateTime::parse_from_str(s, "%d-%b-%Y %H:%M:%S %z") {
-        return Some(nd.date());
-    }
-    chrono::NaiveDate::parse_from_str(s, "%d-%b-%Y").ok()
-}
-
-/// 信封日期是否落在 [from, to] 闭区间；解析不出日期时放行，避免误删。
-fn in_date_range(raw: &str, from: &Option<chrono::NaiveDate>, to: &Option<chrono::NaiveDate>) -> bool {
-    match mail_local_date(raw) {
-        Some(d) => {
-            if let Some(f) = from {
-                if &d < f { return false; }
-            }
-            if let Some(t) = to {
-                if &d > t { return false; }
-            }
-            true
-        }
-        None => true,
-    }
 }
 
 /// 把 IMAP 的 `Mon, 15 Dec 2026 16:35:00 +0800` 削成 `12-15 16:35`。
@@ -948,6 +539,43 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
         "text": text,
         "attachments": attachments,
     }))
+}
+
+/// 列出当前账号下非空的用户自建文件夹；收件箱/已发送/草稿/垃圾/已删除等固定视图单独排除，空文件夹不展示。
+fn imap_folders(acc: &Account, pwd: &str) -> Result<Vec<Value>, String> {
+    let mut s = imap_session(acc, pwd)?;
+    let mailboxes = s
+        .list(None::<&str>, Some("*"))
+        .map_err(|e| format!("列出文件夹失败：{e}"))?;
+    let mut folders: Vec<Value> = Vec::new();
+    for mb in mailboxes.iter() {
+        let name = mb.name().to_string();
+        let upper = name.to_uppercase();
+        if upper == "INBOX"
+            || upper.contains("SENT")
+            || upper.contains("DRAFT")
+            || upper.contains("JUNK")
+            || upper.contains("TRASH")
+            || upper.contains("DELETED")
+            || upper.contains("已发送")
+            || upper.contains("草稿")
+            || upper.contains("垃圾")
+            || upper.contains("已删除")
+        {
+            continue;
+        }
+        let count = s
+            .status(&name, "MESSAGES")
+            .ok()
+            .map(|st| st.exists as usize)
+            .unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        folders.push(json!({ "name": name, "count": count }));
+    }
+    let _ = s.logout();
+    Ok(folders)
 }
 
 /* ---------------- SMTP ---------------- */
@@ -1256,83 +884,21 @@ pub async fn activate(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     ApiResponse::ok(json!({ "ok": true }))
 }
 
-pub async fn groups() -> Json<ApiResponse<Value>> {
+pub async fn folders() -> Json<ApiResponse<Value>> {
     let Some(acc) = active_account() else {
         return ApiResponse::fail("先登录邮箱");
     };
-    let g = load_groups();
-    let list: Vec<Value> = g
-        .groups
-        .iter()
-        .filter(|x| x.account.is_empty() || x.account == acc.id)
-        .map(MailGroup::payload)
-        .collect();
-    ApiResponse::ok(json!({ "groups": list }))
-}
-
-pub async fn group_save(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
-    let Some(acc) = active_account() else {
-        return ApiResponse::fail("先登录邮箱");
-    };
-    let id = body["id"].as_str().unwrap_or("").trim().to_string();
-    let name = body["name"].as_str().unwrap_or("").trim().to_string();
-    if name.is_empty() {
-        return ApiResponse::fail("请填分组名称");
+    if acc.password.is_empty() {
+        return ApiResponse::fail("密码没保存，请重新登录");
     }
-    let rules = parse_rules(body.get("rules"));
-    let mut g = load_groups();
-    let existing = g.groups.iter().find(|x| x.id == id && (x.account.is_empty() || x.account == acc.id));
-    if !id.is_empty() && existing.is_none() {
-        return ApiResponse::fail("找不到当前账号的分组");
+    let pwd = acc.password.clone();
+    let r = tokio::task::spawn_blocking(move || imap_folders(&acc, &pwd))
+        .await
+        .unwrap_or_else(|e| Err(format!("取文件夹线程异常：{e}")));
+    match r {
+        Ok(v) => ApiResponse::ok(json!({ "folders": v })),
+        Err(e) => ApiResponse::fail(e),
     }
-    let senders = body.get("senders").map(parse_senders)
-        .unwrap_or_else(|| existing.map(|x| x.senders.clone()).unwrap_or_default());
-    let match_any = body["match_any"].as_bool()
-        .unwrap_or_else(|| existing.is_some_and(|x| x.match_any));
-    if rules.is_empty() && senders.is_empty() {
-        return ApiResponse::fail("请至少填写一项：发件人或邮箱后缀");
-    }
-    // 同一个账号下不允许重名
-    if g.groups
-        .iter()
-        .any(|x| x.id != id && x.account == acc.id && x.name.eq_ignore_ascii_case(&name))
-    {
-        return ApiResponse::fail(format!("已经有叫「{name}」的分组了"));
-    }
-    let gid = if id.is_empty() { now_id() } else { id };
-    let grp = MailGroup {
-        id: gid.clone(),
-        name,
-        rules,
-        senders,
-        match_any,
-        account: acc.id.clone(),
-    };
-    match g.groups.iter_mut().find(|x| x.id == gid) {
-        Some(old) => *old = grp.clone(),
-        None => g.groups.push(grp.clone()),
-    }
-    if !save_groups(&g) {
-        return ApiResponse::fail("保存失败：数据目录不可写");
-    }
-    ApiResponse::ok(json!({ "group": grp.payload() }))
-}
-
-pub async fn group_remove(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
-    let id = body["id"].as_str().unwrap_or("").trim().to_string();
-    if id.is_empty() {
-        return ApiResponse::fail("缺少分组 id");
-    }
-    let mut g = load_groups();
-    let before = g.groups.len();
-    g.groups.retain(|x| x.id != id);
-    if g.groups.len() == before {
-        return ApiResponse::fail("没有这个分组");
-    }
-    if !save_groups(&g) {
-        return ApiResponse::fail("删除失败：数据目录不可写");
-    }
-    ApiResponse::ok(json!({ "ok": true }))
 }
 
 #[derive(Deserialize)]
@@ -1346,14 +912,6 @@ pub struct ListQ {
     /// 分页起点（按 UID 倒序，最新在前）；滚动加载更多时传已加载的条数
     #[serde(default)]
     offset: Option<usize>,
-    /// 选中邮件分组时传分组 id，按分组规则筛收件箱
-    #[serde(default)]
-    group: Option<String>,
-    /// 时间范围：起止日期（YYYY-MM-DD，含当天）
-    #[serde(default)]
-    from: Option<String>,
-    #[serde(default)]
-    to: Option<String>,
 }
 
 pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
@@ -1365,44 +923,12 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
     }
     let limit = q.limit.unwrap_or(80).clamp(1, 200);
     let offset = q.offset.unwrap_or(0);
-    let date_from = q.from.as_ref().and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
-    let date_to = q.to.as_ref().and_then(|s| chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok());
     let kw = q.q.unwrap_or_default().trim().to_string();
-    let mut criteria: Vec<String> = Vec::new();
-    if !kw.is_empty() {
-        criteria.push(format!("TEXT \"{}\"", kw.replace('"', " ")));
-    }
-    criteria.extend(date_criteria(&q.from, &q.to));
-    let query = if criteria.is_empty() { "ALL".to_string() } else { criteria.join(" ") };
-
-    // 分组：按发件人和邮箱后缀规则过滤收件箱，一次返回全部匹配邮件
-    let group_id = q.group.unwrap_or_default().trim().to_string();
-    // 当前账号下的全部分组：收件箱视图用它排除已归类的邮件
-    let all_groups: Vec<MailGroup> = load_groups()
-        .groups
-        .into_iter()
-        .filter(|x| x.account.is_empty() || x.account == acc.id)
-        .collect();
-    if !group_id.is_empty() {
-        let Some(grp) = all_groups
-            .into_iter()
-            .find(|x| x.id == group_id)
-        else {
-            return ApiResponse::fail("分组不存在，可能已被删除");
-        };
-        let pwd = acc.password.clone();
-        let r = tokio::task::spawn_blocking(move || {
-            let mut v = imap_list(&acc, &pwd, "INBOX", &query, offset, limit, Some(&grp), &[], date_from, date_to)?;
-            v["group"] = json!(grp.name);
-            Ok::<Value, String>(v)
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
-        return match r {
-            Ok(v) => ApiResponse::ok(v),
-            Err(e) => ApiResponse::fail(e),
-        };
-    }
+    let query = if kw.is_empty() {
+        "ALL".to_string()
+    } else {
+        format!("TEXT \"{}\"", kw.replace('"', " "))
+    };
 
     let folder = q
         .folder
@@ -1411,7 +937,7 @@ pub async fn list(Query(q): Query<ListQ>) -> Json<ApiResponse<Value>> {
         .unwrap_or_else(|| "INBOX".to_string());
     let pwd = acc.password.clone();
     let r = tokio::task::spawn_blocking(move || {
-        imap_list(&acc, &pwd, &folder, &query, offset, limit, None, &all_groups, date_from, date_to)
+        imap_list(&acc, &pwd, &folder, &query, offset, limit)
     })
     .await
     .unwrap_or_else(|e| Err(format!("取信线程异常：{e}")));
