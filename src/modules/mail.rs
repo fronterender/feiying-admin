@@ -637,13 +637,7 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
     }))
 }
 
-fn imap_folders(acc: &Account, pwd: &str) -> Result<Vec<Value>, String> {
-    let mut s = imap_session(acc, pwd)?;
-    let folders = list_user_folders(&mut s);
-    let _ = s.logout();
-    folders
-}
-
+#[cfg(test)]
 fn list_user_folders<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>) -> Result<Vec<Value>, String> {
     use imap::types::{NameAttribute, StatusAttribute, UnsolicitedResponse};
     let mailboxes = s.list(None::<&str>, Some("*")).map_err(|e| format!("列出文件夹失败：{e}"))?;
@@ -684,6 +678,40 @@ mod folder_tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn manual_folder_lookup_never_lists_all_and_encodes_prefix() {
+        assert_eq!(encode_folder_name("发货清单"), "&U9GNJ24FU1U-");
+        assert_eq!(encode_folder_name("INBOX/&U9GNJ24FU1U-"), "INBOX/&U9GNJ24FU1U-");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream,_) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            write!(stream,"* OK test\r\n").unwrap();
+            for (command, reply) in [
+                ("LOGIN", ""),
+                ("LIST \"\" \"&U9GNJ24FU1U-\"", ""),
+                ("LIST \"\" \"\"", "* LIST (\\Noselect) \"/\" \"\"\r\n"),
+                ("LIST \"\" \"INBOX/&U9GNJ24FU1U-\"", "* LIST () \"/\" \"INBOX/&U9GNJ24FU1U-\"\r\n"),
+                ("STATUS \"INBOX/&U9GNJ24FU1U-\" (MESSAGES)", "* STATUS \"INBOX/&U9GNJ24FU1U-\" (MESSAGES 0)\r\n"),
+            ] {
+                let mut line=String::new(); reader.read_line(&mut line).unwrap();
+                let (tag,cmd)=line.trim_end().split_once(' ').unwrap();
+                if command=="LOGIN" { assert!(cmd.starts_with(command)); } else { assert_eq!(cmd,command); }
+                write!(stream,"{reply}{tag} OK done\r\n").unwrap();
+            }
+        });
+        let mut client=imap::Client::new(TcpStream::connect(addr).unwrap());
+        client.read_greeting().unwrap();
+        let mut session=client.login("fixture","fixture").map_err(|(e,_)|e).unwrap();
+        let names=resolve_selected_folders(&mut session,&["发货清单".into()]).unwrap();
+        assert_eq!(names,["INBOX/&U9GNJ24FU1U-"]);
+        let counts=selected_folder_counts(&mut session,&names);
+        assert_eq!(counts.len(),1); assert_eq!(counts[0]["count"],0);
+        server.join().unwrap();
+    }
 
     #[test]
     fn id_metadata_literals_preserve_final_security_status() {
@@ -975,7 +1003,7 @@ pub async fn accounts() -> Json<ApiResponse<Value>> {
         .iter()
         .map(|a| account_payload(a, &s.active))
         .collect();
-    ApiResponse::ok(json!({ "accounts": list, "active": s.active }))
+    ApiResponse::ok(json!({ "accounts": list, "active": s.active, "display_folders": s.folder_visibility.get(&s.active) }))
 }
 
 pub async fn login(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
@@ -1140,6 +1168,64 @@ pub async fn activate(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     ApiResponse::ok(json!({ "ok": true }))
 }
 
+// Encode non-ASCII mailbox names using IMAP modified UTF-7, without altering
+// ASCII server paths (including previously saved encoded names).
+fn encode_folder_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut bytes = Vec::new();
+    fn flush(bytes: &mut Vec<u8>, out: &mut String) {
+        if bytes.is_empty() { return; }
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+        out.push('&');
+        for c in bytes.chunks(3) {
+            let v = ((c[0] as u32) << 16) | ((c.get(1).copied().unwrap_or(0) as u32) << 8) | c.get(2).copied().unwrap_or(0) as u32;
+            out.push(ALPHABET[((v >> 18) & 63) as usize] as char);
+            out.push(ALPHABET[((v >> 12) & 63) as usize] as char);
+            if c.len() > 1 { out.push(ALPHABET[((v >> 6) & 63) as usize] as char); }
+            if c.len() > 2 { out.push(ALPHABET[(v & 63) as usize] as char); }
+        }
+        out.push('-'); bytes.clear();
+    }
+    for ch in name.chars() {
+        if ch.is_ascii() { flush(&mut bytes, &mut out); out.push(ch); }
+        else { for n in ch.encode_utf16(&mut [0u16; 2]).iter() { bytes.extend_from_slice(&n.to_be_bytes()); } }
+    }
+    flush(&mut bytes, &mut out); out
+}
+fn exact_folder<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, name: &str) -> Result<bool, String> {
+    let pattern = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
+    let found = s.list(None::<&str>, Some(&pattern)).map_err(|e| format!("验证指定文件夹失败：{}", imap_error(e)))?;
+    Ok(found.iter().any(|mb| mb.name() == name && !mb.attributes().contains(&imap::types::NameAttribute::NoSelect)))
+}
+fn resolve_selected_folders<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, inputs: &[String]) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for input in inputs {
+        let name = if input == "收件箱" || input.eq_ignore_ascii_case("INBOX") { "INBOX".to_string() } else { encode_folder_name(input) };
+        if exact_folder(s, &name)? { names.push(name); continue; }
+        if !name.to_uppercase().starts_with("INBOX") {
+            // LIST "" "" asks only for root delimiter metadata, never all mailboxes.
+            let delimiter = s.list(None::<&str>, Some("\"\"")).map_err(|e| format!("获取目录分隔符失败：{}", imap_error(e)))?
+                .iter().find_map(|mb| mb.delimiter().map(str::to_string)).unwrap_or_else(|| "/".into());
+            let prefixed = format!("INBOX{delimiter}{name}");
+            if exact_folder(s, &prefixed)? { names.push(prefixed); continue; }
+        }
+        return Err(format!("未找到指定文件夹「{input}」，请填写完整目录路径"));
+    }
+    names.sort(); names.dedup(); Ok(names)
+}
+fn selected_folder_counts<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, names: &[String]) -> Vec<Value> {
+    use imap::types::{StatusAttribute, UnsolicitedResponse};
+    names.iter().map(|name| {
+        s.unsolicited_responses.try_iter().for_each(drop);
+        let ok = s.status(name, "(MESSAGES)").is_ok();
+        let count = s.unsolicited_responses.try_iter().filter_map(|r| match r {
+            UnsolicitedResponse::Status { mailbox, attributes } if ok && mailbox == *name => attributes.into_iter().find_map(|a| match a { StatusAttribute::Messages(n) => Some(n), _ => None }),
+            _ => None,
+        }).last();
+        json!({"name": name, "count": count, "selectable": true, "role": if name.eq_ignore_ascii_case("INBOX") {"inbox"} else {""}})
+    }).collect()
+}
+
 pub async fn folders() -> Json<ApiResponse<Value>> {
     let Some(acc) = active_account() else {
         return ApiResponse::fail("先登录邮箱");
@@ -1148,8 +1234,15 @@ pub async fn folders() -> Json<ApiResponse<Value>> {
         return ApiResponse::fail("密码没保存，请重新登录");
     }
     let display_folders = load_store().folder_visibility.get(&acc.id).cloned();
+    let names = display_folders.clone().unwrap_or_default();
+    if names.is_empty() { return ApiResponse::ok(json!({"folders": [], "display_folders": display_folders})); }
     let pwd = acc.password.clone();
-    let r = tokio::task::spawn_blocking(move || imap_folders(&acc, &pwd))
+    let r = tokio::task::spawn_blocking(move || {
+        let mut s = imap_session(&acc, &pwd)?;
+        let counts = selected_folder_counts(&mut s, &names);
+        let _ = s.logout();
+        Ok::<_, String>(counts)
+    })
         .await
         .unwrap_or_else(|e| Err(format!("取文件夹线程异常：{e}")));
     match r {
@@ -1171,10 +1264,23 @@ pub async fn save_folder_visibility(Json(req): Json<FolderVisibilityRequest>) ->
     }
     let mut folders = req.folders;
     if let Some(names) = &mut folders {
-        if names.len() > 5000 || names.iter().any(|s| s.is_empty() || s.len() > 4096 || s.contains(['\r', '\n', '\0'])) {
+        if names.len() > 500 || names.iter().any(|s| s.is_empty() || s.len() > 4096 || s.contains(['\r', '\n', '\0', '*', '%'])) {
             return ApiResponse::fail("文件夹名单格式不正确");
         }
         names.sort(); names.dedup();
+        if !names.is_empty() {
+            let Some(acc) = store.accounts.iter().find(|a| a.id == req.account).cloned() else { return ApiResponse::fail("请先登录邮箱"); };
+            let inputs = names.clone();
+            let check = tokio::task::spawn_blocking(move || {
+                let mut s = imap_session(&acc, &acc.password)?;
+                let result = resolve_selected_folders(&mut s, &inputs);
+                let _ = s.logout(); result
+            }).await.unwrap_or_else(|e| Err(format!("验证文件夹线程异常：{e}")));
+            *names = match check { Ok(v) => v, Err(e) => return ApiResponse::fail(e) };
+        }
+        // Re-read after network validation so concurrent login changes aren't overwritten.
+        store = load_store();
+        if store.active != req.account { return ApiResponse::fail("邮箱账号已切换，请重新设置"); }
         store.folder_visibility.insert(req.account, names.clone());
     } else { store.folder_visibility.remove(&req.account); }
     if !save_store(&store) { return ApiResponse::fail("显示设置保存失败：数据目录不可写"); }

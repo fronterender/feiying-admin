@@ -107,6 +107,7 @@ async function mlRefreshAccounts() {
     if (r && r.success && r.data) {
       ML.accounts = r.data.accounts || [];
       ML.active = r.data.active || "";
+      ML.displayFolders = Array.isArray(r.data.display_folders) ? r.data.display_folders : null;
     }
   } catch (e) {
     /* 服务没起来时静默，登录页照常显示 */
@@ -149,8 +150,9 @@ async function mlPaint() {
     mlLoginView();
     return;
   }
+  mlShell(); // Settings remain available while only selected-folder counts refresh.
   await mlRefreshFolders();
-  mlShell();
+  mlRepaintTabs();
   return mlLoad();
 }
 
@@ -374,7 +376,9 @@ function mlResolveFolderNames(text) {
       matches = (ML.displayFolders || []).filter(n => n === input || mlFolderLabel(n) === input).map(name => ({name}));
     }
     if (matches.length === 1) names.push(matches[0].name);
-    else errors.push(matches.length ? `「${input}」匹配多个文件夹，请输入完整路径。` : `未找到「${input}」，请检查名称或刷新文件夹。`);
+    else if (matches.length) errors.push(`「${input}」匹配多个文件夹，请输入完整路径。`);
+    else if (/[\r\n\x00*%]/.test(input)) errors.push(`「${input}」不能包含通配符或控制字符。`);
+    else names.push(input); // The server verifies only this name (and its INBOX-prefixed form).
   }
   return {names: [...new Set(names)], errors};
 }
@@ -388,13 +392,7 @@ async function mlFolderSettings() {
   dialog.setAttribute("aria-labelledby", "ml-folder-settings-title");
   root.append(dialog);
   dialog.addEventListener("close", () => dialog.remove(), {once:true});
-  const loading = () => {
-    dialog.innerHTML = '<h2 id="ml-folder-settings-title">显示文件夹</h2><p role="status">正在获取全部文件夹…</p>';
-  };
-  loading(); dialog.showModal();
-  await mlRefreshFolders();
-  if (!dialog.isConnected || account !== ML.active || demo !== ML.demo) { if (dialog.isConnected) dialog.close(); return; }
-  const folders = mlAllFolders().filter(f => f.selectable !== false);
+  // Manual input is independent of mailbox enumeration. Save verifies only the entered paths.
   const current = (ML.displayFolders || []).map(n => n.toUpperCase() === 'INBOX' ? '收件箱' : mlFolderLabel(n)).join('\n');
   dialog.innerHTML = `
     <form>
@@ -406,22 +404,21 @@ async function mlFolderSettings() {
       <p role="status" data-setting-result></p>
       <div class="ml-folder-settings-actions">
         <button type="button" class="ml-btn" data-clear>清空</button>
-        <button type="button" class="ml-btn" data-reset>填入全部文件夹</button>
         <button type="button" class="ml-btn" data-cancel>取消</button>
         <button type="submit" class="ml-btn primary">保存</button>
       </div>
     </form>`;
+  dialog.showModal();
   const input = dialog.querySelector('textarea');
   const out = dialog.querySelector('[data-setting-result]');
   const preview = () => {
     const result = mlResolveFolderNames(input.value);
     out.textContent = result.errors.length ? result.errors.join(' ') :
-      result.names.length ? '将显示：' + result.names.map(mlFolderLabel).join('；') : '未指定文件夹，保存后不显示内容。';
+      result.names.length ? '保存时仅验证：' + result.names.map(mlFolderLabel).join('；') : '未指定文件夹，保存后不显示内容。';
     return result;
   };
   input.oninput = preview;
   dialog.querySelector('[data-clear]').onclick = () => { input.value = ''; preview(); };
-  dialog.querySelector('[data-reset]').onclick = () => { input.value = folders.map(f => f.name.toUpperCase() === 'INBOX' ? '收件箱' : mlFolderLabel(f.name)).join('\n'); preview(); };
   dialog.querySelector('[data-cancel]').onclick = () => dialog.close();
   preview();
   dialog.querySelector('form').onsubmit = async e => {
@@ -438,7 +435,9 @@ async function mlFolderSettings() {
       else r = await apiPost('/api/modules/mail/folder-visibility', {account, folders:names});
       if (!r?.success) throw new Error(r?.message || '保存失败');
       if (!dialog.isConnected || account !== ML.active || demo !== ML.demo) return;
+      ++ML.folderSeq; // A directory request begun before this save must not overwrite the new list.
       ML.displayFolders = Array.isArray(r.data?.display_folders) ? r.data.display_folders : null;
+      if (!demo) await mlRefreshFolders();
       mlEnsureVisibleFolder();
       dialog.close();
       mlRepaintTabs(); mlViewEmpty();
