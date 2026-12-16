@@ -563,11 +563,11 @@ pub async fn run_api(
 }
 
 pub async fn ticket(http: &reqwest::Client, req: TicketReq) -> Value {
-    ticket_opt(http, req, true).await
+    ticket_opt(http, req, true, false).await
 }
 
-/// 与 `ticket` 相同，但可以指定浏览器是不是有头（`false` = 弹出窗口让人看着）。
-pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool) -> Value {
+/// 页面请求可以收集截图；MCP 仍只返回结构化查询结果。
+pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool, capture_steps: bool) -> Value {
     if req.service_no.trim().is_empty() {
         return json!({
             "ok": false,
@@ -584,6 +584,7 @@ pub async fn ticket_opt(http: &reqwest::Client, req: TicketReq, headless: bool) 
         &req.org_code,
         req.service_no.trim(),
         headless,
+        capture_steps,
     )
     .await
     {
@@ -1424,7 +1425,7 @@ pub async fn ticket_api(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         }
     };
     let headless = read_headless(&body);
-    ApiResponse::ok(ticket_opt(&client, req, headless).await)
+    ApiResponse::ok(ticket_opt(&client, req, headless, true).await)
 }
 
 async fn run_login(args: &Value) -> Result<Value, String> {

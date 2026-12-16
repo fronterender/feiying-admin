@@ -2,7 +2,7 @@
    理文提单：LM 账号自动登录理文行政办公系统 + 模块自带 MCP 服务
    ========================================================= */
 
-const LM = { running: false, last: null, storeKey: "liman.form" };
+const LM = { running: false, lastRun: null, storeKey: "liman.form" };
 
 function lmStore() {
   try {
@@ -89,8 +89,7 @@ function renderLiman(m) {
                    value="${escapeHtml(saved.ticket || "")}"></label>
         </div>
         <div class="lm-hint">用上面填的地址 / 账号 / 密码登录，再进 <b>IT服务支持 → 基础服务支持</b> 按单号查询，返回第一条记录的全部字段。<br>
-          查询固定走<b>后台无头浏览器</b>（不弹窗口），每一步取到的结果都写进下面的「执行记录」。</div>
-        <div class="lm-ticket" id="lm-ticket"></div>
+          查询固定走<b>后台无头浏览器</b>（不弹窗口）。执行结束后，可在下方查看「执行结果」和「步骤截图」。</div>
       </div>
 
       <div class="lm-card">
@@ -109,12 +108,59 @@ function renderLiman(m) {
       <div class="lm-card">
         <div class="lm-head"><div class="lm-title">执行结果</div></div>
         <div class="lm-result" id="lm-result">
-          <div class="lm-empty">还没有执行。填好账号密码，点右上角「开始登录」。</div>
+          <div class="lm-empty">还没有执行。填写账号信息后，点击「开始登录」或「查询」。</div>
         </div>
       </div>
+
+      <section class="lm-card" aria-labelledby="lm-shots-title">
+        <div class="lm-head"><div class="lm-title" id="lm-shots-title">步骤截图</div></div>
+        <div id="lm-shots" aria-live="polite"></div>
+      </section>
     </div>`;
 
-  if (LM.last) lmRenderResult(LM.last);
+  lmRenderRun();
+}
+
+function lmRenderRun() {
+  const run = LM.lastRun;
+  const box = document.getElementById("lm-result");
+  if (run && box) {
+    if (run.pending) box.innerHTML = `<div class="lm-empty">${escapeHtml(run.label)}执行中…</div>`;
+    else if (run.error) box.innerHTML = `<div class="lm-empty bad">${escapeHtml(run.error)}</div>`;
+    else if (run.kind === "ticket") lmRenderTicket(run.data);
+    else lmRenderResult(run.data);
+  }
+  lmRenderShots();
+}
+
+function lmRenderShots() {
+  const box = document.getElementById("lm-shots");
+  if (!box) return;
+  const run = LM.lastRun;
+  if (!run) {
+    box.innerHTML = '<div class="lm-empty">执行无头登录或查询后，这里会按顺序展示页面截图。</div>';
+    return;
+  }
+  const shots = Array.isArray(run.data?.screenshots) ? run.data.screenshots : [];
+  if (!shots.length) {
+    const message = run.pending ? "正在执行，截图将在本次执行结束后展示。"
+      : run.error ? "本次执行未能取得截图。"
+      : run.data?.engine === "http" ? "本次使用 HTTP 探测，没有浏览器截图。"
+      : !run.headless ? "本次使用有界面浏览器，未记录步骤截图。"
+      : "本次未取得页面截图，请查看执行结果。";
+    box.innerHTML = `<div class="lm-empty">${escapeHtml(message)}</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="lm-shot-summary">${escapeHtml(run.label)} · 本次执行 · 点击步骤可展开大图</div>
+    <div class="lm-shot-steps">${shots.map((s, i) => {
+      const title = escapeHtml(s.step || "页面截图");
+      const image = typeof s.image === "string" && /^data:image\/(?:jpeg|png);base64,[a-z0-9+/=]+$/i.test(s.image) ? s.image : "";
+      const caption = `<span>${i + 1}. ${title}</span><span>${escapeHtml(lmFmtMs(s.ms))}</span>`;
+      return image
+        ? `<button type="button" class="lm-shot-step" aria-expanded="false" onclick="this.setAttribute('aria-expanded', String(this.classList.toggle('expanded')))">
+            <img loading="lazy" decoding="async" src="${image}" alt=""><span class="lm-shot-caption">${caption}</span></button>`
+        : `<div class="lm-shot-step"><div class="lm-shot-caption">${caption}</div><div class="lm-empty">未能取得此步骤的截图。</div></div>`;
+    }).join("")}</div>`;
 }
 
 function lmHeaded() {
@@ -138,12 +184,12 @@ async function lmLogin() {
   if (!account) { toast("先填 LM 账号"); return; }
   if (!password) { toast("先填密码"); return; }
 
+  const headless = !lmHeaded();
   LM.running = true;
+  LM.lastRun = { label: "自动登录", headless, pending: true };
+  lmRenderRun();
   const btn = document.getElementById("lm-go");
   if (btn) { btn.classList.add("disabled"); btn.innerText = "登录中…"; }
-  const box = document.getElementById("lm-result");
-  if (box) box.innerHTML = `<div class="lm-empty">${lmHeaded() ? "正在弹出 Chrome 窗口" : "正在后台打开"}登录页、解析表单并提交…</div>`;
-
   let res = null;
   try {
     res = await apiPost("/api/modules/liman/run", {
@@ -152,26 +198,22 @@ async function lmLogin() {
       password,
       org_code: org,
       login_method: "lm",
-      headless: !lmHeaded(),
+      headless,
     });
   } catch (e) {
     res = null;
   }
 
   LM.running = false;
+  const data = res?.data || {};
+  const error = res?.success ? "" : (res?.message || "本地服务没响应");
+  LM.lastRun = { label: "自动登录", headless, data, error };
+  lmRenderRun();
   if (btn) { btn.classList.remove("disabled"); btn.innerText = "开始登录"; }
 
-  if (!res || !res.success) {
-    const msg = (res && res.message) || "本地服务没响应";
-    if (box) box.innerHTML = `<div class="lm-empty bad">${escapeHtml(msg)}</div>`;
-    toast(msg);
-    return;
-  }
-
-  LM.last = res.data || {};
-  lmRemember({ url, account, org, headed: lmHeaded() });
-  lmRenderResult(LM.last);
-  toast(LM.last.ok ? "登录成功，已拿到会话" : (LM.last.message || "登录失败"));
+  if (error) { toast(error); return; }
+  lmRemember({ url, account, org });
+  toast(data.ok ? "登录成功，已拿到会话" : (data.message || "登录失败"));
 }
 
 async function lmTicket() {
@@ -188,9 +230,11 @@ async function lmTicket() {
   if (!no) { toast("先填服务单号"); return; }
 
   LM.running = true;
+  LM.lastRun = { label: "服务单查询", kind: "ticket", headless: true, pending: true };
+  lmRenderRun();
   const btn = document.getElementById("lm-tk-go");
   if (btn) { btn.classList.add("disabled"); btn.innerText = "查询中…"; }
-  const box = document.getElementById("lm-ticket");
+  const box = document.getElementById("lm-result");
   const t0 = Date.now();
   const tick = () => {
     const el = document.getElementById("lm-tk-log");
@@ -220,19 +264,14 @@ async function lmTicket() {
   }
 
   LM.running = false;
+  const d = res?.data || {};
+  const error = res?.success ? "" : (res?.message || "本地服务没响应");
+  LM.lastRun = { label: "服务单查询", kind: "ticket", headless: true, data: d, error };
+  lmRenderRun();
   if (LM.timer) { clearInterval(LM.timer); LM.timer = null; }
   if (btn) { btn.classList.remove("disabled"); btn.innerText = "查询"; }
-
-  if (!res || !res.success) {
-    const msg = (res && res.message) || "本地服务没响应";
-    if (box) box.innerHTML = `<div class="lm-empty bad">${escapeHtml(msg)}</div>`;
-    toast(msg);
-    return;
-  }
-
-  const d = res.data || {};
-  lmRemember({ url, account, org, ticket: no, headed: lmHeaded() });
-  lmRenderTicket(d);
+  if (error) { toast(error); return; }
+  lmRemember({ url, account, org, ticket: no });
   toast(d.found ? "已返回第一条服务单" : (d.message || "没查到"));
 }
 
@@ -464,7 +503,7 @@ function lmStepsLog(steps, d) {
 }
 
 function lmRenderTicket(d) {
-  const box = document.getElementById("lm-ticket");
+  const box = document.getElementById("lm-result");
   if (!box) return;
   d = d || {};
   const log = lmStepsLog(d.steps, d);
@@ -492,18 +531,12 @@ function lmRenderTicket(d) {
         )
         .join("")}</table>`
     : `<div class="lm-empty">${escapeHtml(d.message || "没有查到记录")}</div>`;
-  const shot = d.shot
-    ? `<div class="lm-sec-t">结果页截图<span class="lm-sec-x">点图片可放大</span></div>
-       <img class="lm-shot" src="${d.shot}" alt="查询结果" onclick="this.classList.toggle('zoom')">`
-    : "";
-
   box.innerHTML = `<div class="lm-banner ${d.total ? "ok" : "bad"}">
       <span class="lm-banner-t">${t ? "查到记录" : "没查到"}</span>
       <span class="lm-banner-m">${escapeHtml(d.message || "")}</span>
       <span class="lm-banner-x">${escapeHtml(lmFmtMs(d.elapsedMs))}</span></div>
     <div class="lm-tk-head">共 <b>${escapeHtml(String(total === null || total === undefined ? 0 : total))}</b> 条${t ? "，已返回第一条" : ""} · ${engine} · 页面 <code>${escapeHtml(d.frameUrl || d.queryUrl || "")}</code></div>
     ${table}
-    ${shot}
     ${log}${lmDiagBlock(d, "提单")}`;
 }
 
@@ -554,11 +587,6 @@ function lmRenderResult(r) {
     ? frame.buttons.map((b) => `<span class="lm-chip">${escapeHtml(b)}</span>`).join("")
     : "";
 
-  const shot = r.shot
-    ? `<div class="lm-sec-t">登录后页面截图<span class="lm-sec-x">点图片可放大</span></div>
-       <img class="lm-shot" src="${r.shot}" alt="登录后页面" onclick="this.classList.toggle('zoom')">`
-    : "";
-
   const frameBlock = frame
     ? `<div class="lm-sec-t">列表页（基础服务支持 iframe）</div>
        <div class="lm-grid">
@@ -601,7 +629,6 @@ function lmRenderResult(r) {
       <div class="lm-kv"><span>执行方式</span><code>${escapeHtml(engine || "-")}</code></div>
       <div class="lm-kv"><span>会话 cookie</span><code>${cookies.length ? escapeHtml(cookies.join(", ")) : "无"}</code></div>
     </div>
-    ${shot}
     <div class="lm-sec-t">页面上的菜单</div>
     <div class="lm-chips">${menuChips || `<span class="lm-empty">没抓到可见菜单</span>`}</div>
     <div class="lm-sec-t">页面里的 iframe</div>

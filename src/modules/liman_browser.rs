@@ -127,7 +127,9 @@ impl Browser {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let profile = std::env::temp_dir().join(format!("liman-cdp-{}-{stamp}", std::process::id()));
+        static PROFILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = PROFILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let profile = std::env::temp_dir().join(format!("liman-cdp-{}-{stamp}-{seq}", std::process::id()));
         std::fs::create_dir_all(&profile).map_err(|e| format!("建临时目录失败：{e}"))?;
 
         let mut cmd = Command::new(&exe);
@@ -341,17 +343,121 @@ impl Cdp {
             .ok_or_else(|| "拿不到 frame 执行上下文".to_string())
     }
 
-    pub async fn screenshot(&mut self) -> Option<String> {
+    async fn screenshot(&mut self) -> Option<String> {
         let shot = self
             .call(
                 "Page.captureScreenshot",
-                json!({ "format": "png", "captureBeyondViewport": true }),
+                json!({ "format": "jpeg", "quality": 80, "captureBeyondViewport": false }),
             )
             .await
             .ok()?;
-        shot.get("data").and_then(|x| x.as_str()).map(|s| s.to_string())
+        shot.get("data").and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 512 * 1024)
+            .map(|s| format!("data:image/jpeg;base64,{s}"))
     }
 }
+
+/// 截图只随本次网页请求返回，不写磁盘，也不作为 MCP 文本输出。
+struct StepShots<'a> {
+    enabled: bool,
+    account: &'a str,
+    password: &'a str,
+    items: Vec<Value>,
+}
+
+impl<'a> StepShots<'a> {
+    fn new(enabled: bool, account: &'a str, password: &'a str) -> Self {
+        Self { enabled, account, password, items: Vec::new() }
+    }
+
+    async fn capture(&mut self, cdp: &mut Cdp, step: &str, t0: Instant, login_page: bool) {
+        if !self.enabled || self.items.len() >= 12 { return; }
+        let ms = t0.elapsed().as_millis() as u64;
+        // 不改 input 的真实值，不触发事件；只往各文档绘制临时遮罩。
+        let mask = format!("{SHOT_MASK_JS}({}, {}, {login_page})", js_str(self.account), js_str(self.password));
+        let cleanup = "window.__limanShotMask?.forEach(el => el.remove()); delete window.__limanShotMask; true";
+        let mut mask_ctx = None;
+        let capture = tokio::time::timeout(Duration::from_secs(4), async {
+            for _ in 0..3 {
+                let tree = cdp.frame_tree().await.ok()?;
+                let frame_id = tree["frame"]["id"].as_str()?;
+                if let Ok(ctx) = cdp.world(frame_id).await {
+                    mask_ctx = Some(ctx);
+                    // 在隔离上下文脱敏，不把比对用的凭据交给页面脚本。
+                    if cdp.eval_in(&mask, Some(ctx)).await.ok().and_then(|v| v.as_bool()) == Some(true) {
+                        let image = cdp.screenshot().await;
+                        // 跳转中的图片可能没遮罩；旧上下文失效时丢弃后重试。
+                        let still_masked = cdp.eval_in(
+                            "window.__limanShotMask?.every(el => el.isConnected) === true", Some(ctx)
+                        ).await.ok().and_then(|v| v.as_bool()) == Some(true);
+                        if image.is_some() && still_masked { return image; }
+                    }
+                    let _ = cdp.eval_in(cleanup, Some(ctx)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            None
+        }).await.ok().flatten();
+        if let Some(ctx) = mask_ctx {
+            let _ = tokio::time::timeout(Duration::from_millis(700), cdp.eval_in(cleanup, Some(ctx))).await;
+        }
+        self.items.push(json!({ "step": step, "ms": ms, "image": capture }));
+    }
+
+    fn finish(self, result: Result<Value, String>, t0: Instant, steps: &[Value]) -> Result<Value, String> {
+        if self.items.is_empty() { return result; }
+        let mut data = result.unwrap_or_else(|message| json!({
+            "ok": false, "engine": "browser", "stage": "browser", "message": message,
+            "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
+        }));
+        data["screenshots"] = json!(self.items);
+        Ok(data)
+    }
+}
+
+const SHOT_MASK_JS: &str = r#"((account, password, loginPage) => {
+  window.__limanShotMask?.forEach(el => el.remove());
+  const masks = window.__limanShotMask = [];
+  const secrets = [account, password].filter(Boolean);
+  const containsSecret = value => secrets.some(secret => String(value || '').includes(secret));
+  function maskDoc(doc) {
+    const parent = doc.documentElement;
+    if (!parent) return;
+    const layer = doc.createElement('div');
+    layer.style.cssText = 'position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;overflow:hidden!important';
+    const cover = rect => {
+      if (!rect.width || !rect.height) return;
+      const box = doc.createElement('span');
+      box.style.cssText = `position:absolute!important;display:block!important;left:${rect.left - 2}px!important;top:${rect.top - 2}px!important;width:${rect.width + 4}px!important;height:${rect.height + 4}px!important;background:#e4e8ee!important;opacity:1!important`;
+      layer.appendChild(box);
+    };
+    for (const field of doc.querySelectorAll('input, textarea, [contenteditable]')) {
+      if (field.type === 'password' || containsSecret(field.value ?? field.textContent) ||
+          (loginPage && !/^(button|submit|reset|checkbox|radio|hidden)$/i.test(field.type || ''))) {
+        for (const rect of field.getClientRects()) cover(rect);
+      }
+    }
+    if (doc.body) {
+      const walker = doc.createTreeWalker(doc.body, 4);
+      for (let text; (text = walker.nextNode());) {
+        if (!containsSecret(text.nodeValue)) continue;
+        const range = doc.createRange();
+        range.selectNodeContents(text);
+        for (const rect of range.getClientRects()) cover(rect);
+      }
+    }
+    for (const frame of doc.querySelectorAll('iframe, frame')) {
+      let child;
+      try { child = frame.contentDocument; } catch (_) {}
+      if (child?.documentElement) maskDoc(child);
+      else for (const rect of frame.getClientRects()) cover(rect);
+    }
+    parent.appendChild(layer);
+    masks.push(layer);
+  }
+  maskDoc(document);
+  return masks.length > 0;
+})"#;
 
 async fn wait_for(
     cdp: &mut Cdp,
@@ -391,6 +497,8 @@ fn js_str(s: &str) -> String {
 /// 以前只认「IT服务支持」会误判成“账号密码错”）。登录页还残留密码框才算失败。
 const HOME_JS: &str = r#"(() => {
   const href = location.href || '';
+  // 示例登录提交先显示回执，再跳到首页；回执不是页面截图所需的系统首页。
+  if (location.pathname === '/api/modules/liman/demo/login') return 'pending';
   const PWS = [...document.querySelectorAll('input[type=password]')];
   const pw = PWS.find(i => i.offsetParent !== null) || PWS[0] || null;
   const txt = (document.body && document.body.innerText) || '';
@@ -819,6 +927,7 @@ async fn perform_login(
     org: &str,
     t0: Instant,
     steps: &mut Vec<Value>,
+    shots: &mut StepShots<'_>,
 ) -> Result<Value, String> {
     let want_len = password.chars().count() as i64;
 
@@ -881,6 +990,7 @@ async fn perform_login(
         pwd_via = "setVal";
     }
 
+    shots.capture(cdp, "填好账号密码 · 点击登录前", t0, true).await;
     let submit = cdp.eval(LOGIN_SUBMIT_JS).await?;
     let btn = submit.get("btn").cloned().unwrap_or(Value::Null);
     let mut draft = prep.get("draft").cloned().unwrap_or_else(|| json!({}));
@@ -948,6 +1058,7 @@ async fn perform_login(
         }
         let _ = type_text(cdp, password).await;
         let len2 = read_pwd_len(cdp).await;
+        shots.capture(cdp, "重新输入密码 · 再次登录前", t0, true).await;
         let _ = cdp.eval(LOGIN_SUBMIT_JS).await;
         steps.push(json!({
             "step": "页面判密码为空，重敲密码并再提交",
@@ -1054,12 +1165,14 @@ pub async fn login_probe(
         "ms": t0.elapsed().as_millis() as u64,
     })];
 
-    // 1. 打开登录页（等真正加载完，index.html 会重定向到 login.html）
+    let mut shots = StepShots::new(headless, account, password);
+    let result = async {
     open_login_page(&mut cdp, login_url, t0, &mut steps).await?;
+    shots.capture(&mut cdp, "打开登录页", t0, true).await;
 
-    // 2-3. 填表、提交、等进系统
-    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps).await?;
-    let login_ok = lg.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots).await?;
+    let login_ok = lg["ok"].as_bool() == Some(true);
+    shots.capture(&mut cdp, if login_ok { "登录成功 · 系统首页" } else { "登录未通过 · 当前页面" }, t0, !login_ok).await;
     let draft = lg.get("draft").cloned().unwrap_or(Value::Null);
     let org_picked = draft
         .get("orgPicked")
@@ -1068,7 +1181,6 @@ pub async fn login_probe(
     if !login_ok {
         // 登录没成也把当前页面抓回去，用户能看到卡在哪个画面（比如错误提示）
         let state = lg.get("state").and_then(|x| x.as_str()).unwrap_or("");
-        let shot = cdp.screenshot().await;
         let snap = cdp.eval(SNAP_TOP_JS).await.unwrap_or(Value::Null);
         let page_hint = lg.get("pageHint").cloned().unwrap_or(Value::Null);
         let hint_txt = page_hint
@@ -1110,7 +1222,6 @@ pub async fn login_probe(
             "pageText": snap.get("text").cloned().unwrap_or(Value::Null),
             "menus": snap.get("menus").cloned().unwrap_or(Value::Null),
             "iframes": snap.get("frames").cloned().unwrap_or(Value::Null),
-            "shot": shot.map(|b| format!("data:image/png;base64,{b}")).unwrap_or_default(),
             "steps": steps,
             "elapsedMs": t0.elapsed().as_millis() as u64,
         }));
@@ -1168,7 +1279,7 @@ pub async fn login_probe(
             frame_snap = cdp.eval_in(SNAP_FRAME_JS, Some(ctx)).await.unwrap_or(Value::Null);
         }
     }
-    let shot = cdp.screenshot().await;
+    shots.capture(&mut cdp, if frame_snap.is_null() { "尝试打开基础服务支持 · 当前页面" } else { "打开基础服务支持" }, t0, false).await;
     let cookies = cdp.eval("document.cookie").await.unwrap_or(Value::Null);
 
     Ok(json!({
@@ -1196,10 +1307,11 @@ pub async fn login_probe(
         "menus": snap.get("menus").cloned().unwrap_or(Value::Null),
         "iframes": snap.get("frames").cloned().unwrap_or(Value::Null),
         "frame": frame_snap,
-        "shot": shot.map(|b| format!("data:image/png;base64,{b}")).unwrap_or_default(),
         "steps": steps,
         "elapsedMs": t0.elapsed().as_millis() as u64,
     }))
+    }.await;
+    shots.finish(result, t0, &steps)
 }
 
 /// 顶层页面快照：地址、标题、正文（截断）、可见菜单、iframe 列表。
@@ -1247,6 +1359,7 @@ pub async fn run(
     org_code: &str,
     service_no: &str,
     headless: bool,
+    capture_steps: bool,
 ) -> Result<Value, String> {
     let t0 = Instant::now();
     let br = Browser::launch_with(headless)?;
@@ -1261,12 +1374,14 @@ pub async fn run(
         "ms": t0.elapsed().as_millis() as u64,
     })];
 
-    // 1. 打开登录页（等真正加载完，index.html 会重定向到 login.html）
+    let mut shots = StepShots::new(headless && capture_steps, account, password);
+    let result = async {
     open_login_page(&mut cdp, login_url, t0, &mut steps).await?;
+    shots.capture(&mut cdp, "打开登录页", t0, true).await;
 
-    // 2. 填表、提交、等进系统（密码框消失 + 菜单/iframe 出现）
-    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps).await?;
-    let login_ok = lg.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots).await?;
+    let login_ok = lg["ok"].as_bool() == Some(true);
+    shots.capture(&mut cdp, if login_ok { "登录成功 · 系统首页" } else { "登录未通过 · 当前页面" }, t0, !login_ok).await;
     let draft = lg.get("draft").cloned().unwrap_or(Value::Null);
     let org_picked = draft
         .get("orgPicked")
@@ -1350,6 +1465,7 @@ pub async fn run(
         "ms": t0.elapsed().as_millis() as u64,
     }));
     let Some((frame_id, frame_url)) = frame else {
+        shots.capture(&mut cdp, "未打开基础服务支持 · 当前页面", t0, false).await;
         return Ok(json!({
             "ok": false, "engine": "browser", "stage": "menu",
             "message": "菜单点了但列表页没出来（没找到基础服务支持的 iframe）",
@@ -1366,8 +1482,9 @@ pub async fn run(
         Duration::from_secs(15),
     )
     .await;
+    shots.capture(&mut cdp, "打开基础服务支持", t0, false).await;
 
-    // 4. 输服务单号 + 点查询
+    // 4. 输服务单号，先截图，再点查询。
     let fill_js = format!(
         r#"(function(){{
   const no = {no};
@@ -1382,23 +1499,31 @@ pub async fn run(
   target.value = no;
   target.dispatchEvent(new Event('input', {{ bubbles: true }}));
   target.dispatchEvent(new Event('change', {{ bubbles: true }}));
-  const btns = [...document.querySelectorAll('a,button,span,div,input[type=button]')]
-    .filter(b => b.offsetParent !== null && /^(查询|搜索|查找|查 询)$/.test((b.innerText || b.value || '').replace(/\s+/g, '')));
-  if (btns.length) {{ btns[0].click(); return {{ ok: true, field: target.name || target.id || '', clicked: true }}; }}
-  const form = target.form;
-  if (form) {{ form.submit(); return {{ ok: true, field: target.name || target.id || '', clicked: false }}; }}
-  target.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', keyCode: 13, bubbles: true }}));
-  return {{ ok: true, field: target.name || target.id || '', clicked: false }};
+  window.__limanSubmitTicket = () => {{
+    const btn = [...document.querySelectorAll('a,button,span,div,input[type=button]')]
+      .find(b => b.offsetParent !== null && /^(查询|搜索|查找)$/.test((b.innerText || b.value || '').replace(/\s+/g, '')));
+    if (btn) {{ btn.click(); return true; }}
+    if (target.form) target.form.submit();
+    else target.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', keyCode: 13, bubbles: true }}));
+    return false;
+  }};
+  return {{ ok: true, field: target.name || target.id || '' }};
 }})()"#,
         no = js_str(service_no)
     );
     let filled = cdp.eval_in(&fill_js, Some(ctx)).await?;
-    let fill_ok = filled.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let fill_ok = filled["ok"].as_bool() == Some(true);
+    shots.capture(&mut cdp, if fill_ok { "填好服务单号 · 点击查询前" } else { "未能填写服务单号 · 当前页面" }, t0, false).await;
+    let clicked = if fill_ok {
+        cdp.eval_in("(() => { const submit = window.__limanSubmitTicket; delete window.__limanSubmitTicket; return submit(); })()", Some(ctx)).await?
+    } else {
+        Value::Null
+    };
     steps.push(json!({
         "step": "输入服务单号并点查询",
         "ok": fill_ok,
         "field": filled.get("field").cloned().unwrap_or(Value::Null),
-        "clicked": filled.get("clicked").cloned().unwrap_or(Value::Null),
+        "clicked": clicked,
         "reason": filled.get("reason").cloned().unwrap_or(Value::Null),
         "ms": t0.elapsed().as_millis() as u64,
     }));
@@ -1439,6 +1564,8 @@ pub async fn run(
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+
+    shots.capture(&mut cdp, "查询结果页", t0, false).await;
 
     // 6. 读第一条
     let grab_js = r#"(() => {
@@ -1484,27 +1611,6 @@ pub async fn run(
         .and_then(|x| x.as_u64())
         .unwrap_or(row_count);
 
-    // 截图：既落盘留档，也直接回一张 data URL 给前端看（前端拿不到本地路径）
-    let mut shot_path = String::new();
-    let mut shot_data = String::new();
-    if let Some(b64) = cdp.screenshot().await {
-        if let Ok(bytes) = base64_decode(&b64) {
-            let dir = crate::ws_relay::data_root().join(".platform_data").join("liman-shots");
-            let _ = std::fs::create_dir_all(&dir);
-            let name = format!(
-                "ticket-{}-{}.png",
-                service_no.replace(|c: char| !c.is_ascii_alphanumeric(), ""),
-                chrono::Local::now().format("%Y%m%d-%H%M%S")
-            );
-            let p = dir.join(name);
-            if std::fs::write(&p, bytes).is_ok() {
-                shot_path = p.to_string_lossy().to_string();
-                prune_shots(&dir, 30);
-            }
-            shot_data = format!("data:image/png;base64,{b64}");
-        }
-    }
-
     let found = !cells.is_empty();
     let mut ticket = serde_json::Map::new();
     if found {
@@ -1539,8 +1645,6 @@ pub async fn run(
         "gridKind": kind,
         "frameUrl": frame_url,
         "queryUrl": frame_url,
-        "shot": shot_data,
-        "shotPath": shot_path,
         "message": if found {
             format!("在页面上查到服务单 {service_no}，已取第一条")
         } else {
@@ -1549,52 +1653,8 @@ pub async fn run(
         "steps": steps,
         "elapsedMs": t0.elapsed().as_millis() as u64,
     }))
-}
-
-/// 截图只留最近 N 张，文件名带时间戳，按名排序即按时间排序。
-fn prune_shots(dir: &std::path::Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<std::path::PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "png").unwrap_or(false))
-        .collect();
-    if files.len() <= keep {
-        return;
-    }
-    files.sort();
-    let drop = files.len() - keep;
-    for p in files.into_iter().take(drop) {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
-/// 极简 base64 解码（截图用，避免再引一个依赖）。
-fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {
-    let mut table = [255u8; 256];
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (i, c) in alphabet.iter().enumerate() {
-        table[*c as usize] = i as u8;
-    }
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for c in s.bytes() {
-        if c == b'=' || c == b'\n' || c == b'\r' {
-            continue;
-        }
-        let v = table[c as usize];
-        if v == 255 {
-            continue;
-        }
-        buf = (buf << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Ok(out)
+    }.await;
+    shots.finish(result, t0, &steps)
 }
 
 #[cfg(test)]
