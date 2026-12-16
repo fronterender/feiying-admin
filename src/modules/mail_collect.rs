@@ -433,7 +433,6 @@ fn excel_error(e: impl std::fmt::Display) -> String {
 }
 
 fn parse_workbook(format: Excel, bytes: &[u8], budget: &mut Budget) -> Result<Vec<Sheet>, String> {
-    let cursor = Cursor::new(bytes);
     if !matches!(format, Excel::Xls) {
         let archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(excel_error)?;
         // Bound declared decompressed data (including shared strings), even before opening sheets.
@@ -450,7 +449,7 @@ fn parse_workbook(format: Excel, bytes: &[u8], budget: &mut Budget) -> Result<Ve
         Excel::Xls => {
             let mut options = XlsOptions::default();
             options.max_cells = MAX_CELLS;
-            let mut book = Xls::new_with_options(cursor, options).map_err(excel_error)?;
+            let mut book = Xls::new_with_options(Cursor::new(bytes), options).map_err(excel_error)?;
             for name in worksheet_names(&book) {
                 let mut rows = SheetRows::new();
                 let data = book.worksheet_range(&name).map_err(excel_error)?;
@@ -477,7 +476,7 @@ fn parse_workbook(format: Excel, bytes: &[u8], budget: &mut Budget) -> Result<Ve
             }
         }
         Excel::Xlsx => {
-            let mut book = Xlsx::new(cursor).map_err(excel_error)?;
+            let mut book = Xlsx::new(Cursor::new(bytes)).map_err(excel_error)?;
             for name in worksheet_names(&book) {
                 let mut rows = SheetRows::new();
                 let mut reader = book.worksheet_cells_reader(&name).map_err(excel_error)?;
@@ -498,7 +497,7 @@ fn parse_workbook(format: Excel, bytes: &[u8], budget: &mut Budget) -> Result<Ve
             }
         }
         Excel::Xlsb => {
-            let mut book = Xlsb::new(cursor).map_err(excel_error)?;
+            let mut book = Xlsb::new(Cursor::new(bytes)).map_err(excel_error)?;
             for name in worksheet_names(&book) {
                 let mut rows = SheetRows::new();
                 let mut reader = book.worksheet_cells_reader(&name).map_err(excel_error)?;
