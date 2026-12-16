@@ -344,8 +344,8 @@ function mlPickFolder(f) {
   mlLoad();
 }
 
-function mlPickGroup(id) {
-  if (ML.group === id) return;
+function mlPickGroup(id, reload = false) {
+  if (!reload && ML.group === id) return;
   ML.group = id;
   ML.folder = "INBOX";
   ML.uid = 0;
@@ -736,12 +736,22 @@ async function mlGroupSave(id, btn) {
     btn.disabled = false;
     btn.textContent = old;
   }
-  if (!r.success) return mlGroupErr(r.message || "保存失败");
-  await mlRefreshGroups();
-  if (ML.group && !ML.groups.some((g) => g.id === ML.group)) ML.group = "";
-  mlGroupMgr(id ? "已保存" : "已添加分组");
-  mlRepaintTabs();
-  mlLoad();
+  const group = r?.data?.group;
+  if (!r?.success || !group?.id) return mlGroupErr(r?.message || "保存失败");
+  const index = ML.groups.findIndex((g) => g.id === group.id);
+  if (index === -1) ML.groups.push(group);
+  else ML.groups[index] = group;
+  if (!id) {
+    mlGroupClose();
+    ML.q = "";
+    const search = document.getElementById("ml-q");
+    if (search) search.value = "";
+    mlPickGroup(group.id);
+    return;
+  }
+  mlGroupMgr("已保存");
+  if (ML.group === group.id) mlPickGroup(group.id, true);
+  else mlRepaintTabs();
 }
 
 async function mlGroupDel(id, btn) {
