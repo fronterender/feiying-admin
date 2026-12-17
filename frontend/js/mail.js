@@ -1294,7 +1294,7 @@ function mlMergeCollections(parts) {
 }
 function mlParseExcelInWorker(bytes,info) {
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('js/mail-excel-worker.js?v=7',location.href));
+    const worker=new Worker(new URL('js/mail-excel-worker.js?v=8',location.href));
     const timer=setTimeout(()=>{worker.terminate();reject(Error('Excel解析超时，已停止该附件，未影响其他文件'));},45000);
     const done=()=>{clearTimeout(timer);worker.terminate();};
     worker.onmessage=e=>{done();if(e.data.success)resolve(e.data.data);else reject(Error(e.data.message||'Excel解析失败'));};
@@ -1304,7 +1304,7 @@ function mlParseExcelInWorker(bytes,info) {
 }
 function mlIsExcelFile(name) {return /\.(xls|xlsx|xlsm|xlsb|xltx|xltm)$/i.test(String(name||'').trim());}
 async function mlRecoverExcelSizeErrors(data,account,folder,onProgress,logistics=false) {
-  const rematch=logistics&&!(data.table_match_version>=5);
+  const rematch=logistics&&!(data.table_match_version>=6);
   if(data.file_scan_version>=2&&!rematch)return data; // Updated backend has already scanned all MIME files.
   const problems=(data.issues||[]).filter(i=>i.file&&i.uid&&i.message==='Excel 解压后的内容过大，未收集');
   const replacements=[],recovered=new Set(),diagnostics=[],dates=new Map(),mails=[];
@@ -1348,7 +1348,7 @@ async function mlRecoverExcelSizeErrors(data,account,folder,onProgress,logistics
     }
   }
   const extraIssues=diagnostics.filter(a=>a.status==='failed').map(a=>({folder,uid:a.uid,file:a.file,subject:a.subject,message:a.message}));
-  const base={...data,...(rematch?{tables:{fields:[],rows:[]},table_match_version:5,sources:(data.sources||[]).map(s=>({...s,delivery_table:false}))}:{}),excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
+  const base={...data,...(rematch?{tables:{fields:[],rows:[]},table_match_version:6,sources:(data.sources||[]).map(s=>({...s,delivery_table:false}))}:{}),excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
   const merged=mlMergeCollections([{folder,data:base},...replacements]);
   merged.scope=data.scope||[];merged.attachments=[...(data.attachments||[]).filter(a=>!diagnostics.some(d=>d.uid===a.uid&&d.file===a.file)),...diagnostics];
   return merged;
@@ -1425,13 +1425,8 @@ function mlLogisticsCollection(data){
   const merged=mlMergeCollections(parts);
   const usedSources=new Set(merged.tables.rows.map(row=>row.source));
   const originalFields=[...usedSources].flatMap(i=>merged.sources[i]?.original_fields||merged.sources[i]?.fields||[]);
-  const table=MLLogistics.prepareTable(merged.tables,originalFields.length?originalFields:merged.tables.fields);
-  // Show shipping identity/contact fields first without changing any original header.
-  const core=['DN','套号','IDC','送货单号','地址','姓名','电话','运单号','箱数'];
-  const kind=f=>MLLogistics.fieldKind(f)||f;
-  const order=[...core.flatMap(label=>table.fields.flatMap((f,i)=>kind(f)===label?[i]:[])),...table.fields.flatMap((f,i)=>core.includes(kind(f))?[]:[i])];
-  const remap=new Map(order.map((old,i)=>[old,i]));
-  const logistics={fields:order.map(i=>table.fields[i]),rows:table.rows.map(row=>({...row,cells:row.cells.map(([i,v])=>[remap.get(i),v])}))};
+  // Only the final logistics result is reduced; shipping/SN data and source tables stay intact.
+  const logistics=MLLogistics.resultTable(merged.tables,originalFields.length?originalFields:merged.tables.fields);
   return {...data,sources:merged.sources,logistics,issues:[...(data.issues||[]),...problems],issue_count:(data.issue_count||0)+problems.length};
 }
 async function mlCollectSubtree(account,root,onProgress=()=>{},logistics=false) {

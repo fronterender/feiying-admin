@@ -117,6 +117,73 @@ console.log(result);
 
 requestId去重只在当前页面生命周期有效，刷新或重新打开后应先核对已有批注，不能依赖跨刷新去重。未允许origin/source的消息无回执；优先检查白名单、targetOrigin、父页面/opener和是否仍使用原窗口引用。
 
-## 5. 版本部署
+## 5. 工具栏“保存”：把PDF文件交给父网页
+
+PDF工具栏新增“保存”，与下载导出不同：点击后生成当前打开版本的PDF，包含已确认批注/删除标记；无新批注时发送该版本的原PDF。未确认草稿、未保存版本、比对、加载中和非PDF文档不发送。不修改原PDF文件。父网页必须注册接收器并配置真实的持久保存方法；不是只把文件存在JS变量中。
+
+### 妙搭侧接入（不需要手工传docId）
+
+把同目录交付的`妙搭PDF批注接入.js`加载在直接包含iframe的妙搭前端页面。使用实际iframe地址，初始化一次；脚本只添加可信`postMessageOrigin`，保留原路径、id和url参数，不使用123456默认值。可选新增批注时自动getStatus获取当前实际ID与版本。
+
+```javascript
+const iframe = document.querySelector('#pdf-viewer'); // 换成实际iframe；React用ref.current
+const bridge = createMiaodaPdfBridge(iframe, {
+  // 不传systemUrl时复用已有iframe.src，不传docId。
+  onSavePdf: saveMiaodaPdfToIndexedDB,
+  onSaveError: error => console.error(error.message)
+});
+// iframe load后自动注册registerParent。脚本接入晚且iframe已加载也会尝试注册。
+// 系统工具栏“保存”会把文件送入onSavePdf。
+// 组件卸载：bridge.destroy();
+```
+
+`saveMiaodaPdfToIndexedDB`是提供的可用示例：保存完整File和元数据到父页面同源的浏览器IndexedDB，数据库`miaoda-pdf-files`、对象仓库`files`，requestId为主键。事务提交才返回saved:true；刷新页面仍可读取，清除站点数据会丢失，不同电脑/浏览器不共享，**不是妙搭云端或业务服务器保存**。
+
+正式项目如需云端保存，用妙搭项目自己的文件上传API/SDK替换`onSavePdf`，例如：
+
+```javascript
+const bridge = createMiaodaPdfBridge(iframe, {
+  onSavePdf: async ({file,requestId,filename,sha256,documentVersion}) => {
+    // 调用你项目现有的上传API/SDK，这里不要填写占位API当作已实现。
+    // await uploadYourProjectFile({file, idempotencyKey:requestId, filename, sha256});
+    // 必须在确认持久存储成功后返回 {saved:true,fileId:真实返回的文件标识}。
+    throw new Error('请替换为妙搭项目的真实持久保存方法');
+  }
+});
+```
+
+### 消息协议（自行实现父页面时）
+
+1. 父页面在load后发送`{channel:'platform.pdf',version:1,type:'registerParent',requestId:'唯一请求编号'}`到`iframe.contentWindow`，targetOrigin是系统精确origin。注册返回`type:'result'`、`action:'registerParent'`、`success:true`。只接受直接parent，同源默认或跨源白名单；opener不能注册为保存父页面。不使用通配origin。
+2. 点击工具栏保存，子页面发送：
+
+```javascript
+{
+  channel: 'platform.pdf', version: 1, type: 'savePdf', requestId,
+  payload: {
+    blob,                         // Blob：完整PDF二进制，结构化克隆，无base64/临时URL
+    filename: '合同.pdf', mimeType: 'application/pdf', size: blob.size,
+    docId, documentVersion,        // 自动取得，妙搭业务侧不用手工管理
+    annotationCount
+  }
+}
+```
+
+3. 父页面严格检查`event.source===iframe.contentWindow`和`event.origin===系统origin`，校验PDF签名、大小（上限200MiB）后持久保存。业务上传以requestId作为幂等键，重新加载后的去重也应由存储层维护。父网页保存后回复到`event.source`，targetOrigin用系统精确origin：
+
+```javascript
+{
+  channel:'platform.pdf', version:1, type:'savePdfResult', requestId,
+  success:true, data:{saved:true, fileId:'业务存储返回的标识'}
+}
+```
+
+失败回传`success:false,error:{code,message}`。存储可能已经成功但无法确认时使用`PARENT_SAVE_UNKNOWN`，不能伪称成功或明确失败。页面只在成功回执且saved:true时提示“父网页已保存当前PDF”。传输60秒未回执提示未知；再次点击沿用原requestId和同一份文件，父网页复用原结果不重复存储。未知结果期间切换文档不发送另一文件，先核对父页面。刷新子页面会丢失当前重发状态，必须先核对已保存结果，不依赖跨刷新自动去重。
+
+父网页关闭/监听未注册/来源不在白名单时不发送PDF，不自动上传或转发给其他网站。接口不会跨越到妙搭后端替你写文件，正式落存取决于你接入的onSavePdf。
+
+15项实际父子消息/文件生成/回执联调模拟测试通过，含无批注原文件、含批注导出、地址保留、保存失败、文档切换、草稿拒绝、PDF签名、超时同请求重发、未知结果及错误回执；未访问真实妙搭项目或业务文件服务器。
+
+## 6. 版本部署
 
 接收逻辑在frontend/js/pdf-message.js，由首页在pdf.js之后加载。后端增加对保存URL中v参数的版本校验；需要运行更新后的后端，老后端若未返回匹配版本会给SAVE_UNKNOWN，不冒称已保存。测试在独立模拟环境完成，不会修改生产PDF。

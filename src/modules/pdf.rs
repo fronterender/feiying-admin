@@ -959,89 +959,112 @@ fn deref_clone(doc: &lopdf::Document, obj: &lopdf::Object) -> Option<lopdf::Obje
     }
 }
 
-/// 页面显示区域（CropBox 优先，退 MediaBox，兜底 A4），返回 x0,y0,x1,y1（pt，左下原点）。
-fn page_box(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> (f64, f64, f64, f64) {
-    let crop = doc
-        .get_dictionary(page_id)
-        .ok()
-        .and_then(|d| d.get(b"CropBox").ok().cloned());
-    let media = doc
-        .get_dictionary(page_id)
-        .ok()
-        .and_then(|d| d.get(b"MediaBox").ok().cloned());
-    for o in [crop, media].into_iter().flatten() {
-        if let Some(lopdf::Object::Array(a)) = deref_clone(doc, &o) {
-            let v: Vec<f64> = a.iter().filter_map(|x| x.as_float_f64().ok()).collect();
-            if v.len() == 4 && v[2] > v[0] && v[3] > v[1] {
-                return (v[0], v[1], v[2], v[3]);
-            }
+/// Read inheritable page attributes through the page tree, including indirect values.
+fn page_attr(doc: &lopdf::Document, mut id: lopdf::ObjectId, key: &[u8]) -> Option<lopdf::Object> {
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(id) && visited.len() <= 100 {
+        let d = doc.get_dictionary(id).ok()?;
+        if let Ok(value) = d.get(key) { return deref_clone(doc, value); }
+        id = d.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
+}
+fn rect_attr(doc: &lopdf::Document, id: lopdf::ObjectId, key: &[u8]) -> Option<(f64,f64,f64,f64)> {
+    let lopdf::Object::Array(a) = page_attr(doc,id,key)? else {return None;};
+    if a.len()!=4 {return None;}
+    let v: Vec<f64> = a.iter().map(|x|deref_clone(doc,x)?.as_float_f64().ok()).collect::<Option<_>>()?;
+    if v.iter().all(|n|n.is_finite()) && v[2]>v[0] && v[3]>v[1] {Some((v[0],v[1],v[2],v[3]))} else {None}
+}
+/// PDF.js displays the intersection of CropBox and MediaBox in unrotated user space.
+fn page_box(doc: &lopdf::Document, id: lopdf::ObjectId) -> (f64,f64,f64,f64) {
+    let media=rect_attr(doc,id,b"MediaBox").unwrap_or((0.0,0.0,595.0,842.0));
+    if let Some(crop)=rect_attr(doc,id,b"CropBox") {
+        let b=(media.0.max(crop.0),media.1.max(crop.1),media.2.min(crop.2),media.3.min(crop.3));
+        if b.2>b.0 && b.3>b.1 {return b;}
+    }
+    media
+}
+fn page_rotate(doc: &lopdf::Document, id: lopdf::ObjectId) -> i64 {
+    match page_attr(doc,id,b"Rotate") {
+        Some(lopdf::Object::Integer(i))=>i,
+        Some(lopdf::Object::Real(f)) if f.is_finite()=>f as i64,
+        _=>0,
+    }
+}
+#[derive(Clone,Copy)]
+struct PageGeometry { bounds:(f64,f64,f64,f64), rotate:i64 }
+impl PageGeometry {
+    fn matrix(self)->[f64;6] {
+        let (x0,y0,x1,y1)=self.bounds;
+        match self.rotate {
+            90=>[0.0,1.0,-1.0,0.0,x1,y0],
+            180=>[-1.0,0.0,0.0,-1.0,x1,y1],
+            270=>[0.0,-1.0,1.0,0.0,x0,y1],
+            _=>[1.0,0.0,0.0,1.0,x0,y0],
         }
     }
-    (0.0, 0.0, 595.0, 842.0)
-}
-
-fn page_rotate(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> i64 {
-    let raw = doc
-        .get_dictionary(page_id)
-        .ok()
-        .and_then(|d| d.get(b"Rotate").ok().cloned());
-    match raw.and_then(|o| deref_clone(doc, &o)) {
-        Some(lopdf::Object::Integer(i)) => i,
-        Some(lopdf::Object::Real(f)) => f as i64,
-        _ => 0,
+    fn size(self)->(f64,f64) {
+        let (x0,y0,x1,y1)=self.bounds;
+        if self.rotate==90 || self.rotate==270 {(y1-y0,x1-x0)} else {(x1-x0,y1-y0)}
+    }
+    fn point(self,x:f64,y:f64)->(f64,f64) {
+        let (w,h)=self.size();let [a,b,c,d,e,f]=self.matrix();
+        let u=x*w;let v=(1.0-y)*h;
+        (a*u+c*v+e,b*u+d*v+f)
     }
 }
 
-/// 一条批注 → 一个 /Highlight 注解字典。
-/// 多个 rect（跨行）合成一条：QuadPoints 每 8 个数是一个四边形，Rect 取并集外框。
+/// Normalized displayed rectangles are inverse-rotated into PDF user space.
+/// QuadPoints use displayed TL,TR,BL,BR order; explicit AP makes the highlight
+/// independent of a viewer's choice of quadrilateral winding on rotated pages.
 fn highlight_dict(
     a: &ExpAnnot,
-    b: (f64, f64, f64, f64),
+    geometry: PageGeometry,
     nm: &str,
 ) -> Option<(lopdf::Object, (f64, f64, f64, f64))> {
-    let (x0, y0, x1, y1) = b;
-    let pw = x1 - x0;
-    let ph = y1 - y0;
     let mut quads: Vec<f64> = Vec::new();
     let (mut minx, mut miny, mut maxx, mut maxy) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-    let mut lines: Vec<(f64, f64, f64, f64)> = Vec::new();
     for r in &a.rects {
-        let w = r.w * pw;
-        let h = r.h * ph;
-        if w <= 0.0 || h <= 0.0 {
-            continue;
+        if ![r.x,r.y,r.w,r.h].iter().all(|n|n.is_finite()) || r.x<0.0 || r.y<0.0 || r.w<=0.0 || r.h<=0.0 || r.x+r.w>1.0+1e-9 || r.y+r.h>1.0+1e-9 {continue;}
+        for (x,y) in [(r.x,r.y),(r.x+r.w,r.y),(r.x,r.y+r.h),(r.x+r.w,r.y+r.h)] {
+            let (px,py)=geometry.point(x,y);quads.extend_from_slice(&[px,py]);
+            minx=minx.min(px);maxx=maxx.max(px);miny=miny.min(py);maxy=maxy.max(py);
         }
-        let lx = x0 + r.x * pw;
-        let rx = x0 + (r.x + r.w) * pw;
-        let top = y0 + ph - r.y * ph;
-        let bot = y0 + ph - (r.y + r.h) * ph;
-        quads.extend_from_slice(&[lx, top, rx, top, lx, bot, rx, bot]);
-        lines.push((lx, rx, top, bot));
-        minx = minx.min(lx);
-        maxx = maxx.max(rx);
-        miny = miny.min(bot);
-        maxy = maxy.max(top);
     }
-    if lines.is_empty() {
-        return None;
-    }
+    if quads.is_empty() {return None;}
     let mut d = lopdf::Dictionary::new();
     d.set("Type", lopdf::Object::Name(b"Annot".to_vec()));
     d.set("Subtype", lopdf::Object::Name(b"Highlight".to_vec()));
     d.set("Rect", pdf_nums(&[minx, miny, maxx, maxy]));
     d.set("QuadPoints", pdf_nums(&quads));
-    // #FFD600 → 1.0 / 0.839 / 0.0，半透明（与 WPS 高亮同一支黄）
     d.set("C", pdf_nums(&[1.0, 0.839, 0.0]));
     d.set("CA", lopdf::Object::Real(0.45));
-    d.set("F", lopdf::Object::Integer(4)); // Print
+    d.set("F", lopdf::Object::Integer(4));
     d.set("T", pdf_text(if a.author.is_empty() { "我" } else { &a.author }));
     d.set("M", pdf_ascii(&pdf_date(&a.time)));
     d.set("NM", pdf_ascii(nm));
     let body = if !a.note.is_empty() { &a.note } else { &a.text };
-    if !body.is_empty() {
-        d.set("Contents", pdf_text(body));
-    }
+    if !body.is_empty() { d.set("Contents", pdf_text(body)); }
     Some((lopdf::Object::Dictionary(d), (minx, miny, maxx, maxy)))
+}
+fn highlight_appearance(doc:&mut lopdf::Document, obj:&mut lopdf::Object) {
+    let Ok(d)=obj.as_dict_mut() else {return;};
+    let Ok(rect)=d.get(b"Rect").and_then(lopdf::Object::as_array) else {return;};
+    let vals:Vec<f64>=rect.iter().filter_map(|o|o.as_float_f64().ok()).collect();
+    if vals.len()!=4 {return;}
+    let Ok(q)=d.get(b"QuadPoints").and_then(lopdf::Object::as_array) else {return;};
+    let quads:Vec<f64>=q.iter().filter_map(|o|o.as_float_f64().ok()).collect();
+    let mut content=String::from("q /GS0 gs 1 0.839 0 rg\n");
+    for p in quads.chunks_exact(8) {
+        content.push_str(&format!("{} {} m {} {} l {} {} l {} {} l h f\n",p[0]-vals[0],p[1]-vals[1],p[2]-vals[0],p[3]-vals[1],p[6]-vals[0],p[7]-vals[1],p[4]-vals[0],p[5]-vals[1]));
+    }
+    content.push_str("Q\n");
+    let mut gs=lopdf::Dictionary::new();gs.set("Type",lopdf::Object::Name(b"ExtGState".to_vec()));gs.set("ca",lopdf::Object::Real(0.45));gs.set("BM",lopdf::Object::Name(b"Multiply".to_vec()));
+    let mut ext=lopdf::Dictionary::new();ext.set("GS0",gs);
+    let mut resources=lopdf::Dictionary::new();resources.set("ExtGState",ext);
+    let mut form=lopdf::Dictionary::new();form.set("Type",lopdf::Object::Name(b"XObject".to_vec()));form.set("Subtype",lopdf::Object::Name(b"Form".to_vec()));form.set("BBox",pdf_nums(&[0.0,0.0,vals[2]-vals[0],vals[3]-vals[1]]));form.set("Resources",resources);
+    let appearance=doc.add_object(lopdf::Stream::new(form,content.into_bytes()));
+    let mut ap=lopdf::Dictionary::new();ap.set("N",lopdf::Object::Reference(appearance));d.set("AP",ap);
 }
 
 /// 红色虚线引线的绘制操作符（追加到页面内容流末尾）。
@@ -1051,35 +1074,6 @@ fn line_ops(from: (f64, f64), to: (f64, f64)) -> Vec<u8> {
         from.0, from.1, to.0, to.1
     )
     .into_bytes()
-}
-
-/// 页面内容流开头若有一个作用于初始状态的 `cm`（Skia 生成 PDF 常见：
-/// `.24 0 0 -.24 0 841.92 cm`，缩放 + 垂直翻转，且不在 q 内，Q 撤不掉），
-/// 返回它的逆矩阵。追加内容时先乘上这个逆矩阵，才能用标准页面坐标画图。
-fn initial_ctm_inverse(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Option<[f64; 6]> {
-    let content = doc.get_page_content(page_id);
-    let head = String::from_utf8_lossy(&content[..content.len().min(240)]).to_string();
-    let mut it = head.split_whitespace();
-    let mut n = [0f64; 6];
-    for item in n.iter_mut() {
-        *item = it.next()?.parse::<f64>().ok()?;
-    }
-    if it.next()? != "cm" {
-        return None;
-    }
-    let [a, b, c, d, e, f] = n;
-    let det = a * d - b * c;
-    if det.abs() < 1e-9 {
-        return None;
-    }
-    Some([
-        d / det,
-        -b / det,
-        -c / det,
-        a / det,
-        (c * f - d * e) / det,
-        (b * e - a * f) / det,
-    ])
 }
 
 /// 右侧便签图标：画在页面内容流里，是"图形"不是"注释"。
@@ -1130,12 +1124,13 @@ fn annot_drop_key(no: u32, doc: &lopdf::Document, obj: &lopdf::Object) -> Option
     ))
 }
 
-fn build_annotated(id: &str) -> Result<Vec<u8>, String> {
+fn build_annotated(id: &str, version: Option<u32>) -> Result<Vec<u8>, String> {
     if !id_ok(id) {
         return Err("参数错误：id 不合法".into());
     }
     let doc_meta = load_index().into_iter().find(|d| d.id == id);
-    let cur = doc_meta.as_ref().map(|d| d.current.max(1)).unwrap_or(1);
+    let cur = version.unwrap_or_else(||doc_meta.as_ref().map(|d| d.current.max(1)).unwrap_or(1));
+    if cur==0 || doc_meta.as_ref().is_some_and(|d| !d.versions.iter().any(|v|v.v==cur)) {return Err("指定版本不存在，未导出其他版本".into());}
     let raw = std::fs::read(version_path(id, cur))
         .map_err(|_| "文档不存在或已被删除".to_string())?;
     let sidecar: Value = std::fs::read_to_string(annot_path_v(id, cur))
@@ -1156,21 +1151,19 @@ fn build_annotated(id: &str) -> Result<Vec<u8>, String> {
     if annots.is_empty() && file_drop.is_empty() {
         return Err("这份文档还没有批注，先在页面里划词写一条再导出".into());
     }
-    let mut doc = lopdf::Document::load_mem(&raw)
+    build_annotated_bytes(id,&raw,&annots,&file_drop)
+}
+fn build_annotated_bytes(id:&str,raw:&[u8],annots:&[ExpAnnot],file_drop:&[String])->Result<Vec<u8>,String> {
+    let mut doc = lopdf::Document::load_mem(raw)
         .map_err(|e| format!("解析 PDF 失败：{e}（加密或损坏的文件无法写回批注）"))?;
     let pages = doc.get_pages();
 
-    // 页面尺寸缓存 + 旋转检查
-    let mut boxes: HashMap<u32, (f64, f64, f64, f64)> = HashMap::new();
+    // Cache inverse viewport transforms; preserve each page's original /Rotate.
+    let mut boxes: HashMap<u32, PageGeometry> = HashMap::new();
     for (no, pid) in &pages {
         let rot = page_rotate(&doc, *pid).rem_euclid(360);
-        if rot != 0 {
-            return Err(format!(
-                "第 {no} 页设置了页面旋转（/Rotate {rot}），写回批注会导致位置偏移，暂不支持导出。\
-                 这类的 PDF 请先用「导出批注 → XFDF」在 WPS 里导入。"
-            ));
-        }
-        boxes.insert(*no, page_box(&doc, *pid));
+        if ![0,90,180,270].contains(&rot) {return Err(format!("第 {no} 页旋转角度 {rot} 无效，须为90度的整数倍"));}
+        boxes.insert(*no, PageGeometry{bounds:page_box(&doc,*pid),rotate:rot});
     }
 
     // 先按 fileDrop 把文件自带的批注从 /Annots 里摘掉（页号 + 类型 + /Rect 定位）
@@ -1221,13 +1214,7 @@ fn build_annotated(id: &str) -> Result<Vec<u8>, String> {
     let mut used_note_y: HashMap<u32, Vec<f64>> = HashMap::new();
     // 每页要画的引线（内容流操作符），最后一次性追加到页面
     let mut page_ops: HashMap<u32, Vec<u8>> = HashMap::new();
-    // 每页的坐标补偿矩阵（见 initial_ctm_inverse）
-    let mut inv_ctm: HashMap<u32, [f64; 6]> = HashMap::new();
-    for (no, pid) in &pages {
-        if let Some(m) = initial_ctm_inverse(&doc, *pid) {
-            inv_ctm.insert(*no, m);
-        }
-    }
+    // Decorations are drawn in the rotated viewport and transformed with the same matrix.
     let mut total = 0usize;
     for &i in &order {
         let a = &annots[i];
@@ -1239,15 +1226,19 @@ fn build_annotated(id: &str) -> Result<Vec<u8>, String> {
         } else {
             format!("pd-{}-{}", id, a.id)
         };
-        let Some((hl, (_minx, miny, maxx, maxy))) = highlight_dict(a, b, &nm) else {
+        let Some((mut hl, _)) = highlight_dict(a, b, &nm) else {
             continue;
         };
+        highlight_appearance(&mut doc,&mut hl);
         let hl_id = doc.add_object(hl);
         by_page.entry(a.page).or_default().push(hl_id);
         total += 1;
 
         // 便签贴在页面右边缘；高亮本身已顶到右边时退到高亮右侧，再放不下就不画引线。
-        let (_x0, y0, x1, _y1) = b;
+        let (x1,y1)=b.size();let y0=0.0;
+        let maxx=a.rects.iter().map(|r|(r.x+r.w)*x1).fold(0.0,f64::max);
+        let miny=a.rects.iter().map(|r|(1.0-r.y-r.h)*y1).fold(f64::MAX,f64::min);
+        let maxy=a.rects.iter().map(|r|(1.0-r.y)*y1).fold(0.0,f64::max);
         let size = 18.0;
         let nx = (x1 - size - 6.0).max(maxx + 12.0);
         if nx + size > x1 - 1.0 {
@@ -1269,16 +1260,8 @@ fn build_annotated(id: &str) -> Result<Vec<u8>, String> {
         let mid = (miny + maxy) / 2.0;
         {
             let buf = page_ops.entry(a.page).or_insert_with(|| {
-                // 清掉残留栈 → 抵消原内容流的全局 cm → 进入自己的 q 隔离
-                let mut v: Vec<u8> = b"Q Q Q Q\n".to_vec();
-                if let Some(m) = inv_ctm.get(&a.page) {
-                    v.extend(
-                        format!("{} {} {} {} {} {} cm\n", m[0], m[1], m[2], m[3], m[4], m[5])
-                            .into_bytes(),
-                    );
-                }
-                v.extend(b"q\n");
-                v
+                let m=b.matrix();
+                format!("q\n{} {} {} {} {} {} cm\n",m[0],m[1],m[2],m[3],m[4],m[5]).into_bytes()
             });
             buf.extend(line_ops((maxx + 1.5, mid), (nx, ny + size / 2.0)));
             // 便签图标压在线端上，看起来是线连到便签
@@ -1316,9 +1299,17 @@ fn build_annotated(id: &str) -> Result<Vec<u8>, String> {
     for (no, mut ops) in page_ops {
         ops.extend(b"Q\n");
         if let Some(pid) = pages.get(&no).copied() {
-            if let Err(e) = doc.add_page_contents(pid, ops) {
-                return Err(format!("写入引线失败：{e}"));
-            }
+                let old=doc.get_dictionary(pid).ok().and_then(|d|d.get(b"Contents").ok().cloned());
+                let mut contents=match old {
+                    Some(lopdf::Object::Array(a))=>a,
+                    Some(lopdf::Object::Reference(r))=>match doc.get_object(r) {Ok(lopdf::Object::Array(a))=>a.clone(),_=>vec![lopdf::Object::Reference(r)]},
+                    Some(other)=>vec![other],None=>vec![],
+                };
+                // Isolate original streams instead of guessing their remaining graphics state.
+                let before=doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(),b"q\n".to_vec()));
+                let after=doc.add_object(lopdf::Stream::new(lopdf::Dictionary::new(),[b"\nQ\n".as_slice(),ops.as_slice()].concat()));
+                contents.insert(0,lopdf::Object::Reference(before));contents.push(lopdf::Object::Reference(after));
+                if let Ok(page)=doc.get_dictionary_mut(pid) {page.set("Contents",lopdf::Object::Array(contents));}
         }
     }
 
@@ -1342,7 +1333,8 @@ fn pct(s: &str) -> String {
 }
 
 /// 导出「带批注的 PDF」：WPS / Adobe 打开即见高亮，无需导入。
-pub async fn export_annotated(Path(id): Path<String>) -> Response {
+pub async fn export_annotated(Path(id): Path<String>, Query(q):Query<HashMap<String,String>>) -> Response {
+    let version=match q.get("v") {Some(v)=>match v.parse::<u32>() {Ok(n) if n>0=>Some(n),_=>return (StatusCode::BAD_REQUEST,Json(json!({"success":false,"message":"导出版本号不合法"}))).into_response()},None=>None};
     let doc = load_index().into_iter().find(|d| d.id == id);
     if doc.as_ref().map(|d| kind_of(d) == "docx").unwrap_or(false) {
         // Word 的批注写在 docx 里，导出成 PDF 是另一条链路，这里先明确不支持
@@ -1351,11 +1343,13 @@ pub async fn export_annotated(Path(id): Path<String>) -> Response {
     let name = doc
         .map(|d| d.name)
         .unwrap_or_else(|| "未命名.pdf".to_string());
-    match build_annotated(&id) {
+    match build_annotated(&id,version) {
         Ok(bytes) => {
             let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF");
             let fname = format!("{stem}-带批注.pdf");
             let mut res = (StatusCode::OK, bytes).into_response();
+            res.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
+            res.headers_mut().insert(header::HeaderName::from_static("x-content-type-options"),HeaderValue::from_static("nosniff"));
             res.headers_mut().insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/pdf"),
@@ -1375,6 +1369,10 @@ pub async fn export_annotated(Path(id): Path<String>) -> Response {
             .into_response(),
     }
 }
+
+#[cfg(test)]
+#[path = "pdf_export_tests.rs"]
+mod pdf_export_tests;
 
 // ---------------- 模块 ----------------
 

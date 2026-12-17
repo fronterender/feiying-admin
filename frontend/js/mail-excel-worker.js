@@ -1,5 +1,5 @@
 /* Local fallback for older servers' incorrect ZIP size-unknown rejection. */
-importScripts('../vendor/xlsx.full.min.js','mail-logistics.js?v=4');
+importScripts('../vendor/xlsx.full.min.js','mail-logistics.js?v=5');
 const MAX_EXPANDED=96*1024*1024,MAX_CELLS=500000,MAX_TEXT=24*1024*1024;
 async function verifyZip(bytes){
  const view=new DataView(bytes),u8=new Uint8Array(bytes);if(view.byteLength<22||view.getUint32(0,true)!==0x04034b50)throw Error('文件不是有效的Excel压缩包');
@@ -41,7 +41,7 @@ function sheetData(name,sheet,budget){const rows=new Map();
 self.onmessage=async event=>{try{const {bytes,file,uid,folder,subject,sent_at}=event.data;
  if(bytes.byteLength>32*1024*1024)throw Error('附件超过32MiB');const raw=new Uint8Array(bytes);if(raw[0]===0x50&&raw[1]===0x4b)await verifyZip(bytes);
  const book=XLSX.read(bytes,{type:'array',dense:false,cellFormula:true,cellText:true});const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget)).filter(Boolean),sn=sheets.some(s=>s.sn);
- const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]},table_match_version:5};
+ const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]},table_match_version:6};
  const table=data[sn?'sn':'shipping'],mapping=new Map();
  for(const sheet of sheets){const seen=new Map(),indices=sheet.fields.map(label=>{const n=(seen.get(label)||0)+1;seen.set(label,n);const key=JSON.stringify([label,n]);if(!mapping.has(key)){mapping.set(key,table.fields.length);table.fields.push(label);}return mapping.get(key);});
   const source=data.sources.length;data.sources.push({file,folder,uid,subject,sent_at,sheet:sheet.name,delivery_table:sheet.delivery_table,fields:sheet.all_fields,original_fields:sheet.original_fields});table.rows.push(...sheet.rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[indices[col],value])})));

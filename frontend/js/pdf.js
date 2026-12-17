@@ -103,6 +103,10 @@ function renderPdf() {
       </button>
       <div class="pd-spacer"></div>
       <button class="pd-tool pd-who" id="pd-who" onclick="pdEditAuthor()" title="审阅人姓名：批注和删除修订都记在这个名字下，点击可改"></button>
+      <button type="button" class="pd-tool" id="pd-save-parent" onclick="pdSaveToParent()" title="把当前PDF（含批注）保存到嵌入它的父网页">
+        <svg viewBox="0 0 24 24"><path d="M5 3h12l3 3v15H4V3z"/><path d="M8 3v6h8V3M8 21v-8h8v8"/></svg>
+        保存
+      </button>
       <button class="pd-tool" onclick="pdExportPdf()" title="导出带批注的 PDF（WPS 打开即见）">
         <svg viewBox="0 0 24 24"><path d="M12 3.6v11"/><path d="M8 10.6l4 4 4-4"/><path d="M4.6 17v2.4h14.8V17"/></svg>
         导出
@@ -2516,9 +2520,11 @@ async function pdExportPdf() {
   if (!PDFV.annots.filter((a) => !a.draft).length) { pdToast("还没有批注可导出"); return; }
   pdToast("正在生成带批注的 PDF…");
   try {
-    await pdSaveNow();
+    const docId=PDFV.cur.id,version=PDFV.ver||1,pdfName=PDFV.cur.pdfName||PDFV.cur.name||'未命名.pdf';
     if (PDFV.saveTimer) { clearTimeout(PDFV.saveTimer); PDFV.saveTimer = 0; }
-    const r = await fetch(API_BASE + "/api/modules/pdf/export/" + PDFV.cur.id + "?v=" + (PDFV.ver || 1));
+    if(!PDFV.readonly)await pdSaveNow({strict:true});
+    if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==version)throw Error('文档或版本已切换，请重新导出');
+    const r = await fetch(API_BASE + "/api/modules/pdf/export/" + encodeURIComponent(docId) + "?v=" + version,{cache:'no-store'});
     const ct = r.headers.get("content-type") || "";
     if (!r.ok || ct.indexOf("json") >= 0) {
       const j = await r.json().catch(() => ({}));
@@ -2526,7 +2532,7 @@ async function pdExportPdf() {
       return;
     }
     const blob = await r.blob();
-    const name = (PDFV.cur.pdfName || PDFV.cur.name || "未命名.pdf").replace(/\.pdf$/i, "");
+    const name = pdfName.replace(/\.pdf$/i, "");
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = name + "-带批注.pdf";
@@ -2536,6 +2542,39 @@ async function pdExportPdf() {
   } catch (e) {
     pdToast("导出失败：" + (e && e.message ? e.message : e));
   }
+}
+
+/** Prepare a stable current-version PDF for parent-page saving. No automatic download. */
+async function pdCurrentPdfFile() {
+  if(!PDFV.cur||!PDFV.doc||PDFV.kind==='docx'||PDFV.rendering||PDFV.remoteLoading||PDFV.cmp)throw Error('请先打开PDF并等待加载完成');
+  if(PDFV.unsaved)throw Error('请先保存当前文档版本');
+  if(PDFV.annots.some(a=>a.draft))throw Error('请先完成或取消未确认的批注');
+  const docId=PDFV.cur.id,documentVersion=PDFV.ver||1;
+  const filename=(PDFV.cur.pdfName||PDFV.cur.name||'文档.pdf').replace(/\.pdf$/i,'')+'.pdf';
+  if(PDFV.saveTimer){clearTimeout(PDFV.saveTimer);PDFV.saveTimer=0;}
+  if(!PDFV.readonly)await pdSaveNow({strict:true});
+  const annotationCount=PDFV.annots.filter(a=>!a.draft).length;
+  if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw Error('文档或版本已切换，未传递其他文档');
+  const edited=annotationCount>0||PDFV.fileDrop?.length;
+  const url=API_BASE+'/api/modules/pdf/'+(edited?'export/':'file/')+encodeURIComponent(docId)+'?v='+documentVersion;
+  const response=await fetch(url,{cache:'no-store'});
+  if(!response.ok||!(response.headers.get('content-type')||'').includes('application/pdf')){
+    const failure=await response.json().catch(()=>({}));throw Error(failure.message||'无法生成当前PDF，请确认使用更新后的后端');
+  }
+  const blob=await response.blob();
+  if(!blob.size||blob.size>200*1024*1024)throw Error('PDF文件为空或超过200MiB');
+  if(new TextDecoder().decode(await blob.slice(0,5).arrayBuffer())!=='%PDF-')throw Error('返回内容不是PDF文件');
+  if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw Error('文档或版本已切换，未发送文件');
+  return {blob,filename,mimeType:'application/pdf',size:blob.size,docId,documentVersion,annotationCount};
+}
+async function pdSaveToParent(){
+  const button=document.getElementById('pd-save-parent');
+  if(button?.disabled)return;
+  if(typeof window.PDFMessageBridge?.saveToParent!=='function'){pdToast('父网页保存组件未加载，请刷新页面');return;}
+  if(button){button.disabled=true;button.textContent='保存中…';}
+  try{await window.PDFMessageBridge.saveToParent();pdToast('父网页已保存当前PDF');}
+  catch(error){pdToast(error.message||'父网页保存失败');}
+  finally{if(button?.isConnected){button.disabled=false;button.textContent='保存';}}
 }
 
 /* ---------------- 保存 / 导出 ---------------- */

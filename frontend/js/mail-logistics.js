@@ -3,7 +3,7 @@
  */
 (function(scope){
   'use strict';
-  const base=['dn','套号','idc','送货单号','地址','姓名','电话'];
+  const base=['dn','套号','idc','送货单号','地址','联系人','电话'];
   const norm=v=>String(v??'').replace(/\s/g,'');
   const kind=v=>({dn:'DN',idc:'IDC','套号':'套号','送货单号':'送货单号','送货单号编号':'送货单号','发货单号':'送货单号','地址':'地址','收货地址':'地址','送货地址':'地址','姓名':'姓名','联系人':'姓名','收货人':'姓名','收件人':'姓名','收货人姓名':'姓名','联系人姓名':'姓名','电话':'电话','联系电话':'电话','手机':'电话','手机号码':'电话','电话号码':'电话','运单号':'运单号','物流单号':'运单号','快递单号':'运单号','跨越运单号':'运单号','箱数':'箱数','箱数量':'箱数'}[norm(v).toLowerCase()]||'');
   const delivery=v=>kind(v)==='送货单号';
@@ -50,7 +50,7 @@
     const columns=role=>fields.flatMap((f,i)=>kind(f)===role?[i]:[]);
     const addresses=columns('地址');
     const details=rows.map(row=>addresses.map(i=>({i,...addressParts(row.values[i])})));
-    function add(role,values){if(!values.some(v=>v!==''))return;let col=columns(role)[0];if(col===undefined){col=fields.length;fields.push(role);for(const row of rows)row.values.push('');}rows.forEach((row,i)=>{if(!row.values[col].trim())row.values[col]=values[i];});}
+    function add(role,values){if(!values.some(v=>v!==''))return;let col=columns(role)[0];if(col===undefined){col=fields.length;fields.push(role==='姓名'?'联系人':role);for(const row of rows)row.values.push('');}rows.forEach((row,i)=>{if(!row.values[col].trim())row.values[col]=values[i];});}
     add('姓名',details.map(d=>unique(d.map(p=>p.contact))));
     add('电话',details.map(d=>unique(d.map(p=>p.phone))));
     add('运单号',details.map(d=>unique(d.map(p=>p.ky))));
@@ -91,5 +91,17 @@
     const prepared=prepareTable({fields,rows:rows.map(r=>({source:0,line:r.line,cells:r.values.map((v,i)=>[i,v])}))});
     return {...prepared,original_fields,headerless};
   }
-  scope.MLLogistics={flatten,deliveryField:delivery,fieldKind:kind,prepareTable,addressParts};
+  // Final logistics view/sync uses only the requested business fields. Original
+  // sources and parsed tables remain available for tracing; unrelated modules untouched.
+  function resultTable(table,originalFields=table.fields){
+    const prepared=prepareTable(table,originalFields);
+    const roles=['DN','套号','IDC','送货单号','地址','姓名','电话','运单号','箱数'];
+    const fields=[],indices=new Map();
+    for(const role of roles){const cols=prepared.fields.flatMap((f,i)=>kind(f)===role?[i]:[]);if(!cols.length)continue;
+      const col=fields.length;fields.push(role==='姓名'?'联系人':prepared.fields[cols[0]]);for(const i of cols)indices.set(i,col);
+    }
+    const rows=prepared.rows.map(row=>{const values=fields.map(()=>[]);for(const [i,value] of row.cells){const col=indices.get(i);if(col===undefined)continue;const text=String(value??'');if(text.trim()&&!values[col].includes(text))values[col].push(text);}return {...row,cells:values.map((v,i)=>[i,v.join('\n')])};});
+    return {fields,rows};
+  }
+  scope.MLLogistics={flatten,deliveryField:delivery,fieldKind:kind,prepareTable,resultTable,addressParts};
 })(globalThis);

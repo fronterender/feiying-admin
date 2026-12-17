@@ -3,6 +3,39 @@
   'use strict';
   const channel='platform.pdf',protocolVersion=1;
   const entries=new Map();let serial=Promise.resolve();
+  let parentOrigin='',savePacket=null,saveWait=null,savePreparing=false;
+  function consumeSaveResult(event){
+    const data=event.data;
+    if(data?.type!=='savePdfResult')return false;
+    if(!savePacket||!trust(event)||event.source!==window.parent||event.origin!==savePacket.origin||data.version!==protocolVersion||data.requestId!==savePacket.requestId)return true;
+    if(typeof data.success!=='boolean')return true;
+    if(data.success&&data.data?.saved!==true)return true;
+    if(!saveWait)return true;
+    clearTimeout(saveWait.timer);const waiter=saveWait;saveWait=null;
+    if(data.success){savePacket=null;waiter.resolve(data.data);}else{if(!['PARENT_SAVE_UNKNOWN','SAVE_UNKNOWN'].includes(data.error?.code))savePacket=null;waiter.reject(error(data.error?.code||'PARENT_SAVE_FAILED',data.error?.message||'父网页未保存PDF'));}
+    return true;
+  }
+  async function saveToParent(){
+    if(window.parent===window)throw error('NO_PARENT','当前页面未嵌入父网页，无法传递保存');
+    if(!parentOrigin)throw error('PARENT_NOT_READY','父网页尚未注册保存接收器，请先接入父网页接收保存代码');
+    if(saveWait||savePreparing)throw error('SAVE_PENDING','正在等待文件准备或父网页保存结果，请勿重复点击');
+    const docId=PDFV.cur?.id,documentVersion=PDFV.ver||1;
+    if(savePacket&&(savePacket.docId!==docId||savePacket.documentVersion!==documentVersion))throw error('SAVE_UNKNOWN','上次文件保存结果未确认，请先在父网页核对，不能发送另一份文档');
+    if(!savePacket){
+      const prepare=async()=>{if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw error('DOCUMENT_CHANGED','文档已切换，取消保存');return pdCurrentPdfFile();};
+      savePreparing=true;let file;
+      try{const queued=serial.then(prepare,prepare);serial=queued.then(()=>{},()=>{});file=await queued;}finally{savePreparing=false;}
+      if(savePacket||saveWait)throw error('SAVE_PENDING','已有保存请求，请勿重复发送');
+      savePacket={...file,origin:parentOrigin,requestId:crypto.randomUUID()};
+    }
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{saveWait=null;reject(error('SAVE_UNKNOWN','父网页保存回执超时，结果未知；请核对父网页。再次点击仅重发同一份文件和请求编号，不生成重复文件。'));},60000);
+      saveWait={resolve,reject,timer};
+      const {origin,requestId,...payload}=savePacket;
+      try{window.parent.postMessage({channel,version:protocolVersion,type:'savePdf',requestId,payload},origin);}catch(e){clearTimeout(timer);saveWait=null;savePacket=null;reject(error('SEND_FAILED','无法向父网页传递PDF：'+e.message));}
+    });
+  }
+  window.PDFMessageBridge={saveToParent};
   const error=(code,message)=>Object.assign(Error(message),{code});
   function allowedOrigin(raw){try{const u=new URL(raw);return ['http:','https:'].includes(u.protocol)&&u.origin===raw&&!u.username&&!u.password;}catch{return false;}}
   function trust(event){
@@ -52,7 +85,14 @@
   }
   window.addEventListener('message',event=>{
     if(event.data?.channel!==channel||!trust(event))return;
+    if(consumeSaveResult(event))return;
     const data=event.data;
+    if(data.type==='registerParent'){
+      if(event.source!==window.parent||window.parent===window||data.version!==protocolVersion||!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;
+      if(savePacket&&savePacket.origin!==event.origin)return;
+      parentOrigin=event.origin;
+      event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'registerParent',success:true,data:{registered:true,savePdf:true}},event.origin);return;
+    }
     const reply=result=>{try{event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:data.type,...result},event.origin);}catch{}};
     let payload;try{payload=validated(data);}catch(e){reply({success:false,error:{code:e.code||'INVALID_MESSAGE',message:e.message}});return;}
     if(data.type==='getStatus'){reply({success:true,data:status()});return;}
