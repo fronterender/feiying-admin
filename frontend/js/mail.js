@@ -1285,37 +1285,52 @@ function mlParseExcelInWorker(bytes,info) {
     worker.postMessage({bytes,...info},[bytes]);
   });
 }
+function mlIsExcelFile(name) {return /\.(xls|xlsx|xlsm|xlsb|xltx|xltm)$/i.test(String(name||'').trim());}
 async function mlRecoverExcelSizeErrors(data,account,folder,onProgress) {
+  if(data.file_scan_version>=2)return data; // Updated backend has already scanned all MIME files.
   const problems=(data.issues||[]).filter(i=>i.file&&i.uid&&i.message==='Excel 解压后的内容过大，未收集');
-  if(!problems.length)return data;
-  const byUid=new Map();for(const issue of problems){if(!byUid.has(issue.uid))byUid.set(issue.uid,[]);byUid.get(issue.uid).push(issue);}
-  const replacements=[],recovered=new Set(),diagnostics=[],dates=new Map();
-  // Only read list metadata: the detail/read endpoint marks messages Seen.
-  const wanted=new Set(byUid.keys());let offset=0;
-  while(wanted.size){
+  const replacements=[],recovered=new Set(),diagnostics=[],dates=new Map(),mails=[];
+  let offset=0;
+  do {
+    if(account!==ML.active)throw Error('邮箱账号已切换，停止Excel解析');
     const response=await fetch(API_BASE+'/api/modules/mail/list?'+new URLSearchParams({folder,offset:String(offset),limit:'200',q:''}),{cache:'no-store'});
     const listed=await response.json();if(!listed.success)throw Error(listed.message||'读取附件来源时间失败');
-    for(const mail of listed.data?.items||[]){if(!wanted.has(mail.uid))continue;const date=new Date(mail.date);dates.set(mail.uid,Number.isNaN(date.getTime())?'':date.toLocaleString('sv-SE').slice(0,16));wanted.delete(mail.uid);}
+    for(const mail of listed.data?.items||[]){mails.push(mail);const date=new Date(mail.date);dates.set(mail.uid,Number.isNaN(date.getTime())?'':date.toLocaleString('sv-SE').slice(0,16));}
     if(!listed.data?.has_more)break;offset+=200;
-  }
-  for(const [uid,issues] of byUid){
-    const pending=[...issues];
-    // Read original attachments through BODY.PEEK download, never use read/Seen.
-    for(let index=0;pending.length&&index<=10000;index++){
+  }while(true);
+  let newExcel=0,scanned=0;
+  const seenUid=new Set();
+  for(const mail of mails){
+    const uid=mail.uid;if(seenUid.has(uid))continue;seenUid.add(uid);
+    const pending=problems.filter(i=>i.uid===uid);
+    // Older servers include ordinary inline parts in attachments but do not expose a
+    // complete MIME inventory. Iterate every download slot; never call /read (Seen).
+    for(let index=0;index<=10000;index++){
       if(account!==ML.active)throw Error('邮箱账号已切换，停止Excel解析');
+      onProgress('正在扫描文件：'+mlFolderLabel(folder)+' · 邮件 '+(seenUid.size)+' / '+mails.length+' · 文件 '+(index+1)+'…');
       const url=API_BASE+'/api/modules/mail/attachment?'+new URLSearchParams({account,folder,uid:String(uid),index:String(index)});
       const response=await fetch(url,{cache:'no-store'});
-      if(!response.ok){const message=await response.text();if(message.includes('附件不存在'))break;throw Error(message||'读取附件失败');}
+      if(!response.ok){const message=await response.text();if(message.includes('附件不存在'))break;diagnostics.push({folder,uid,file:'文件 '+(index+1),subject:mail.subject,status:'failed',message});break;}
+      scanned++;
       const disposition=response.headers.get('Content-Disposition')||'';
       let file='';const match=disposition.match(/filename\*=UTF-8''([^;]+)/i);if(match){try{file=decodeURIComponent(match[1]);}catch{}}
-      const position=pending.findIndex(i=>i.file===file);if(position<0)continue;const issue=pending.splice(position,1)[0];
+      const position=pending.findIndex(i=>i.file===file);const issue=position>=0?pending.splice(position,1)[0]:null;
+      const already=(data.sources||[]).some(s=>s.uid===uid&&s.file===file);
+      const isExcel=mlIsExcelFile(file);
+      if(!isExcel){diagnostics.push({folder,uid,file,subject:mail.subject,status:'unsupported',message:'普通附件/内嵌文件已扫描：非Excel格式，未归入SN/发货汇总'});continue;}
+      // Ordinary XLS/XLSX attachments need the same recovery as templates: no
+      // source rows means not yet collected, even if the old server reported no issue.
+      if(already){diagnostics.push({folder,uid,file,subject:mail.subject,status:'parsed',message:'Excel已成功归集，未重复添加数据'});continue;}
+      const known=(data.attachments||[]).some(a=>a.uid===uid&&a.file===file&&a.status!=='unsupported')||!!issue;
+      if(!known)newExcel++;
       onProgress('正在读取 Excel：'+file+'（'+mlFolderLabel(folder)+'）…');
-      try {const extra=await mlParseExcelInWorker(await response.arrayBuffer(),{file,uid,folder,subject:issue.subject||'',sent_at:dates.get(uid)||''});replacements.push({folder,data:extra});recovered.add(issue);
-        diagnostics.push({folder,uid,file,subject:issue.subject,status:'parsed',message:'已读取原始 Excel，成功解析并归集（已排除旧服务大小未知误判）'});
-      }catch(e){diagnostics.push({folder,uid,file,subject:issue.subject,status:'failed',message:e.message});}
+      try {const extra=await mlParseExcelInWorker(await response.arrayBuffer(),{file,uid,folder,subject:mail.subject||issue?.subject||'',sent_at:dates.get(uid)||''});replacements.push({folder,data:extra});if(issue)recovered.add(issue);
+        diagnostics.push({folder,uid,file,subject:mail.subject,status:'parsed',message:'Excel普通附件/模板文件已读取并归集'});
+      }catch(e){diagnostics.push({folder,uid,file,subject:mail.subject,status:'failed',message:e.message});}
     }
   }
-  const base={...data,issues:(data.issues||[]).filter(i=>!recovered.has(i)),issue_count:Math.max(0,data.issue_count-recovered.size)};
+  const extraIssues=diagnostics.filter(a=>a.status==='failed').map(a=>({folder,uid:a.uid,file:a.file,subject:a.subject,message:a.message}));
+  const base={...data,excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
   const merged=mlMergeCollections([{folder,data:base},...replacements]);
   merged.scope=data.scope||[];merged.attachments=[...(data.attachments||[]).filter(a=>!diagnostics.some(d=>d.uid===a.uid&&d.file===a.file)),...diagnostics];
   return merged;
@@ -1362,7 +1377,7 @@ function mlCollectOpen() {
         </select>
         <button class="ml-btn primary" type="submit" autofocus>执行</button>
       </div>
-      <p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "扫描所选文件夹及全部子文件夹的所有邮件附件；Excel 按原规则归集，不受分页影响，不修改邮件状态。"}</p>
+      <p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式，不受分页影响，不修改邮件状态。"}</p>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
         <button class="ml-btn" type="button" role="tab" id="ml-collect-sn" aria-selected="true" aria-controls="ml-collect-grid" data-key="sn">SN 汇总表</button>
         <button class="ml-btn" type="button" role="tab" id="ml-collect-shipping" aria-selected="false" aria-controls="ml-collect-grid" data-key="shipping" tabindex="-1">发货清单总表</button>

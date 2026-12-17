@@ -1,6 +1,7 @@
 /* Only loaded by mail-selftest.html. No real API helper, login, storage or network access. */
 // Deterministic fixture: browser hosts may keep the test tab backgrounded.
 Object.defineProperty(document, 'hidden', {configurable:true, get:()=>false});
+const API_BASE = ''; // Offline fixture fetch is explicitly mocked; never send real requests.
 const SHIP = 'INBOX/&U9GNJ24FU1U-', ACK = 'INBOX/回执', UNKNOWN = 'INBOX/数量未知';
 const box = new Map();
 let failFolders = false, folderRequests = 0, listRequests = 0, holdList = null;
@@ -242,6 +243,24 @@ async function runChecks() {
     });
     await check('归集弹窗明确显示子目录和扫描明细','子目录及附件诊断可见',()=>{
       mlCollectOpen();const d=document.querySelector('.ml-collect');const ok=d?.textContent.includes('全部子文件夹')&&!!d.querySelector('.ml-collect-scope')&&!!d.querySelector('.ml-collect-attachments');d?.close();return ok?'子目录及附件诊断可见':'缺少范围或诊断';
+    });
+    await check('XLTX模板大小写及XLTM均识别为Excel','模板格式支持',()=>['a.xltx','a.XLTX','a.xltm','a.xlsm'].every(mlIsExcelFile)&&!mlIsExcelFile('a.pdf')?'模板格式支持':'漏识别模板');
+    await check('归集说明同时覆盖正文内嵌文件和附件','正文文件与附件均说明',()=>{mlCollectOpen();const d=document.querySelector('.ml-collect');const ok=d?.textContent.includes('正文内嵌文件')&&d.textContent.includes('普通附件')&&d.textContent.includes('XLTX');d?.close();return ok?'正文文件与附件均说明':'缺少正文文件范围';});
+    await check('普通Excel附件即使旧服务漏报也读取，PDF保留扫描结果','普通附件已读取，其他附件可追踪',async()=>{
+      const fetchOriginal=window.fetch,parseOriginal=mlParseExcelInWorker;
+      let parsed=0,read=false;
+      window.fetch=async url=>{
+        if(String(url).includes('/read?')){read=true;throw Error('不能标已读');}
+        if(String(url).includes('/list?'))return {json:async()=>({success:true,data:{items:[{uid:1,subject:'普通附件',date:'2026-01-01'}],has_more:false}})};
+        const index=Number(new URL(url,location.href).searchParams.get('index'));
+        if(index>=2)return {ok:false,text:async()=>'附件不存在或已被移除'};
+        const file=index===0?'普通发货.xlsx':'说明.pdf';
+        return {ok:true,headers:{get:()=>"attachment; filename*=UTF-8''"+encodeURIComponent(file)},arrayBuffer:async()=>new ArrayBuffer(1)};
+      };
+      mlParseExcelInWorker=async(bytes,info)=>{parsed++;return {parsed_files:1,sources:[{...info,sheet:'明细'}],sn:{fields:[],rows:[]},shipping:{fields:['项目'],rows:[{source:0,line:2,cells:[[0,'普通附件数据']]}]}}};
+      try{const merged=await mlRecoverExcelSizeErrors({matching_mail:1,excel_files:0,parsed_files:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]}},ML.active,SHIP,()=>{});
+        return parsed===1&&!read&&merged.excel_files===1&&merged.parsed_files===1&&merged.attachment_count===2&&merged.shipping.rows.length===1&&merged.attachments.some(a=>a.file==='说明.pdf'&&a.status==='unsupported')?'普通附件已读取，其他附件可追踪':'普通附件漏扫或改变邮件状态';
+      }finally{window.fetch=fetchOriginal;mlParseExcelInWorker=parseOriginal;}
     });
     await pick(SHIP);
     el('summary').textContent=`${pass} / ${total} 项通过`;

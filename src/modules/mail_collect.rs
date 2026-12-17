@@ -104,7 +104,7 @@ async fn collect_request(
     })
     .await
     {
-        Ok(Ok(result)) => ApiResponse::ok(result),
+        Ok(Ok(mut result)) => {result.file_scan_version=2;ApiResponse::ok(result)},
         Ok(Err(error)) => ApiResponse::fail(error),
         Err(_) => ApiResponse::fail("数据收集线程异常，请重试"),
     }
@@ -112,6 +112,7 @@ async fn collect_request(
 
 #[derive(Default, Serialize)]
 pub struct Collection {
+    file_scan_version: u8,
     scope: Vec<FolderScan>,
     attachment_count: usize,
     attachments: Vec<AttachmentScan>,
@@ -132,7 +133,7 @@ pub struct Collection {
 #[derive(Serialize)]
 struct FolderScan { folder: String, selectable: bool, scanned_mail: usize, status: String }
 #[derive(Serialize)]
-struct AttachmentScan { folder: String, uid: u32, subject: String, file: String, status: String, message: String }
+struct AttachmentScan { folder: String, uid: u32, subject: String, file: String, inline: bool, status: String, message: String }
 #[derive(Serialize)]
 struct Issue {
     folder: String,
@@ -320,7 +321,7 @@ impl Excel {
             .as_deref()
         {
             Some("xls") => return Some(Self::Xls),
-            Some("xlsx" | "xlsm") => return Some(Self::Xlsx),
+            Some("xlsx" | "xlsm" | "xltx" | "xltm") => return Some(Self::Xlsx),
             Some("xlsb") => return Some(Self::Xlsb),
             _ => {}
         }
@@ -332,6 +333,8 @@ impl Excel {
         {
             "vnd.ms-excel" => Some(Self::Xls),
             "vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "vnd.openxmlformats-officedocument.spreadsheetml.template"
+            | "vnd.ms-excel.template.macroenabled.12"
             | "vnd.ms-excel.sheet.macroenabled.12" => Some(Self::Xlsx),
             "vnd.ms-excel.sheet.binary.macroenabled.12" => Some(Self::Xlsb),
             _ => None,
@@ -365,10 +368,10 @@ fn collect_message(
                 .to_string()
         })
         .unwrap_or_default();
-    for (index, part) in mail.attachments().enumerate() {
+    for (index, part) in super::mail_file_parts(&mail).into_iter().enumerate() {
         let name = part.attachment_name().unwrap_or("未命名附件");
         result.attachment_count += 1;
-        result.attachments.push(AttachmentScan { folder:result.current_folder.clone(), uid, subject:subject.into(), file:name.into(), status:"scanning".into(), message:String::new() });
+        result.attachments.push(AttachmentScan { folder:result.current_folder.clone(), uid, subject:subject.into(), file:name.into(), inline:part.is_inline(), status:"scanning".into(), message:String::new() });
         let scan = result.attachments.len()-1;
         let Some(format) = Excel::detect(name.trim(), &part) else {
             result.attachments[scan].status="unsupported".into();
@@ -742,6 +745,15 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xltx_templates_are_detected_by_extension_and_mime_for_inline_and_attachment(){
+        for disposition in ["inline","attachment"]{
+            let raw=format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nbody\r\n--x\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.template; name=template.XLTX\r\nContent-Disposition: {disposition}; filename=template.XLTX\r\n\r\nbroken\r\n--x--\r\n");
+            let mut result=Collection::default();collect_message(&mut result,1,"test","",raw.as_bytes());assert_eq!(result.attachment_count,1);assert_eq!(result.excel_files,1);assert_eq!(result.issue_count,1);assert_eq!(result.attachments[0].inline,disposition=="inline");
+            let mail=mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();let files=super::super::mail_file_parts(&mail);assert!(matches!(Excel::detect("no-extension",&files[0]),Some(Excel::Xlsx)));assert!(matches!(Excel::detect("a.xltm",&files[0]),Some(Excel::Xlsx)));
+        }
+    }
 
     #[test]
     fn data_descriptor_archive_is_unknown_not_oversized() {

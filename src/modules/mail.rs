@@ -637,8 +637,8 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
                 .unwrap_or_default()
         })
         .unwrap_or_default();
-    let attachments: Vec<Value> = msg
-        .attachments()
+    let attachments: Vec<Value> = mail_file_parts(&msg)
+        .into_iter()
         .enumerate()
         .map(|(index,a)| {
             let mut url=reqwest::Url::parse("http://localhost/api/modules/mail/attachment").unwrap();
@@ -646,6 +646,8 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
             json!({
                 "name": a.attachment_name().unwrap_or("附件"),
                 "size": a.decoded_len(),
+                "inline": a.is_inline(),
+                "content_id": a.content_id(),
                 "url":format!("{}?{}",url.path(),url.query().unwrap_or("")),
             })
         })
@@ -663,15 +665,52 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
     }))
 }
 
+fn imap_file_inventory(acc:&Account,folder:&str,uid:u32)->Result<Value,String>{
+    let mut session=imap_session(acc,&acc.password)?;
+    session.examine(folder).map_err(imap_error)?;
+    let fetched=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[]<0.50331649>)").map_err(imap_error)?;
+    let raw=fetched.iter().find(|f|f.uid==Some(uid)).and_then(|f|f.body()).ok_or("服务器没有返回邮件内容")?;
+    if raw.len()>48*1024*1024{return Err("邮件超过48MiB，无法扫描文件".into());}
+    let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件解析失败")?;
+    let files:Vec<_>=mail_file_parts(&mail).iter().enumerate().map(|(index,p)|json!({"index":index,"name":p.attachment_name().unwrap_or("未命名文件"),"size":p.decoded_len(),"inline":p.is_inline(),"content_id":p.content_id()})).collect();
+    let _=session.logout();Ok(json!({"files":files,"file_scan_version":2}))
+}
+#[derive(Deserialize)]
+pub struct InventoryQ{account:String,folder:String,uid:u32}
+pub async fn file_inventory(Query(q):Query<InventoryQ>,headers:axum::http::HeaderMap)->Json<ApiResponse<Value>>{
+    if headers.get("sec-fetch-site").is_some_and(|v|v!="same-origin"&&v!="none"){return ApiResponse::fail("请在邮箱页面扫描文件");}
+    let Some(acc)=active_account().filter(|a|a.id==q.account&&!a.password.is_empty())else{return ApiResponse::fail("邮箱账号已切换");};
+    if q.uid==0||q.folder.is_empty()||q.folder.contains(['\r','\n','\0']){return ApiResponse::fail("参数不合法");}
+    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
+}
+
 #[derive(Deserialize)]
 pub struct AttachmentQ { account:String, folder:String, uid:u32, index:usize }
 fn attachment_filename(name:&str) -> String {
     let safe:String=name.rsplit(['/', '\\']).next().unwrap_or("附件").chars().filter(|c|!c.is_control()).take(180).collect();
     if safe.trim().is_empty() {"附件".into()} else {safe}
 }
+/// Keep historical attachment indices stable; append real embedded file parts once.
+fn mail_file_parts<'a>(mail: &'a mail_parser::Message<'_>) -> Vec<mail_parser::MessagePart<'a>> {
+    let mut files: Vec<_> = mail.attachments().collect();
+    let mut seen: std::collections::HashSet<_> = files.iter().map(|p| p.id()).collect();
+    for part in mail.parts() {
+        if seen.contains(&part.id()) || part.is_multipart() || part.is_message() { continue; }
+        let named=part.attachment_name().is_some_and(|s|!s.trim().is_empty());
+        let excel=part.content_type().and_then(|c|c.subtype()).is_some_and(|s| {
+            let s=s.to_ascii_lowercase();s.contains("spreadsheetml")||s.contains("ms-excel")
+        });
+        if named || excel || (part.is_inline() && !part.is_text()) {
+            seen.insert(part.id());files.push(part);
+        }
+    }
+    files
+}
+
 fn extract_attachment(raw:&[u8], index:usize) -> Result<(String,Vec<u8>),String> {
     let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件格式解析失败")?;
-    let part=mail.attachments().nth(index).ok_or("附件不存在或已被移除")?;
+    let files=mail_file_parts(&mail);
+    let part=files.get(index).ok_or("附件不存在或已被移除")?;
     if part.decoded_len()>32*1024*1024 {return Err("附件超过 32 MiB，无法下载".into());}
     let (bytes,problems)=part.decoded_checked();
     if !problems.is_empty() {return Err("附件编码损坏，未下载".into());}
@@ -713,6 +752,16 @@ pub async fn attachment(Query(q):Query<AttachmentQ>,headers:axum::http::HeaderMa
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+    #[test]
+    fn files_include_embedded_templates_once_and_keep_original_indices(){
+        let raw=concat!("MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n",
+        "--x\r\nContent-Type: text/html\r\n\r\n<a href=\"cid:template\">模板</a><a href=\"https://example.invalid/out.xlsx\">外部链接</a>\r\n",
+        "--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=first.xlsx\r\n\r\nfirst\r\n",
+        "--x\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.template; name=body.xltx\r\nContent-Disposition: inline; filename=body.xltx\r\nContent-ID: <template>\r\n\r\nsecond\r\n--x--\r\n");
+        let mail=mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();let files=mail_file_parts(&mail);
+        assert_eq!(files.len(),2);assert_eq!(files[0].attachment_name(),Some("first.xlsx"));assert_eq!(files[1].attachment_name(),Some("body.xltx"));assert!(files[1].is_inline());assert_eq!(files[1].content_id(),Some("template"));
+        assert_eq!(extract_attachment(raw.as_bytes(),1).unwrap().0,"body.xltx");
+    }
     #[test]
     fn decodes_original_bytes_and_selects_attachment_by_index() {
         let raw=concat!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
