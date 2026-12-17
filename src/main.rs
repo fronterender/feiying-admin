@@ -5,6 +5,7 @@ mod ai;
 mod api_log;
 mod push;
 mod tools;
+mod drive_sync;
 mod mcp_proxy;
 mod test_mcp;
 mod config;

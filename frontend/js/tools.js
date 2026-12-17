@@ -39,6 +39,7 @@ function openTools(tab) {
         <button class="log-tab" id="tool-tab-miaoda" onclick="toolsTab('miaoda')">妙搭数据库</button>
         <button class="log-tab" id="tool-tab-hana" onclick="toolsTab('hana')">SAP HANA 租户数据库</button>
         <button class="log-tab" id="tool-tab-proxy" onclick="toolsTab('proxy')">MCP 转发</button>
+        <button class="log-tab" id="tool-tab-drive" onclick="toolsTab('drive')">本地文件同步云盘</button>
         <button class="log-tab" id="tool-tab-test" onclick="toolsTab('test')">测试 MCP</button>
       </div>
 
@@ -136,6 +137,7 @@ function openTools(tab) {
               <select id="hana-schema" onchange="hanaLoadTables()"><option value="">先测试连接</option></select>
             </label>
             <button class="btn btn-light" onclick="hanaReloadSchemas()">刷新</button>
+            <button type="button" class="btn btn-light" id="hana-demo-toggle" onclick="hanaToggleDemo()">模拟数据预览</button>
             <span class="hana-status" id="hana-status"></span>
           </div>
           <div class="hana-split">
@@ -149,17 +151,24 @@ function openTools(tab) {
             <div class="hana-main">
               <div class="hana-tbl-head" id="hana-tbl-head">选择表后查看字段，点击查询读取数据</div>
               <div class="hana-query-actions">
+                <div class="hana-query-controls">
                 <label for="hana-row-limit">查询条数</label>
-                <input id="hana-row-limit" type="number" min="1" max="1000" step="1" value="100" list="hana-row-presets" aria-label="查询条数">
-                <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"></datalist>
-                <button type="button" class="btn btn-primary" id="hana-table-query" disabled onclick="hanaQueryTable()">查询</button>
+                <input id="hana-row-limit" type="number" min="1" step="1" value="100" list="hana-row-presets" aria-label="查询条数">
+                <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"><option value="5000"><option value="10000"></datalist>
+                <label for="hana-month">月份</label>
+                <input id="hana-month" type="month" aria-label="查询月份" onchange="hanaFiltersChanged()">
+                <button type="button" class="btn btn-light" onclick="hanaClearMonth()">全部月份</button>
                 <button type="button" class="btn btn-light" id="hana-field-map" disabled onclick="hanaFieldMapping()">字段映射</button>
-                <span>只读查询 · 最多 1000 条 · 别名只影响显示</span>
+                <button type="button" class="btn btn-light" id="hana-field-filter" disabled onclick="hanaFieldFilter()">显示字段</button>
+                <button type="button" class="btn btn-primary" id="hana-table-query" disabled onclick="hanaQueryTable()">查询</button>
+                </div>
+                <span>只读查询 · 按指定条数查询 · 字段筛选只影响显示</span>
+                <span class="hana-filter-summary" id="hana-filter-summary" role="status"></span>
               </div>
               <div id="hana-result" class="hana-result"></div>
               <div class="hana-sql">
                 <div class="hana-sql-h">
-                  <span>SQL 查询（只读：SELECT / WITH）</span>
+                  <span>SQL 查询（只读：SELECT / WITH，手工 SQL 不自动追加月份）</span>
                   <button class="tool-btn" onclick="hanaRunSql()" id="hana-sql-btn">执行</button>
                 </div>
                 <textarea id="hana-sql-text" rows="2" placeholder="SELECT TOP 100 * FROM &quot;SCHEMA&quot;.&quot;TABLE&quot;"></textarea>
@@ -212,6 +221,7 @@ function openTools(tab) {
         </div>
       </div>
 
+      <div id="tool-panel-drive" style="display:none"></div>
       <div id="tool-panel-test" style="display:none">
         <div class="log-card tools-card">
           <div class="tm-switch-row">
@@ -258,7 +268,9 @@ function openTools(tab) {
         </div>
       </div>
     </div>`;
-  toolsTab(tab === "miaoda" || tab === "hana" || tab === "proxy" || tab === "test" ? tab : "mcp", true);
+  hanaResetBrowse(); // A re-opened tools page must not retain an invisible demo/table state.
+  if (typeof driveSyncRender==='function')driveSyncRender();
+  toolsTab(["miaoda","hana","proxy","test","drive"].includes(tab) ? tab : "mcp", true);
   toolsHdrReset();
   toolsConnSync();
   hanaConnSync();
@@ -267,8 +279,8 @@ function openTools(tab) {
 }
 
 function toolsTab(which, silent) {
-  const panels = { mcp: "tool-panel-mcp", miaoda: "tool-panel-miaoda", hana: "tool-panel-hana", proxy: "tool-panel-proxy", test: "tool-panel-test" };
-  const tabs = { mcp: "tool-tab-mcp", miaoda: "tool-tab-miaoda", hana: "tool-tab-hana", proxy: "tool-tab-proxy", test: "tool-tab-test" };
+  const panels = { mcp: "tool-panel-mcp", miaoda: "tool-panel-miaoda", hana: "tool-panel-hana", proxy: "tool-panel-proxy", test: "tool-panel-test", drive: "tool-panel-drive" };
+  const tabs = { mcp: "tool-tab-mcp", miaoda: "tool-tab-miaoda", hana: "tool-tab-hana", proxy: "tool-tab-proxy", test: "tool-tab-test", drive: "tool-tab-drive" };
   for (const k of Object.keys(panels)) {
     const p = document.getElementById(panels[k]);
     const b = document.getElementById(tabs[k]);
@@ -841,13 +853,15 @@ let HANA_SCHEMA = "";
 let HANA_TABLE = "";
 let HANA_COLUMNS = [], HANA_LAST_DATA = null, HANA_RESULT_TABLE = '';
 let HANA_BROWSE_SEQ = 0, HANA_QUERY_BUSY = false;
+let HANA_DEMO = false, HANA_RESULT_MONTH = '';
+const HANA_VISIBLE_FIELDS = new Map(); // Per connection/schema/table, default all columns.
 const HANA_ZBSEGAI_ALIASES = Object.freeze(Object.assign({
   AWKEY:'参考键值', AWTYP:'参考过程', BELNR:'会计凭证编号', BUKRS:'公司代码', BUZEI:'会计凭证行项目编号',
   GJAHR:'会计年度', HKONT:'总账科目', HWAER:'本位币', LIFNR:'供应商账户号', MANDT:'客户端', MONAT:'会计期间', NAME1:'供应商名称',
   PSWSL:'总账更新货币', SGTXT:'项目文本', SHKZG:'借/贷标识', ZUONR:'过账日期'
 }, Object.fromEntries(Array.from({length:50},(_,i)=>{const name='PO_'+String(i+1).padStart(2,'0');return [name,name]}))));
 function hanaAliasKey(table=HANA_TABLE) {
-  const c=hanaCred();return JSON.stringify(['hana-field-alias-v1',c.id||[c.host,c.port,c.user],HANA_SCHEMA,table]);
+  const c=hanaCred();return JSON.stringify(['hana-field-alias-v1',HANA_DEMO?'simulation':(c.id||[c.host,c.port,c.user]),HANA_SCHEMA,table]);
 }
 function hanaAliases(table=HANA_TABLE) {
   let saved={};try {saved=JSON.parse(localStorage.getItem(hanaAliasKey(table))||'{}');}catch {}
@@ -857,23 +871,27 @@ function hanaAliases(table=HANA_TABLE) {
 function hanaColumnLabel(name,table=HANA_TABLE) { return hanaAliases(table)[String(name).toUpperCase()] || String(name); }
 function hanaQueryLimit() {
   const raw=hanaField('hana-row-limit').trim();const n=Number(raw);
-  if (!/^\d+$/.test(raw) || !Number.isInteger(n) || n<1 || n>1000) throw new Error('查询条数必须是 1–1000 的整数');
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n<1) throw new Error('查询条数必须是正整数');
   return n;
 }
 function hanaUpdateActions() {
   const query=document.getElementById('hana-table-query'),map=document.getElementById('hana-field-map');
   if(query){query.disabled=!HANA_SCHEMA||!HANA_TABLE||HANA_QUERY_BUSY;if(!HANA_QUERY_BUSY)query.textContent='查询';}
   if(map)map.disabled=!HANA_SCHEMA||!HANA_TABLE;
+  const filter=document.getElementById('hana-field-filter');if(filter)filter.disabled=!HANA_SCHEMA||!HANA_TABLE;
+  hanaPaintFilterSummary();
 }
 function hanaColumnsHtml() {
   if (!HANA_COLUMNS.length) return '';
-  return `<div class="hana-cols"><span class="hana-cols-title">字段 ${HANA_COLUMNS.length} 个</span>` + HANA_COLUMNS.map(col=>{
+  const columns=HANA_COLUMNS.filter(col=>hanaFieldVisible(String(col.name),HANA_TABLE));
+  return `<div class="hana-cols"><span class="hana-cols-title">显示 ${columns.length} / ${HANA_COLUMNS.length} 个字段</span>` + columns.map(col=>{
     const len=col.length==null?'':`(${col.length})`;
     return `<span class="hana-col" title="${escapeHtml(String(col.name)+' '+(col.type||'')+len)}">${escapeHtml(hanaColumnLabel(col.name))} <em>${escapeHtml(String(col.type||'')+len)}</em></span>`;
   }).join('')+'</div>';
 }
 function hanaPaintTableResult() {
-  hanaShowResult(hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">选择查询条数后点击「查询」读取数据。</div>'));
+  hanaPaintFilterSummary();
+  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">模拟数据 · 仅在当前页面内存中预览，不连接或写入真实数据库</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">选择月份和查询条数后点击「查询」读取数据。</div>'));
 }
 function hanaFieldMapping() {
   if (!HANA_TABLE) return toast('请先选择表');
@@ -882,13 +900,119 @@ function hanaFieldMapping() {
   const names=[...new Set([...HANA_COLUMNS.map(c=>String(c.name)),...(HANA_LAST_DATA?.columns||[]).map(String),...(table.toUpperCase()==='ZBSEGAI'?Object.keys(HANA_ZBSEGAI_ALIASES):[])])];
   if(!names.length)return toast('尚未读取到字段，请先查询或重选表');
   const aliases=hanaAliases();const dialog=document.createElement('dialog');dialog.className='hana-alias-dialog';
-  dialog.innerHTML=`<form><h3>字段映射 · ${escapeHtml(table)}</h3><p>只设置显示别名，不修改数据库字段或 SQL；留空使用原字段名。设置保存在当前浏览器，按连接、模式、表隔离。</p><div class="hana-alias-fields">${names.map((name,i)=>`<label><span>${escapeHtml(name)}</span><input data-name="${escapeHtml(name.toUpperCase())}" maxlength="100" value="${escapeHtml(aliases[name.toUpperCase()]||'')}" aria-label="${escapeHtml(name)}别名"></label>`).join('')}</div><div class="hana-alias-actions"><button type="button" class="btn btn-light" data-reset>恢复默认映射</button><button type="button" class="btn btn-light" data-cancel>取消</button><button type="submit" class="btn btn-primary">保存</button></div><p data-error role="status"></p></form>`;
+  dialog.innerHTML=`<form><h3>字段映射 · ${escapeHtml(table)}</h3><p>只设置显示别名，不修改数据库字段或 SQL；留空使用原字段名。可直接导出当前填写的映射（含未保存修改），导出不会自动保存。设置保存在当前浏览器，按连接、模式、表隔离。</p><div class="hana-alias-fields">${names.map((name,i)=>`<label><span>${escapeHtml(name)}</span><input data-name="${escapeHtml(name.toUpperCase())}" maxlength="100" value="${escapeHtml(aliases[name.toUpperCase()]||'')}" aria-label="${escapeHtml(name)}别名"></label>`).join('')}</div><div class="hana-alias-actions"><button type="button" class="btn btn-light" data-export>导出映射</button><button type="button" class="btn btn-light" data-reset>恢复默认映射</button><button type="button" class="btn btn-light" data-cancel>取消</button><button type="submit" class="btn btn-primary">保存</button></div><p data-error role="status"></p></form>`;
   document.getElementById('tool-panel-hana').append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});
   dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
+  dialog.querySelector('[data-export]').onclick=()=>{
+    const rows=[...dialog.querySelectorAll('input[data-name]')].map((input,i)=>[names[i],input.value.trim()||names[i]]);
+    const error=dialog.querySelector('[data-error]');error.textContent='';
+    try {hanaDownloadMapping(table,rows,HANA_DEMO);toast('字段映射已导出，未修改保存的设置');}
+    catch(e){error.textContent='导出失败：'+e.message;}
+  };
   dialog.querySelector('[data-reset]').onclick=()=>{for(const input of dialog.querySelectorAll('input[data-name]'))input.value=table.toUpperCase()==='ZBSEGAI'?(HANA_ZBSEGAI_ALIASES[input.dataset.name]||''):'';};
   dialog.querySelector('form').onsubmit=e=>{e.preventDefault();const map=Object.fromEntries([...dialog.querySelectorAll('input[data-name]')].map(input=>[input.dataset.name,input.value.trim()]));
     try {localStorage.setItem(key,JSON.stringify(map));if(table===HANA_TABLE&&schema===HANA_SCHEMA)hanaPaintTableResult();dialog.close();toast('字段显示映射已保存');}catch{dialog.querySelector('[data-error]').textContent='无法保存浏览器设置，请检查存储权限';}};
   dialog.showModal();
+}
+
+function hanaMappingWorkbook(rows) {
+  if(typeof mlBuildXlsx!=='function')throw Error('Excel导出组件未加载，请刷新页面后重试');
+  if(!rows.length)throw Error('没有可导出的字段');
+  const cells=rows.flat();
+  if(cells.some(v=>String(v).length>32767))throw Error('字段文本超过Excel单元格长度，未导出');
+  if(cells.some(v=>/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/.test(String(v))))throw Error('字段含有Excel不支持的控制字符，未导出');
+  // inlineStr cells keep identifiers/leading zeros as text and never run formulas.
+  return mlBuildXlsx(['原字段名','显示别名'],rows);
+}
+function hanaDownloadMapping(table,rows,demo=false) {
+  const bytes=hanaMappingWorkbook(rows);
+  const name=(demo?'模拟_':'')+String(table||'数据表').replace(/[\\/:*?"<>|\u0000-\u001F]/g,'_')+'_字段映射.xlsx';
+  const url=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  const link=document.createElement('a');link.href=url;link.download=name;link.style.display='none';document.body.append(link);
+  try {link.click();}finally {link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
+}
+
+function hanaFieldVisible(name, table=HANA_TABLE) {
+  const selected=HANA_VISIBLE_FIELDS.get(hanaAliasKey(table));
+  return !selected || selected.has(name);
+}
+function hanaPaintFilterSummary() {
+  const summary=document.getElementById('hana-filter-summary');if(!summary)return;
+  const selected=HANA_VISIBLE_FIELDS.get(hanaAliasKey());
+  const visible=HANA_COLUMNS.filter(c=>hanaFieldVisible(String(c.name))).length;
+  const month=hanaField('hana-month');
+  const pending=HANA_LAST_DATA && month!==HANA_RESULT_MONTH;
+  summary.textContent=(HANA_DEMO?'模拟模式 · ':'')+(month?'月份 '+month+'（GJAHR / MONAT）':'全部月份')+' · '+(selected?'显示 '+visible+' / '+HANA_COLUMNS.length+' 个字段':'显示全部字段')+(pending?' · 月份已改变，请点击查询':'');
+}
+function hanaFiltersChanged() {
+  ++HANA_BROWSE_SEQ;HANA_QUERY_BUSY=false;hanaUpdateActions();
+}
+function hanaClearMonth() {const input=document.getElementById('hana-month');if(input)input.value='';hanaFiltersChanged();}
+function hanaMonthWhere(month) {
+  if(!month)return '';
+  if(!/^(?!0000)\d{4}-(0[1-9]|1[0-2])$/.test(month))throw Error('请选择有效月份');
+  const year=HANA_COLUMNS.find(c=>String(c.name).toUpperCase()==='GJAHR');
+  const period=HANA_COLUMNS.find(c=>String(c.name).toUpperCase()==='MONAT');
+  if(!year||!period)throw Error('该表缺少 GJAHR / MONAT 字段，无法按会计月份查询；可选择全部月份');
+  const [y,m]=month.split('-');
+  return ` WHERE TRIM(CAST(${hanaSqlIdent(year.name)} AS NVARCHAR(20))) = '${y}' AND TRIM(CAST(${hanaSqlIdent(period.name)} AS NVARCHAR(20))) IN ('${Number(m)}', '${m}', '${m.padStart(3,'0')}')`;
+}
+function hanaFieldFilter() {
+  if(!HANA_TABLE)return toast('请先选择表');
+  if(document.querySelector('.hana-field-dialog'))return;
+  const table=HANA_TABLE,schema=HANA_SCHEMA,key=hanaAliasKey();
+  const names=[...new Set([...HANA_COLUMNS.map(c=>String(c.name)),...(HANA_RESULT_TABLE===table?(HANA_LAST_DATA?.columns||[]).map(String):[])])];
+  if(!names.length)return toast('请先读取字段');
+  const selected=HANA_VISIBLE_FIELDS.get(key),dialog=document.createElement('dialog');dialog.className='hana-alias-dialog hana-field-dialog';
+  dialog.innerHTML=`<form><h3>显示字段 · ${escapeHtml(table)}</h3><p>勾选需要显示的字段，可按原字段名或别名搜索。只改变页面列，不修改原始数据或数据库。</p><input class="hana-field-search" placeholder="搜索字段名或别名" aria-label="搜索显示字段"><div class="hana-field-choices">${names.map(name=>`<label data-search="${escapeHtml((name+' '+hanaColumnLabel(name)).toLowerCase())}"><input type="checkbox" data-name="${escapeHtml(name)}" ${!selected||selected.has(name)?'checked':''}><span>${escapeHtml(hanaColumnLabel(name))}<br><small>${escapeHtml(name)}</small></span></label>`).join('')}</div><div class="hana-alias-actions"><button type="button" class="btn btn-light" data-all>全选</button><button type="button" class="btn btn-light" data-none>清空</button><button type="button" class="btn btn-light" data-cancel>取消</button><button type="submit" class="btn btn-primary">应用</button></div><p data-error role="status"></p></form>`;
+  document.getElementById('tool-panel-hana').append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+  dialog.querySelector('.hana-field-search').oninput=e=>{const q=e.target.value.trim().toLowerCase();for(const label of dialog.querySelectorAll('[data-search]'))label.hidden=!label.dataset.search.includes(q);};
+  dialog.querySelector('[data-all]').onclick=()=>{for(const input of dialog.querySelectorAll('input[type="checkbox"]'))input.checked=true;};
+  dialog.querySelector('[data-none]').onclick=()=>{for(const input of dialog.querySelectorAll('input[type="checkbox"]'))input.checked=false;};
+  dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
+  dialog.querySelector('form').onsubmit=e=>{e.preventDefault();
+    const checked=[...dialog.querySelectorAll('input[type="checkbox"]:checked')].map(input=>input.dataset.name);
+    if(!checked.length){dialog.querySelector('[data-error]').textContent='请至少选择一个字段';return;}
+    if(key!==hanaAliasKey()||table!==HANA_TABLE||schema!==HANA_SCHEMA){dialog.querySelector('[data-error]').textContent='当前连接或表已改变，请重新打开';return;}
+    if(checked.length===names.length)HANA_VISIBLE_FIELDS.delete(key);else HANA_VISIBLE_FIELDS.set(key,new Set(checked));
+    hanaPaintTableResult();dialog.close();
+  };dialog.showModal();
+}
+function hanaDemoRows() {
+  return [
+    ['2026','10','100001','晨光设备（模拟）','十月设备采购','S'],
+    ['2026','11','100002','海川供应（模拟）','十一月配件入库','S'],
+    ['2026','11','100003','星辰技术（模拟）','十一月服务费','H'],
+    ['2026','12','100004','晨光设备（模拟）','十二月设备验收','S'],
+    ['2026','12','100005','海川供应（模拟）','十二月发货结算','H'],
+    ['2026','12','100006','星辰技术（模拟）','十二月维护服务','S'],
+    ['2027','01','100007','晨光设备（模拟）','次年一月采购','S'],
+    ['2027','01','100008','海川供应（模拟）','次年一月结算','H']
+  ].map(([year,month,number,name,text,side],i)=>Object.assign(Object.fromEntries(Object.keys(HANA_ZBSEGAI_ALIASES).map(k=>[k,''])),{
+    AWKEY:number+year,AWTYP:'BKPF',BELNR:number.padStart(10,'0'),BUKRS:'1000',BUZEI:'001',GJAHR:year,HKONT:'0066010000',HWAER:'CNY',LIFNR:String(800001+i).padStart(10,'0'),MANDT:'100',MONAT:month,NAME1:name,PSWSL:'CNY',SGTXT:text,SHKZG:side,ZUONR:year+month+'15',PO_01:'PO-DEMO-'+(i+1),PO_02:'示例订单'
+  }));
+}
+function hanaDemoQuery(month,limit) {
+  const matching=hanaDemoRows().filter(row=>!month || row.GJAHR===month.slice(0,4)&&Number(row.MONAT)===Number(month.slice(5)));
+  const columns=HANA_COLUMNS.map(c=>String(c.name));const rows=matching.slice(0,limit).map(row=>columns.map(col=>row[col]??''));
+  return {columns,rows,rowCount:rows.length,ms:0,simulation:true,matchingCount:matching.length};
+}
+function hanaStartDemo() {
+  hanaResetBrowse();HANA_DEMO=true;HANA_SCHEMA='DEMO_SAP';HANA_TABLE='ZBSEGAI';HANA_RESULT_TABLE=HANA_TABLE;
+  HANA_SCHEMAS=[HANA_SCHEMA];HANA_TABLES=[{name:HANA_TABLE,type:'TABLE'}];
+  HANA_COLUMNS=Object.keys(HANA_ZBSEGAI_ALIASES).map(name=>({name,type:'NVARCHAR',length:50}));
+  const selected=['BELNR','BUKRS','GJAHR','MONAT','NAME1','LIFNR','HKONT','HWAER','SGTXT','SHKZG','ZUONR','PO_01'];
+  HANA_VISIBLE_FIELDS.set(hanaAliasKey(),new Set(selected));
+  const schema=document.getElementById('hana-schema');if(schema)schema.innerHTML='<option value="DEMO_SAP">DEMO_SAP（模拟）</option>';
+  const month=document.getElementById('hana-month');if(month)month.value='2026-12';
+  const status=document.getElementById('hana-status');if(status){status.className='hana-status';status.textContent='模拟预览 · 8 条样例 · 不连接真实数据库';}
+  const head=document.getElementById('hana-tbl-head');if(head)head.textContent='DEMO_SAP.ZBSEGAI（模拟）';
+  const button=document.getElementById('hana-demo-toggle');if(button)button.textContent='退出模拟预览';
+  hanaRenderTables();hanaUpdateActions();return hanaQueryTable();
+}
+function hanaToggleDemo() {
+  if(HANA_DEMO){hanaResetBrowse();return;}
+  return hanaStartDemo();
 }
 
 function hanaField(id) {
@@ -966,7 +1090,10 @@ function hanaFillForm(c) {
 }
 
 function hanaResetBrowse() {
-  ++HANA_BROWSE_SEQ;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;
+  ++HANA_BROWSE_SEQ;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;HANA_RESULT_MONTH='';
+  HANA_DEMO=false;
+  const demoButton=document.getElementById('hana-demo-toggle');if(demoButton)demoButton.textContent='模拟数据预览';
+  const month=document.getElementById('hana-month');if(month)month.value='';
   HANA_SCHEMAS = [];
   HANA_TABLES = [];
   HANA_TABLE_VIEW = [];
@@ -1119,6 +1246,7 @@ async function hanaConnTest() {
 }
 
 function hanaReloadSchemas() {
+  if(HANA_DEMO){hanaStartDemo();return;}
   const c = hanaCheckForm();
   if (!c) return;
   hanaConnTest();
@@ -1146,6 +1274,7 @@ async function hanaLoadTables() {
     if (box) box.innerHTML = `<div class="log-empty">先测试连接，拿到模式后再选表</div>`;
     return;
   }
+  if(HANA_DEMO){HANA_TABLES=[{name:'ZBSEGAI',type:'TABLE'}];hanaRenderTables();return;}
   const c = hanaCheckForm();
   if (!c) return;
   if (box) box.innerHTML = `<div class="log-empty">正在读取表…</div>`;
@@ -1210,12 +1339,19 @@ function hanaSqlIdent(s) {
 }
 
 function hanaGridHtml(d, table='') {
-  const cols = d.columns || [];
-  const rows = d.rows || [];
-  if (!cols.length) return `<div class="log-empty">查询没有返回列</div>`;
+  const allCols = d.columns || [];
+  const indices=allCols.map((name,i)=>[name,i]).filter(([name])=>!table||hanaFieldVisible(String(name),table));
+  const cols=indices.map(([name])=>name);
+  const rows=(d.rows||[]).map(row=>indices.map(([,i])=>row[i]));
+  if (!allCols.length) return `<div class="log-empty">查询没有返回列</div>`;
+  if (!cols.length) return `<div class="log-empty">没有选中的字段，请打开「显示字段」重新选择。</div>`;
   const head = cols.map((c) => `<th title="${escapeHtml(String(c))}">${escapeHtml(hanaColumnLabel(c,table))}</th>`).join("");
   const body = rows.map((r) => `<tr>${r.map((v) => `<td>${v === null || v === undefined ? '<span class="hana-null">NULL</span>' : escapeHtml(String(v))}</td>`).join("")}</tr>`).join("");
   const meta = [];
+  if(d.simulation)meta.push('模拟数据');
+  if(d.month)meta.push('月份 '+d.month);
+  if(d.matchingCount!==undefined)meta.push(`符合月份 ${d.matchingCount} 行`);
+  if(table)meta.push(`显示 ${cols.length} / ${allCols.length} 列`);
   if (d.rowCount !== undefined) meta.push(`本次返回 ${d.rowCount} 行`);
   if (d.truncated) meta.push(`结果太大，只显示前 ${d.limit || rows.length} 行`);
   if (d.ms !== undefined) meta.push(`${d.ms} ms`);
@@ -1239,36 +1375,39 @@ async function hanaOpenTable(i) {
   const head=document.getElementById('hana-tbl-head');
   if(head)head.innerHTML=`<span class="hana-tbl-full">${escapeHtml(schema)}.${escapeHtml(table)}</span><span class="miao-kind">${String(t.type).toUpperCase()==='VIEW'?'视图':'表'}</span>`;
   hanaShowResult('<div class="log-empty">正在读取字段…</div>');
+  if(HANA_DEMO){HANA_COLUMNS=Object.keys(HANA_ZBSEGAI_ALIASES).map(name=>({name,type:'NVARCHAR',length:50}));hanaPaintTableResult();hanaUpdateActions();return;}
   const c=hanaCheckForm();if(!c)return;
   try {
     const res=await apiSend('POST','/api/tools/hana/columns',{...c,schema,table});
     if(seq!==HANA_BROWSE_SEQ||schema!==HANA_SCHEMA||table!==HANA_TABLE)return;
     if(!res?.success||!res.data?.ok)throw Error(res?.data?.error||res?.message||'字段读取失败');
-    HANA_COLUMNS=res.data.columns||[];hanaPaintTableResult();
+    HANA_COLUMNS=res.data.columns||[];hanaPaintTableResult();hanaUpdateActions();
   } catch(e){if(seq===HANA_BROWSE_SEQ)hanaShowResult(`<div class="hana-err">${escapeHtml(e.message)}</div>`);}
 }
 async function hanaQueryTable() {
   if(HANA_QUERY_BUSY)return;
   if(!HANA_SCHEMA||!HANA_TABLE)return toast('请先选择模式和表');
-  let limit;try{limit=hanaQueryLimit()}catch(e){return toast(e.message)}
-  const c=hanaCheckForm();if(!c)return;
+  let limit,where;const month=hanaField('hana-month');try{limit=hanaQueryLimit();where=hanaMonthWhere(month)}catch(e){return toast(e.message)}
+  const c=HANA_DEMO?{}:hanaCheckForm();if(!c)return;
   const schema=HANA_SCHEMA,table=HANA_TABLE,seq=++HANA_BROWSE_SEQ;
-  const head=document.getElementById('hana-tbl-head');if(head)head.textContent=schema+'.'+table;
-  const sql=`SELECT TOP ${limit} * FROM ${hanaSqlIdent(schema)}.${hanaSqlIdent(table)}`;
+  const demo=HANA_DEMO;
+  const head=document.getElementById('hana-tbl-head');if(head)head.textContent=schema+'.'+table+(demo?'（模拟）':'');
+  const sql=`SELECT TOP ${limit} * FROM ${hanaSqlIdent(schema)}.${hanaSqlIdent(table)}${where}`;
   HANA_QUERY_BUSY=true;hanaUpdateActions();
   const button=document.getElementById('hana-table-query');if(button)button.textContent='查询中…';
   const text=document.getElementById('hana-sql-text');if(text)text.value=sql;
   hanaShowResult(hanaColumnsHtml()+'<div class="log-empty">正在查询所选表…</div>');
   try {
-    const res=await apiSend('POST','/api/tools/hana/query',{...c,sql,limit});
-    if(seq!==HANA_BROWSE_SEQ||schema!==HANA_SCHEMA||table!==HANA_TABLE)return;
+    const res=demo?{success:true,data:{ok:true,...hanaDemoQuery(month,limit)}}:await apiSend('POST','/api/tools/hana/query',{...c,sql,limit});
+    if(seq!==HANA_BROWSE_SEQ||schema!==HANA_SCHEMA||table!==HANA_TABLE||demo!==HANA_DEMO)return;
     if(!res?.success||!res.data?.ok)throw Error(res?.data?.error||res?.message||'查询失败');
-    HANA_LAST_DATA=res.data;HANA_RESULT_TABLE=table;hanaPaintTableResult();
+    HANA_LAST_DATA={...res.data,month};HANA_RESULT_MONTH=month;HANA_RESULT_TABLE=table;hanaPaintTableResult();
   }catch(e){if(seq===HANA_BROWSE_SEQ)hanaShowResult(hanaColumnsHtml()+`<div class="hana-err">${escapeHtml(e.message)}</div>`);}
   finally {if(seq===HANA_BROWSE_SEQ){HANA_QUERY_BUSY=false;hanaUpdateActions();if(button)button.textContent='查询';}}
 }
 
 async function hanaRunSql() {
+  if(HANA_DEMO)return toast('模拟预览仅支持上方表查询，请退出模拟模式再执行手工 SQL');
   const sql = hanaField("hana-sql-text").trim();
   if (!sql) return toast("请输入 SQL 查询语句");
   const c = hanaCheckForm();

@@ -232,6 +232,17 @@ async function runChecks() {
       const links=[...document.querySelectorAll('.ml-att a[download]')];return links.length===2&&links[0].getAttribute('download')==='发货明细.xlsx'&&links[1].href.includes('index=1')&&!document.querySelector('.ml-att-plain')?'两个独立下载链接':'附件不可下载';
     });
     await check('非法附件地址不生成执行链接','危险地址被忽略',()=>{mlRenderRead({uid:99,text:'附件邮件',attachments:[{name:'异常附件',url:'javascript:alert(1)'}]});return !document.querySelector('.ml-att a')?'危险地址被忽略':'危险链接';});
+    await check('收集根目录包含全部子层级且排除相似兄弟','根和2级子目录',()=>{
+      const old=ML.folders;try{ML.folders=[{name:'Root',delimiter:'/'},{name:'Root/Child',delimiter:'/'},{name:'Root/Child/Deep',delimiter:'/'},{name:'RootOther',delimiter:'/'}];return mlCollectFolderScope('Root').map(f=>f.name).join('|')==='Root|Root/Child|Root/Child/Deep'?'根和2级子目录':'范围错误';}finally{ML.folders=old;}
+    });
+    await check('跨目录同UID附件分别保留并对齐额外字段','2个独立来源，3个字段',()=>{
+      const d=(fields,cells)=>({matching_mail:1,excel_files:1,parsed_files:1,sources:[{uid:1,file:'同名.xlsx'}],sn:{fields,rows:[{source:0,line:2,cells}]},shipping:{fields:[],rows:[]}});
+      const merged=mlMergeCollections([{folder:'Root',data:d(['SN','数量'],[[0,'0001'],[1,'2']])},{folder:'Root/Child',data:d(['数量','SN','备注'],[[0,'3'],[1,'0002'],[2,'额外列']])}]);
+      return merged.sources.length===2&&merged.sources[1].folder==='Root/Child'&&merged.sn.fields.length===3&&merged.sn.rows[1].source===1&&JSON.stringify(merged.sn.rows[1].cells)==='[[1,"3"],[0,"0002"],[2,"额外列"]]'?'2个独立来源，3个字段':'来源或字段丢失';
+    });
+    await check('归集弹窗明确显示子目录和扫描明细','子目录及附件诊断可见',()=>{
+      mlCollectOpen();const d=document.querySelector('.ml-collect');const ok=d?.textContent.includes('全部子文件夹')&&!!d.querySelector('.ml-collect-scope')&&!!d.querySelector('.ml-collect-attachments');d?.close();return ok?'子目录及附件诊断可见':'缺少范围或诊断';
+    });
     await pick(SHIP);
     el('summary').textContent=`${pass} / ${total} 项通过`;
   } catch(e) {el('summary').textContent='自测未完成：'+e.message;}

@@ -425,7 +425,7 @@ fn addr_text(name: Option<&[u8]>, mailbox: Option<&[u8]>, host: Option<&[u8]>) -
 }
 
 /// 按 UID 集合取信封信息（主题 / 发件人 / 收件人 / 时间 / 已读 / 大小）
-fn fetch_envelopes(s: &mut ImapSess, set: &str) -> Result<Vec<Value>, String> {
+fn fetch_envelopes<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, set: &str) -> Result<Vec<Value>, String> {
     let fetched = s
         .uid_fetch(set, "(ENVELOPE FLAGS RFC822.SIZE)")
         .map_err(|e| format!("取信件信息失败：{e}"))?;

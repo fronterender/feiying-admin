@@ -59,7 +59,7 @@ async function handleOAuthCallback() {
 // 窗口尺寸变化时重算表格每页条数，保持表格铺满且不滚动
 window.addEventListener("resize", () => {
   if (view !== "module" || !currentModule) return;
-  const key = currentModule.meta.key;
+  const key = typeof currentModule === 'string' ? currentModule : currentModule.meta?.key;
   if (key === "audit_app") fitAuditRows();
   else if (key === "file_view") fitFileRows();
 });

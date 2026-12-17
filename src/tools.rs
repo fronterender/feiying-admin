@@ -981,6 +981,28 @@ fn hana_first_word(sql: &str) -> String {
     w.to_uppercase()
 }
 
+fn hana_query_limit(requested: Option<usize>) -> Result<usize, &'static str> {
+    let limit = requested.unwrap_or(200);
+    if limit == 0 { return Err("查询条数必须是正整数"); }
+    Ok(limit) // Preserve the caller's requested count; no fixed row-count ceiling.
+}
+
+#[cfg(test)]
+mod hana_query_limit_tests {
+    use super::hana_query_limit;
+    #[test]
+    fn honors_counts_above_one_thousand_without_clamping() {
+        for n in [1, 100, 1000, 1001, 5000, 10000, 100000] {
+            assert_eq!(hana_query_limit(Some(n)), Ok(n));
+        }
+    }
+    #[test]
+    fn retains_default_and_rejects_zero() {
+        assert_eq!(hana_query_limit(None), Ok(200));
+        assert!(hana_query_limit(Some(0)).is_err());
+    }
+}
+
 pub async fn hana_query(Json(req): Json<HanaQueryReq>) -> Json<ApiResponse<Value>> {
     let cred = match req.cred.resolve() {
         Ok(c) => c,
@@ -997,7 +1019,10 @@ pub async fn hana_query(Json(req): Json<HanaQueryReq>) -> Json<ApiResponse<Value
     if !matches!(head.as_str(), "SELECT" | "WITH" | "EXPLAIN") {
         return ApiResponse::fail("这里只支持查询语句（SELECT / WITH），不能改数据");
     }
-    let limit = req.limit.unwrap_or(200).clamp(1, 1000);
+    let limit = match hana_query_limit(req.limit) {
+        Ok(n) => n,
+        Err(e) => return ApiResponse::fail(e),
+    };
     let t0 = std::time::Instant::now();
     let res = hana_blocking(30, move || -> Result<Value, String> {
         let conn = hana_connect(&cred)?;

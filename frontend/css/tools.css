@@ -127,9 +127,26 @@
 .tool-btn.danger { color: #d83931; border-color: #ffd8d4; }
 .tool-btn.danger:hover { background: #fff1ee; }
 
+.ds-tip { color:var(--sub); font-size:12px; line-height:1.7; }
+.ds-manifest { max-height:350px; overflow:auto; margin:12px 0; }
+.ds-row { display:flex; justify-content:space-between; gap:16px; padding:8px 10px; border-bottom:1px solid var(--line); font-size:12px; }
+.ds-row span:first-child { overflow-wrap:anywhere; }
+.ds-row span:last-child { flex-shrink:0; color:var(--sub); }
+.ds-execute { display:flex; justify-content:flex-end; gap:8px; margin:12px 0; }
+.tools-tabs { flex-wrap:wrap; }
 /* SAP HANA 租户数据库 */
 .hana-query-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12px; color:#646a73; }
+.hana-query-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; width:100%; }
+.hana-query-controls #hana-table-query { margin-left:auto; flex-shrink:0; }
 .hana-query-actions input { width:100px; height:32px; border:1px solid var(--line); border-radius:7px; padding:0 8px; }
+.hana-query-actions input[type="month"] { width:150px; }
+.hana-filter-summary { flex-basis:100%; line-height:1.6; }
+.hana-demo-note { padding:9px 12px; margin-bottom:10px; border:1px solid #ffe2a8; border-radius:8px; background:#fffbef; color:#8f6200; font-size:12px; }
+.hana-field-search { width:100%; box-sizing:border-box; padding:8px 10px; margin-bottom:10px; border:1px solid var(--line); border-radius:7px; }
+.hana-field-choices { max-height:50vh; overflow:auto; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.hana-field-choices label { display:flex; align-items:center; gap:8px; font-size:12px; min-width:0; padding:7px; }
+.hana-field-choices label[hidden] { display:none; }
+.hana-field-choices small { color:var(--muted); }
 .hana-alias-dialog { width:min(680px,90vw); border:1px solid var(--line); border-radius:12px; padding:20px; }
 .hana-alias-dialog::backdrop { background:rgba(0,0,0,.25); }
 .hana-alias-dialog p { font-size:12px; color:#646a73; line-height:1.7; }

@@ -45,6 +45,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/logs/ws/meta", get(logs::meta))
         .route("/api/logs/api_errors", get(logs::api_errors))
         .route("/api/logs/push", get(crate::push::logs))
+        .route("/api/tools/drive-sync/folders", post(crate::drive_sync::folders))
+        .route("/api/tools/drive-sync/preview", post(crate::drive_sync::preview))
+        .route("/api/tools/drive-sync/operation", post(crate::drive_sync::operation))
+        .route("/api/tools/drive-sync/part", post(crate::drive_sync::part)
+            .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)))
         .route("/api/tools/mcp/probe", post(crate::tools::mcp_probe))
         .route(
             "/api/tools/miaoda/conns",
