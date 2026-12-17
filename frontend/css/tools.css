@@ -148,6 +148,32 @@
 .hb-history-event small:last-child { grid-column:2; color:#646a73; }
 .hb-field { display:grid; grid-template-columns:100px minmax(0,1fr); gap:12px; align-items:center; margin:12px 0; font-size:13px; }
 .hb-field select,.hb-buttons input { min-width:0; height:36px; border:1px solid var(--line); border-radius:7px; padding:0 10px; background:white; color:var(--text); }
+/* White Base list, used by SAP and mail sync dialogs. */
+.hana-base-dialog { background:#fff; color:#1f2329; }
+.hb-base-control,.hb-base-picker { min-width:0; width:100%; }
+.hb-base-picker { position:relative; }
+.hb-base-control select[hidden] { display:none!important; }
+.hb-base-trigger { width:100%; min-height:40px; display:flex; align-items:center; gap:12px; padding:8px 12px; border:1px solid #dfe3eb; border-radius:8px; background:#fff; color:#1f2329; font:inherit; cursor:pointer; text-align:left; }
+.hb-base-trigger:hover:not(:disabled),.hb-base-trigger[aria-expanded="true"] { border-color:#7c5cff; }
+.hb-base-trigger:focus-visible,.hb-base-option:focus-visible { outline:2px solid #7c5cff; outline-offset:2px; }
+.hb-base-trigger:disabled { background:#fff; color:#8f959e; cursor:not-allowed; }
+.hb-base-trigger [data-base-value] { flex:1; min-width:0; display:flex; align-items:center; gap:10px; }
+.hb-base-current { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.hb-base-chevron { flex:none; font-size:18px; color:#646a73; }
+.hb-base-menu { position:absolute; top:calc(100% + 6px); left:0; right:0; z-index:20; max-height:300px; overflow:auto; padding:6px; background:#fff; border:1px solid #e5e7ed; border-radius:10px; box-shadow:0 8px 28px rgba(31,35,41,.14); }
+.hb-base-menu[hidden] { display:none; }
+.hb-base-option { width:100%; min-height:58px; display:flex; align-items:center; gap:12px; padding:10px 12px; border:0; border-radius:6px; background:#fff; color:#1f2329; font:inherit; text-align:left; cursor:pointer; }
+.hb-base-option:hover,.hb-base-option:focus,.hb-base-option[aria-selected="true"] { background:#fff; color:#6048d6; box-shadow:inset 0 0 0 1px #dcd5ff; outline-offset:-2px; }
+.hb-base-icon { flex:none; display:inline-flex; align-items:center; width:24px; height:24px; }
+.hb-base-icon svg { display:block; }
+.hb-base-copy { flex:1; min-width:0; display:flex; flex-direction:column; gap:4px; }
+.hb-base-name { font-weight:500; overflow-wrap:anywhere; line-height:1.45; }
+.hb-base-path { font-size:11px; color:#8f959e; overflow-wrap:anywhere; line-height:1.4; }
+.hb-base-path:empty { display:none; }
+.hb-base-check { flex:none; width:18px; font-weight:600; color:#7c5cff; text-align:center; }
+.hb-base-empty { padding:16px 12px; color:#8f959e; font-size:12px; }
+.hana-base-dialog .hb-buttons:has(>button[hidden]:only-child) { display:none; }
+@media(max-width:600px) { .hb-field { grid-template-columns:1fr; gap:8px; } .hb-base-menu { max-height:240px; } }
 .hb-buttons { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
 .hb-buttons input { flex:1; }
 .hb-map-wrap { overflow:auto; max-height:230px; border:1px solid var(--line); border-radius:8px; }

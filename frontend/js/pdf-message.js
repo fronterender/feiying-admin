@@ -15,14 +15,14 @@
     if(data.success){savePacket=null;waiter.resolve(data.data);}else{if(!['PARENT_SAVE_UNKNOWN','SAVE_UNKNOWN'].includes(data.error?.code))savePacket=null;waiter.reject(error(data.error?.code||'PARENT_SAVE_FAILED',data.error?.message||'父网页未保存PDF'));}
     return true;
   }
-  async function saveToParent(){
+  async function saveToParent(snapshot=null){
     if(window.parent===window)throw error('NO_PARENT','当前页面未嵌入父网页，无法传递保存');
     if(!parentOrigin)throw error('PARENT_NOT_READY','父网页尚未注册保存接收器，请先接入父网页接收保存代码');
     if(saveWait||savePreparing)throw error('SAVE_PENDING','正在等待文件准备或父网页保存结果，请勿重复点击');
     const docId=PDFV.cur?.id,documentVersion=PDFV.ver||1;
     if(savePacket&&(savePacket.docId!==docId||savePacket.documentVersion!==documentVersion))throw error('SAVE_UNKNOWN','上次文件保存结果未确认，请先在父网页核对，不能发送另一份文档');
     if(!savePacket){
-      const prepare=async()=>{if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw error('DOCUMENT_CHANGED','文档已切换，取消保存');return pdCurrentPdfFile();};
+      const prepare=async()=>{if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw error('DOCUMENT_CHANGED','文档已切换，取消保存');return pdCurrentPdfFile(snapshot);};
       savePreparing=true;let file;
       try{const queued=serial.then(prepare,prepare);serial=queued.then(()=>{},()=>{});file=await queued;}finally{savePreparing=false;}
       if(savePacket||saveWait)throw error('SAVE_PENDING','已有保存请求，请勿重复发送');
@@ -35,7 +35,7 @@
       try{window.parent.postMessage({channel,version:protocolVersion,type:'savePdf',requestId,payload},origin);}catch(e){clearTimeout(timer);saveWait=null;savePacket=null;reject(error('SEND_FAILED','无法向父网页传递PDF：'+e.message));}
     });
   }
-  window.PDFMessageBridge={saveToParent};
+  window.PDFMessageBridge={saveToParent,canSave:()=>window.parent!==window&&!!parentOrigin,retryPending:()=>!!savePacket||!!saveWait||savePreparing};
   const error=(code,message)=>Object.assign(Error(message),{code});
   function allowedOrigin(raw){try{const u=new URL(raw);return ['http:','https:'].includes(u.protocol)&&u.origin===raw&&!u.username&&!u.password;}catch{return false;}}
   function trust(event){
@@ -45,7 +45,7 @@
     const params=new URLSearchParams(location.search),origins=params.getAll('postMessageOrigin').filter(allowedOrigin);
     return event.origin===location.origin||origins.includes(event.origin);
   }
-  function ready(){return !!(document.querySelector('.pd-root')&&PDFV.kind!=='docx'&&PDFV.cur?.id&&PDFV.doc&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp);}
+  function ready(){return !!(document.querySelector('.pd-root')&&PDFV.kind!=='docx'&&PDFV.cur?.id&&PDFV.doc&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp);}
   function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,annotationCount:PDFV.annots.filter(a=>!a.draft).length};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
@@ -75,13 +75,9 @@
     PDFV.annots.push(annot);PDFV.activeId=id;
     if(PDFV.saveTimer){clearTimeout(PDFV.saveTimer);PDFV.saveTimer=0;}
     pdDrawAllAnnots();
-    try{await pdSaveNow({strict:true});}catch(e){
-      // Never retry an unknown write. Keep annotation visible for manual checking.
-      if(e.code==='SAVE_FAILED'&&PDFV.cur?.id===docId&&(PDFV.ver||1)===ver){PDFV.annots=PDFV.annots.filter(a=>a.id!==id);pdDrawAllAnnots();}
-      e.annotationId=id;throw e;
-    }
+    pdScheduleSave();
     if(PDFV.cur?.id===docId&&(PDFV.ver||1)===ver){pdPushHist({type:'add',a:annot});if(PDFV.side)pdRenderSide();}
-    return {annotationId:id,docId,documentVersion:ver,page:p.page,saved:true};
+    return {annotationId:id,docId,documentVersion:ver,page:p.page,saved:false,draft:true};
   }
   window.addEventListener('message',event=>{
     if(event.data?.channel!==channel||!trust(event))return;

@@ -943,6 +943,9 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect-grid tr:nth-child(even) td { background: #fafbfe; }
 .ml-collect-source { min-width: 180px !important; color: var(--sub); }
 .ml-collect-source small { display: block; margin-top: 4px; color: var(--muted); }
+.ml-lingyun-table thead tr:first-child th { text-align:center; background:#fff; color:#3859ac; }
+.ml-lingyun-table thead tr:nth-child(2) th { top:35px; }
+.ml-lingyun-table :is(th,td):nth-child(3) { border-right:2px solid #bdcaf1; }
 .ml-collect-empty { text-align: center; padding: 32px 12px; color: var(--muted); }
 .ml-collect-pager { justify-content: center; color: var(--sub); }
 .ml-collect-pager[hidden] { display: none; }
@@ -951,7 +954,11 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect-mail-list { max-height:180px; overflow:auto; }
 .ml-collect-mails { flex:none; border:1px solid var(--line); border-radius:8px; padding:10px; }
 .ml-collect-mails[hidden] { display:none; }
-.ml-collect-mails header { display:flex; justify-content:space-between; gap:10px; font-size:13px; }
+.ml-collect-mails>summary { display:flex; align-items:center; gap:10px; font-size:13px; cursor:pointer; list-style:none; }
+.ml-collect-mails>summary::-webkit-details-marker { display:none; }
+.ml-collect-mails>summary::before { content:'▸'; color:var(--sub); }
+.ml-collect-mails[open]>summary::before { content:'▾'; }
+.ml-collect-mails [data-mail-total] { margin-left:auto; font-weight:normal; }
 .ml-collect-mails p { margin:6px 0; font-size:11px; color:var(--muted); }
 .ml-collect-mail-item { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:4px 10px; padding:8px 0; border-top:1px solid var(--line); font-size:12px; }
 .ml-collect-mail-item strong,.ml-collect-mail-item span { overflow-wrap:anywhere; }

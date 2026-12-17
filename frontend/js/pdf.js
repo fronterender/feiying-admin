@@ -5,6 +5,7 @@
    ========================================================= */
 
 const PDFV = {
+  revisionRequest: null, revisionBusy: false, parentRevision: null, annotsLoadError: '', savedAnnots: [], savedFileDrop: [],
   remoteUrl: null, remoteError: '', remoteLoading: false,
   requestedId: null, requestedIdError: '', openSeq: 0, filesError: '',
   lib: null,          // pdfjsLib
@@ -103,11 +104,11 @@ function renderPdf() {
       </button>
       <div class="pd-spacer"></div>
       <button class="pd-tool pd-who" id="pd-who" onclick="pdEditAuthor()" title="审阅人姓名：批注和删除修订都记在这个名字下，点击可改"></button>
-      <button type="button" class="pd-tool" id="pd-save-parent" onclick="pdSaveToParent()" title="把当前PDF（含批注）保存到嵌入它的父网页">
+      <button type="button" class="pd-tool" id="pd-save-parent" onclick="pdSaveNewVersion()" title="保存当前PDF为新版本，并传给已注册的父网页">
         <svg viewBox="0 0 24 24"><path d="M5 3h12l3 3v15H4V3z"/><path d="M8 3v6h8V3M8 21v-8h8v8"/></svg>
-        保存
+        保存新版本
       </button>
-      <button class="pd-tool" onclick="pdExportPdf()" title="导出带批注的 PDF（WPS 打开即见）">
+      <button class="pd-tool" onclick="pdExportPdf()" title="导出当前 PDF（包含当前批注及删除修改，无批注也可导出）">
         <svg viewBox="0 0 24 24"><path d="M12 3.6v11"/><path d="M8 10.6l4 4 4-4"/><path d="M4.6 17v2.4h14.8V17"/></svg>
         导出
       </button>
@@ -186,6 +187,7 @@ function pdShowWork() {
 }
 
 function pdBackHome() {
+  if(PDFV.revisionBusy){pdToast('正在保存新版本，请稍候');return;}
   pdCloseCompare(true);
   PDFV.activeId = "";
   PDFV.cur = null;
@@ -200,7 +202,7 @@ function pdBackHome() {
 
 function pdBlankDocument() {
   pdMarqClear();
-  Object.assign(PDFV,{cur:null,doc:null,kind:'pdf',annots:[],fileAnnots:[],pages:{},pending:null,viewVer:null,readonly:false,unsaved:false,ver:0,docxModel:null,docxEdits:{},docxIns:{},docxComments:[],docxCaret:null,activeId:'',diff:[]});
+  Object.assign(PDFV,{hist:[],undoing:false,revisionRequest:null,annotsLoadError:'',savedAnnots:[],savedFileDrop:[],fileDrop:[],cur:null,doc:null,kind:'pdf',annots:[],fileAnnots:[],pages:{},pending:null,viewVer:null,readonly:false,unsaved:false,ver:0,docxModel:null,docxEdits:{},docxIns:{},docxComments:[],docxCaret:null,activeId:'',diff:[]});
   pdShowWork();pdShowEmpty();
   const doc=document.getElementById('pd-doc');if(doc)doc.innerHTML='';
   for(const id of ['pd-ver','pd-verbar','pd-vermenu','pd-side','pd-doc-switch']) { const el=document.getElementById(id);if(el)el.style.display='none'; }
@@ -385,6 +387,7 @@ function pdShowEmpty() {
 }
 
 async function pdOpenDoc(id, name, fresh, viewVer) {
+  if(PDFV.revisionBusy){pdToast('正在保存新版本，请等待保存结果后切换');return;}
   pdMarqClear();
   if(PDFV.requestedId!==null && id!==PDFV.requestedId)return;
   const seq=++PDFV.openSeq;
@@ -396,8 +399,9 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   const docEl = document.getElementById("pd-doc");
   if (empty) empty.style.display = "none";
   if (docEl) { docEl.style.display = ""; docEl.innerHTML = ""; }
-  PDFV.pages = {};
-  PDFV.annots = [];
+  PDFV.pages = {};PDFV.doc=null;PDFV.hist=[];PDFV.undoing=false;PDFV.activeId='';
+  PDFV.annots = [];PDFV.revisionRequest=null;PDFV.savedAnnots=[];PDFV.savedFileDrop=[];PDFV.fileDrop=[];PDFV.annotsLoadError='正在读取已保存的批注';
+  if(PDFV.saveTimer){clearTimeout(PDFV.saveTimer);PDFV.saveTimer=0;}
   PDFV.docxModel = null;
   // 换文档一律清干净：上一篇的批注/修订不能留在这里，否则读失败时会顶上来
   PDFV.docxEdits = {};
@@ -454,17 +458,18 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
       pdInitLib();
       if (!PDFV.lib) throw new Error("pdf.js 没加载起来");
       const src = PDFV.unsaved ? "pending" : PDFV.ver;
-      PDFV.doc = await PDFV.lib.getDocument({ url: API_BASE + "/api/modules/pdf/file/" + id + "?v=" + src }).promise;
+      const loaded=await PDFV.lib.getDocument({ url: API_BASE + "/api/modules/pdf/file/" + id + "?v=" + src }).promise;
+      if(seq!==PDFV.openSeq||PDFV.cur?.id!==id){loaded.destroy?.();return;}PDFV.doc=loaded;
       document.getElementById("pd-pagetotal").textContent = PDFV.doc.numPages;
-      await pdLoadAnnots(id);
+      await pdLoadAnnots(id);if(seq!==PDFV.openSeq)return;
       await pdRenderAll();
     }
     if (fresh) pdToast("已打开：" + name);
   } catch (e) {
     pdToast("打开失败：" + (e && e.message ? e.message : e));
-    pdShowEmpty();
+    if(seq===PDFV.openSeq){PDFV.doc=null;pdShowEmpty();}
   } finally {
-    pdSetLoading(false);
+    if(seq===PDFV.openSeq)pdSetLoading(false);
   }
 }
 
@@ -1261,6 +1266,7 @@ async function pdViewVer(n) {
   pdToast(n === curV ? "回到当前版本 v" + n : "正在查看 v" + n + "（只读，不会改动当前版本）");
 }
 
+function pdPdfDirty(){if(PDFV.kind!=='pdf')return false;const p=pdRevisionPayload('dirty-check');return JSON.stringify(p.annots)!==JSON.stringify(PDFV.savedAnnots)||JSON.stringify(p.file_drop)!==JSON.stringify(PDFV.savedFileDrop);}
 function pdVerBadge() {
   const el = document.getElementById("pd-ver");
   if (!el) return;
@@ -1274,8 +1280,8 @@ function pdVerBadge() {
     el.textContent = "v" + PDFV.ver + " ▾";
     el.title = "只读查看历史版本 v" + PDFV.ver + "，点此切换";
   } else {
-    el.textContent = "v" + PDFV.ver + " ▾";
-    el.title = "当前版本 v" + PDFV.ver + "，点此查看其它版本";
+    el.textContent = "v" + PDFV.ver + (pdPdfDirty()?" · 未保存":"") + " ▾";
+    el.title = "当前版本 v" + PDFV.ver + "；修改仅在本页，点击保存新版本才会持久保存";
   }
 }
 
@@ -1467,15 +1473,16 @@ async function pdDiscardVersion() {
 }
 
 async function pdLoadAnnots(id) {
-  PDFV.fileAnnots = [];
-  PDFV.fileDrop = [];
-  try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/annots/" + id + "?v=" + (PDFV.ver || 1));
-    const j = await r.json();
-    if (j.success && Array.isArray(j.data.annots)) PDFV.annots = j.data.annots;
-    if (j.success && Array.isArray(j.data.fileDrop)) PDFV.fileDrop = j.data.fileDrop;
-  } catch (e) { PDFV.annots = []; }
-  pdCountRefresh();
+  const version=PDFV.ver||1,seq=PDFV.openSeq;
+  const r=await fetch(API_BASE+'/api/modules/pdf/annots/'+encodeURIComponent(id)+'?v='+version,{cache:'no-store'});
+  const j=await r.json();
+  if(PDFV.cur?.id!==id||(PDFV.ver||1)!==version||PDFV.openSeq!==seq)throw Error('文档或版本已切换，未加载其他版本批注');
+  if(!r.ok||!j.success||j.data?.v!==version||!Array.isArray(j.data?.annots)||!Array.isArray(j.data?.fileDrop)){
+    PDFV.annotsLoadError=j.message||'已保存批注未读取成功，请重新打开后再保存';throw Error(PDFV.annotsLoadError);
+  }
+  PDFV.fileAnnots=[];PDFV.fileDrop=j.data.fileDrop;PDFV.annots=j.data.annots;PDFV.annotsLoadError='';
+  PDFV.savedAnnots=pdRevisionPayload('loaded').annots;PDFV.savedFileDrop=[...PDFV.fileDrop];
+  pdCountRefresh();pdVerBadge();
 }
 
 /* ---------------- 渲染 ---------------- */
@@ -1637,6 +1644,7 @@ function pdMergeFileAnnotDup() {
 
 /* 删除 PDF 文件里自带的批注：记进 fileDrop，界面隐藏，导出时从 /Annots 里摘掉 */
 function pdDeleteFileAnnot(fkey, id) {
+  if(PDFV.readonly||PDFV.cmp){pdToast('当前视图不可修改批注');return;}
   if (!fkey) { pdToast("这条批注缺少定位信息，删不了"); return; }
   PDFV.fileDrop = PDFV.fileDrop || [];
   if (PDFV.fileDrop.indexOf(fkey) >= 0) return;
@@ -1646,7 +1654,7 @@ function pdDeleteFileAnnot(fkey, id) {
   pdDrawAllAnnots();
   if (PDFV.side) pdRenderSide();
   pdScheduleSave();
-  pdToast("已删除这条文件批注，导出后在 WPS 里也没有了");
+  pdToast("已移除这条文件批注；点击保存新版本保留修改，也可直接导出");
 }
 
 /** 文件批注的稳定键：页号 + 类型 + 原始 /Rect（保留 1 位小数），
@@ -1978,6 +1986,7 @@ function pdPushHist(op) {
 }
 
 function pdUndo() {
+  if(PDFV.readonly||PDFV.cmp){pdToast('当前视图不可修改批注');return;}
   const op = (PDFV.hist || []).pop();
   if (!op) { pdToast("没有可撤销的操作"); return; }
   PDFV.undoing = true;
@@ -2512,81 +2521,86 @@ document.addEventListener("mousedown", (e) => {
   if (PDFV.side) pdRenderSide();
 });
 
-/** 导出「带批注的 PDF」：后端把 sidecar 批注写成标准 /Highlight 注解挂进 /Annots。 */
 async function pdExportPdf() {
-  if (PDFV.unsaved) { pdToast("先点「保存为 v1」再导出"); return; }
-  if (PDFV.kind === "docx") { await pdExportDocxFile(); return; }
-  if (!PDFV.cur) { pdToast("先打开一份 PDF"); return; }
-  if (!PDFV.annots.filter((a) => !a.draft).length) { pdToast("还没有批注可导出"); return; }
-  pdToast("正在生成带批注的 PDF…");
-  try {
-    const docId=PDFV.cur.id,version=PDFV.ver||1,pdfName=PDFV.cur.pdfName||PDFV.cur.name||'未命名.pdf';
-    if (PDFV.saveTimer) { clearTimeout(PDFV.saveTimer); PDFV.saveTimer = 0; }
-    if(!PDFV.readonly)await pdSaveNow({strict:true});
-    if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==version)throw Error('文档或版本已切换，请重新导出');
-    const r = await fetch(API_BASE + "/api/modules/pdf/export/" + encodeURIComponent(docId) + "?v=" + version,{cache:'no-store'});
-    const ct = r.headers.get("content-type") || "";
-    if (!r.ok || ct.indexOf("json") >= 0) {
-      const j = await r.json().catch(() => ({}));
-      pdToast(j.message || "导出失败");
-      return;
-    }
-    const blob = await r.blob();
-    const name = pdfName.replace(/\.pdf$/i, "");
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = name + "-带批注.pdf";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    pdToast("已导出带批注的 PDF，WPS 打开就能看到");
-  } catch (e) {
-    pdToast("导出失败：" + (e && e.message ? e.message : e));
-  }
+  if(PDFV.kind==='docx'){await pdExportDocxFile();return;}
+  try{pdToast('正在生成PDF…');const file=await pdCurrentPdfFile();const a=document.createElement('a');a.href=URL.createObjectURL(file.blob);a.download=file.filename.replace(/\.pdf$/i,'-带批注.pdf');a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);pdToast('已导出当前PDF，未覆盖已保存版本');}catch(e){pdToast('导出失败：'+e.message);}
 }
 
-/** Prepare a stable current-version PDF for parent-page saving. No automatic download. */
-async function pdCurrentPdfFile() {
+/** Snapshot includes draft edits but never writes them into a saved sidecar. */
+function pdRevisionPayload(requestId=crypto.randomUUID()) {
+  return {base_version:PDFV.ver||1,request_id:requestId,annots:JSON.parse(JSON.stringify(PDFV.annots.filter(a=>!a.draft).map(a=>({id:a.id,page:a.page,rects:a.rects,text:a.text,note:a.note,author:a.author,time:a.time})))),file_drop:[...(PDFV.fileDrop||[])]};
+}
+async function pdCurrentPdfFile(snapshot=null) {
+  if(PDFV.revisionBusy&&!snapshot)throw Error('正在保存新版本，请等待保存结果后导出');
   if(!PDFV.cur||!PDFV.doc||PDFV.kind==='docx'||PDFV.rendering||PDFV.remoteLoading||PDFV.cmp)throw Error('请先打开PDF并等待加载完成');
   if(PDFV.unsaved)throw Error('请先保存当前文档版本');
-  if(PDFV.annots.some(a=>a.draft))throw Error('请先完成或取消未确认的批注');
-  const docId=PDFV.cur.id,documentVersion=PDFV.ver||1;
+  if(!snapshot&&PDFV.annots.some(a=>a.draft))throw Error('请先完成或取消未确认的批注');
+  if(PDFV.annotsLoadError)throw Error(PDFV.annotsLoadError);
+  const docId=PDFV.cur.id,documentVersion=PDFV.ver||1,payload=snapshot?{...snapshot,base_version:PDFV.ver||1}:pdRevisionPayload();
   const filename=(PDFV.cur.pdfName||PDFV.cur.name||'文档.pdf').replace(/\.pdf$/i,'')+'.pdf';
-  if(PDFV.saveTimer){clearTimeout(PDFV.saveTimer);PDFV.saveTimer=0;}
-  if(!PDFV.readonly)await pdSaveNow({strict:true});
-  const annotationCount=PDFV.annots.filter(a=>!a.draft).length;
-  if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw Error('文档或版本已切换，未传递其他文档');
-  const edited=annotationCount>0||PDFV.fileDrop?.length;
+  const annotationCount=payload.annots.length;
+  const edited=annotationCount>0||payload.file_drop.length;
   const url=API_BASE+'/api/modules/pdf/'+(edited?'export/':'file/')+encodeURIComponent(docId)+'?v='+documentVersion;
-  const response=await fetch(url,{cache:'no-store'});
-  if(!response.ok||!(response.headers.get('content-type')||'').includes('application/pdf')){
-    const failure=await response.json().catch(()=>({}));throw Error(failure.message||'无法生成当前PDF，请确认使用更新后的后端');
-  }
-  const blob=await response.blob();
-  if(!blob.size||blob.size>200*1024*1024)throw Error('PDF文件为空或超过200MiB');
+  const response=await fetch(url,edited?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store'}:{cache:'no-store'});
+  if(response.status===404||response.status===405)throw Error('当前运行的后端尚未支持PDF修改导出，请手动运行新版程序；删除修改仍保留在本页');
+  if(!response.ok||!(response.headers.get('content-type')||'').includes('application/pdf')){const failure=await response.json().catch(()=>({}));throw Error(failure.message||'无法生成当前PDF，请确认使用更新后的后端');}
+  const blob=await response.blob();if(!blob.size||blob.size>200*1024*1024)throw Error('PDF文件为空或超过200MiB');
   if(new TextDecoder().decode(await blob.slice(0,5).arrayBuffer())!=='%PDF-')throw Error('返回内容不是PDF文件');
   if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw Error('文档或版本已切换，未发送文件');
   return {blob,filename,mimeType:'application/pdf',size:blob.size,docId,documentVersion,annotationCount};
 }
-async function pdSaveToParent(){
-  const button=document.getElementById('pd-save-parent');
-  if(button?.disabled)return;
-  if(typeof window.PDFMessageBridge?.saveToParent!=='function'){pdToast('父网页保存组件未加载，请刷新页面');return;}
-  if(button){button.disabled=true;button.textContent='保存中…';}
-  try{await window.PDFMessageBridge.saveToParent();pdToast('父网页已保存当前PDF');}
-  catch(error){pdToast(error.message||'父网页保存失败');}
-  finally{if(button?.isConnected){button.disabled=false;button.textContent='保存';}}
+async function pdSaveNewVersion(){
+  const button=document.getElementById('pd-save-parent');if(PDFV.revisionBusy||button?.disabled)return;
+  if(!PDFV.cur||!PDFV.doc||PDFV.kind!=='pdf'||PDFV.readonly||PDFV.cmp||PDFV.rendering||PDFV.unsaved){pdToast('请打开当前可编辑的已保存PDF版本');return;}
+  PDFV.revisionBusy=true;if(button){button.disabled=true;button.textContent='保存中…';}
+  let savedVersion=null,parentStage=false;
+  try{
+    // A parent-save timeout retries the same file, never creates another revision.
+    if(PDFV.parentRevision){
+      const p=PDFV.parentRevision;if(p.id!==PDFV.cur.id||p.v!==PDFV.ver)throw Error('上次父网页保存尚未确认，请先核对原文档');
+      savedVersion=p.v;parentStage=true;await window.PDFMessageBridge.saveToParent(p.payload);PDFV.parentRevision=null;pdToast('父网页已确认保存上次的新版本 v'+p.v);return;
+    }
+    if(window.PDFMessageBridge?.retryPending()){await window.PDFMessageBridge.saveToParent();pdToast('父网页已确认保存上次的文件');return;}
+    const id=PDFV.cur.id;
+    if(PDFV.pending)throw Error('请先确认或放弃上传的待定版本');
+    if(PDFV.annots.some(a=>a.draft))throw Error('请先完成或取消未确认批注');
+    if(PDFV.annotsLoadError)throw Error(PDFV.annotsLoadError);
+    if(!PDFV.revisionRequest)PDFV.revisionRequest={id,payload:pdRevisionPayload()};
+    const request=PDFV.revisionRequest;if(request.id!==id||request.payload.base_version!==(PDFV.ver||1))throw Error('上次版本保存结果未确认，请核对后重新打开');
+    let response,result;try{response=await fetch(API_BASE+'/api/modules/pdf/revision/'+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request.payload),cache:'no-store'});if(response.status!==404&&response.status!==405)result=await response.json();}catch{throw Error('新版本保存结果未知，请核对。再次点击只重发同一保存请求');}
+    if(response.status===404||response.status===405){PDFV.revisionRequest=null;throw Error('当前后端不支持保存新版本，请手动运行新版程序');}
+    if(!response.ok||!result.success){if(response.status<500&&!/未确认|核对|已存在/.test(result.message||''))PDFV.revisionRequest=null;throw Error(result.message||'保存失败，未确认新版本');}
+    const v=result.data?.current;if(result.data?.saved!==true||result.data?.requestId!==request.payload.request_id||!Number.isSafeInteger(v)||v!==request.payload.base_version+1||result.data.version?.v!==v)throw Error('未收到有效版本确认，请核对后不要重复创建');
+    savedVersion=v;
+    if(PDFV.cur?.id!==id||(PDFV.ver||1)!==request.payload.base_version)throw Error('版本已保存，但页面已切换；请重新打开原文档查看');
+    if(result.data.latestCurrent!==undefined&&result.data.latestCurrent!==v)throw Error('此保存请求已完成，但服务器已有更新版本，请重新打开查看，不会倒退当前版本');
+    const existing=PDFV.files.find(d=>d.id===id);if(existing){existing.current=v;existing.versions=existing.versions||[];if(!existing.versions.some(x=>x.v===v))existing.versions.push(result.data.version);}
+    // Keep edits made while the request was in flight as unsaved memory edits.
+    PDFV.savedAnnots=JSON.parse(JSON.stringify(request.payload.annots));PDFV.savedFileDrop=[...request.payload.file_drop];
+    PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;pdVerBadge();
+    if(window.PDFMessageBridge?.canSave()){
+      parentStage=true;PDFV.parentRevision={id,v,payload:request.payload};
+      await window.PDFMessageBridge.saveToParent(request.payload);PDFV.parentRevision=null;
+      pdToast('已保存为 v'+v+'，父网页已确认保存');
+    }else pdToast('已保存为 v'+v+'；父网页未注册接收器，本机版本已保存');
+  }catch(error){pdToast((savedVersion?'本机已保存为 v'+savedVersion+(parentStage?'，父网页保存未确认：':'；'):'')+error.message);}
+  finally{PDFV.revisionBusy=false;if(button?.isConnected){button.disabled=false;button.textContent='保存新版本';}}
 }
+// Kept for existing integrations: explicit toolbar saving now creates a revision.
+async function pdSaveToParent(){return pdSaveNewVersion();}
 
 /* ---------------- 保存 / 导出 ---------------- */
 
 function pdScheduleSave() {
   pdCountRefresh();
   clearTimeout(PDFV.saveTimer);
+  if(PDFV.kind==='pdf'){PDFV.saveTimer=0;pdVerBadge();return;}
   PDFV.saveTimer = setTimeout(pdSaveNow, 600);
 }
 
 let pdPersistQueue=Promise.resolve();
 async function pdSaveNow(options={}) {
+  if(PDFV.kind==='pdf'){if(options.strict)throw Object.assign(Error('请点击“保存新版本”，不会覆盖已保存版本'),{code:'EXPLICIT_SAVE_REQUIRED'});return {saved:false,draft:true};}
   const docId=PDFV.cur?.id,version=PDFV.ver||1;
   if(!docId||PDFV.readonly){const error=Error('当前文档不可保存');if(options.strict)throw error;return {saved:false};}
   const job=async()=>{

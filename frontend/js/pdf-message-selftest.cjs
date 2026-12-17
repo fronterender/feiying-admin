@@ -2,7 +2,7 @@
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),assert=require('node:assert/strict');
 let listener,writes=0,mode='ok',savedBodies=[];const parent={};
 const window={parent,opener:null,addEventListener:(name,fn)=>{if(name==='message')listener=fn;},getSelection:()=>null};
-const context=vm.createContext({window,location:{origin:'http://127.0.0.1:8899',search:'?postMessageOrigin=https%3A%2F%2Fhost.example'},document:{addEventListener(){},querySelector:s=>s==='.pd-root'?{}:null},localStorage:{getItem:()=>null},URL,URLSearchParams,setTimeout,clearTimeout,crypto:require('node:crypto').webcrypto,console,API_BASE:'',fetch:async(url,req)=>{writes++;savedBodies.push(JSON.parse(req.body));if(mode==='network')throw Error('network');if(mode==='failed')return {ok:true,json:async()=>({success:false,message:'version failure'})};if(mode==='wrongversion')return {ok:true,json:async()=>({success:true,data:{v:2}})};return {ok:true,json:async()=>({success:true,data:{v:1}})}}});
+const context=vm.createContext({window,location:{origin:'http://127.0.0.1:8899',search:'?postMessageOrigin=https%3A%2F%2Fhost.example'},document:{addEventListener(){},querySelector:s=>s==='.pd-root'?{}:null,getElementById:()=>null},localStorage:{getItem:()=>null},URL,URLSearchParams,setTimeout,clearTimeout,crypto:require('node:crypto').webcrypto,console,API_BASE:'',fetch:async(url,req)=>{writes++;savedBodies.push(JSON.parse(req.body));if(mode==='network')throw Error('network');if(mode==='failed')return {ok:true,json:async()=>({success:false,message:'version failure'})};if(mode==='wrongversion')return {ok:true,json:async()=>({success:true,data:{v:2}})};return {ok:true,json:async()=>({success:true,data:{v:1}})}}});
 vm.runInContext(fs.readFileSync(path.join(__dirname,'pdf.js'),'utf8'),context);
 vm.runInContext("Object.assign(PDFV,{cur:{id:'fixture'},doc:{numPages:2},pages:{1:{},2:{}},kind:'pdf',ver:1,annots:[{id:'old',page:1,rects:[],text:'old',note:'keep'}],rendering:false,readonly:false,unsaved:false,cmp:false});pdDrawAllAnnots=()=>{};pdPushHist=()=>{};pdRenderSide=()=>{};pdToast=()=>{};",context);
 vm.runInContext(fs.readFileSync(path.join(__dirname,'pdf-message.js'),'utf8'),context);
@@ -14,7 +14,7 @@ async function send(data,origin='http://127.0.0.1:8899',source=parent){const bef
 await send(message('ignored'),'https://evil.example');assert.equal(replies.length,0);assert.equal(writes,0);n++;
 await send(message('stranger'),'http://127.0.0.1:8899',{postMessage(){throw Error('must not reply')}});assert.equal(replies.length,0);n++;
 let r=await send(message('status',null,'getStatus'));assert.equal(r.data.ready,true);assert.equal(writes,0);n++;
-r=await send(message('allowed',payload),'https://host.example');assert.equal(r.success,true);assert.equal(r.data.saved,true);assert.equal(replies.at(-1).origin,'https://host.example');assert.equal(savedBodies[0].annots.length,2);assert.equal(savedBodies[0].annots[0].note,'keep');n++;
+r=await send(message('allowed',payload),'https://host.example');assert.equal(r.success,true);assert.equal(r.data.saved,false);assert.equal(r.data.draft,true);assert.equal(replies.at(-1).origin,'https://host.example');assert.equal(writes,0);assert.equal(vm.runInContext('PDFV.annots.length',context),2);n++;
 const before=writes;r=await send(message('allowed',payload),'https://host.example');assert.equal(r.success,true);assert.equal(writes,before);n++;
 r=await send(message('allowed',{...payload,note:'different'}),'https://host.example');assert.equal(r.error.code,'REQUEST_ID_CONFLICT');assert.equal(writes,before);n++;
 r=await send(message('invalidrect',{...payload,rects:[{x:.9,y:0,w:.2,h:.1}]}));assert.equal(r.error.code,'INVALID_RECTS');n++;
@@ -22,10 +22,11 @@ r=await send(message('wrongdoc',{...payload,docId:'other'}));assert.equal(r.erro
 r=await send(message('wrongver',{...payload,documentVersion:2}));assert.equal(r.error.code,'DOCUMENT_MISMATCH');n++;
 r=await send(message('page',{...payload,page:3}));assert.equal(r.error.code,'INVALID_PAGE');n++;
 vm.runInContext('PDFV.readonly=true',context);r=await send(message('readonly'));assert.equal(r.error.code,'NOT_READY');vm.runInContext('PDFV.readonly=false',context);n++;
-r=await send(message('html',{...payload,note:'<script>never execute</script>'}));assert.equal(r.success,true);assert.equal(savedBodies.at(-1).annots.at(-1).note,'<script>never execute</script>');n++;
-mode='failed';const count=vm.runInContext('PDFV.annots.length',context);r=await send(message('savefailed'));assert.equal(r.error.code,'SAVE_FAILED');assert.equal(vm.runInContext('PDFV.annots.length',context),count);n++;
-mode='network';r=await send(message('saveunknown'));assert.equal(r.error.code,'SAVE_UNKNOWN');const nw=writes;await send(message('saveunknown'));assert.equal(writes,nw);n++;
-mode='wrongversion';r=await send(message('versionunconfirmed'));assert.equal(r.error.code,'SAVE_UNKNOWN');n++;
-mode='ok';await Promise.all([send(message('parallel1')),send(message('parallel2'))]);assert.equal(savedBodies.at(-1).annots.filter(a=>a.note==='请核对联系人').length>=3,true);n++;
+r=await send(message('html',{...payload,note:'<script>never execute</script>'}));assert.equal(r.success,true);assert.equal(vm.runInContext('PDFV.annots.at(-1).note',context),'<script>never execute</script>');n++;
+vm.runInContext('pdScheduleSave()',context);await new Promise(r=>setTimeout(r,650));assert.equal(writes,0);n++;
+assert.equal(vm.runInContext('PDFV.annots[0].note',context),'keep');n++;
+await vm.runInContext('pdSaveNow()',context);assert.equal(writes,0);n++;
+await assert.rejects(vm.runInContext('pdSaveNow({strict:true})',context),/保存新版本/);n++;
+await Promise.all([send(message('parallel1')),send(message('parallel2'))]);assert.equal(vm.runInContext("PDFV.annots.filter(a=>a.note==='请核对联系人').length",context)>=3,true);assert.equal(writes,0);n++;
 console.log(`${n} / ${n} postMessage validation/save tests passed; no real files or network writes`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,14 +1,6 @@
-//! PDF 批注：仿 WPS「批注」模式。
-//!
-//! 后端只做三件事，PDF 内容本身不解析、不改写：
-//! 1. 收文件：`POST /api/modules/pdf/upload?name=xxx`，body 是 PDF 字节，落到数据目录；
-//! 2. 发文件：`GET /api/modules/pdf/file/:id`，原样吐回 `application/pdf`；
-//! 3. 存批注：`GET/PUT /api/modules/pdf/annots/:id`，批注是前端算好的 JSON（页码、
-//!    归一化矩形、原文、内容、作者、时间），后端只负责存取，结构升级不用改代码。
-//!
-//! 批注不进 PDF 文件本体（sidecar 方式）：一份 PDF 可以被多轮批注，原件不会被改坏，
-//! 也不会让已签名/加密的 PDF 失效。需要「WPS 打开也能看见」时再走导出（写标准
-//! /Highlight、/Text 标注），那是另一条路，不在本模块范围内。
+//! PDF批注、不可变版本与带批注导出。
+//! 普通编辑只在前端内存；显式revision保存原PDF副本和独立sidecar，
+//! 原版本不覆盖。export快照只读生成带标准注解的PDF。Word维持原流程。
 
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -194,7 +186,9 @@ fn load_index() -> Vec<PdfDoc> {
 
 fn save_index(list: &[PdfDoc]) -> Result<(), String> {
     let s = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(index_path(), s).map_err(|e| format!("写索引失败：{e}"))
+    std::fs::write(index_path().with_extension("json-writing"), s).map_err(|e|format!("写索引失败：{e}"))?;
+    std::fs::File::open(index_path().with_extension("json-writing")).and_then(|f|f.sync_all()).map_err(|e|format!("索引持久化失败：{e}"))?;
+    std::fs::rename(index_path().with_extension("json-writing"),index_path()).map_err(|e|format!("索引提交未确认：{e}"))
 }
 
 /// 去掉 .pdf / .docx 后缀，拿来当默认项目名。
@@ -330,8 +324,8 @@ pub struct ProjectBody {
     pub name: String,
 }
 
-/// 新建项目：先建项目、再往里传 PDF。一个项目只放一份 PDF（可多版本）。
 pub async fn create_project(Json(body): Json<ProjectBody>) -> Json<ApiResponse<Value>> {
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let name = body.name.trim().to_string();
     if name.is_empty() {
         return ApiResponse::fail("项目名不能为空");
@@ -378,6 +372,7 @@ pub async fn rename_project(
     if name.chars().count() > 60 {
         return ApiResponse::fail("项目名最多 60 个字");
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let Some(d) = list.iter_mut().find(|d| d.id == id) else {
         return ApiResponse::fail("项目不存在或已被删除");
@@ -410,6 +405,7 @@ pub async fn upload_into(
             MAX_BYTES / 1024 / 1024
         ));
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let Some(d) = list.iter_mut().find(|d| d.id == id) else {
         return ApiResponse::fail("项目不存在或已被删除");
@@ -454,6 +450,7 @@ pub async fn upload_into(
 /// 文档列表（最近打开的在前）。
 pub async fn files(State(_state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Json<ApiResponse<Value>> {
     if q.get("id").is_some_and(|id|!id_ok(id)) {return ApiResponse::fail("文档 ID 格式不正确");}
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     if let Some(id)=q.get("id") {list.retain(|d|d.id==*id);}
     // 索引里有、磁盘上没有的（手工删过文件）直接剔掉；还没上传文件的新项目要留着
@@ -509,6 +506,7 @@ pub async fn remove(Path(id): Path<String>) -> Json<ApiResponse<Value>> {
     if !id_ok(&id) {
         return ApiResponse::fail("参数错误：id 不合法");
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let gone = list.iter().find(|d| d.id == id).cloned();
     list.retain(|d| d.id != id);
@@ -536,18 +534,14 @@ pub async fn get_annots(
     if !id_ok(&id) {
         return ApiResponse::fail("参数错误：id 不合法");
     }
-    let v = match q.get("v").and_then(|s| s.parse::<u32>().ok()) {
-        Some(v) => v,
-        None => load_index()
-            .into_iter()
-            .find(|d| d.id == id)
-            .map(|d| d.current)
-            .unwrap_or(1),
+    let list=load_index();let Some(d)=list.iter().find(|d|d.id==id) else{return ApiResponse::fail("文档不存在或已被删除");};
+    let v=match q.get("v"){Some(s)=>match s.parse::<u32>(){Ok(v) if v>0=>v,_=>return ApiResponse::fail("版本号无效")},None=>d.current.max(1)};
+    if !d.versions.iter().any(|version|version.v==v)&&!(d.current==0&&v==1&&d.pending.is_some()){return ApiResponse::fail("指定版本不存在");}
+    let raw:Value=match std::fs::read_to_string(annot_path_v(&id,v)){
+      Ok(s)=>match serde_json::from_str(&s){Ok(v)=>v,Err(_)=>return ApiResponse::fail("已保存批注无法解析，未按空白批注加载")},
+      Err(e) if e.kind()==std::io::ErrorKind::NotFound&&!d.versions.iter().any(|x|x.v==v&&x.label=="保存新版本")=>json!({}),
+      Err(_)=>return ApiResponse::fail("已保存批注读取失败，请核对版本文件"),
     };
-    let raw: Value = std::fs::read_to_string(annot_path_v(&id, v))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .unwrap_or_else(|| json!({}));
     let annots = raw.get("annots").cloned().unwrap_or_else(|| json!([]));
     // 用户在系统里删掉的文件自带批注（PDF 的 /Annots），导出时按这个名单摘掉
     let file_drop = raw.get("fileDrop").cloned().unwrap_or_else(|| json!([]));
@@ -563,11 +557,13 @@ pub async fn put_annots(
     if !id_ok(&id) {
         return ApiResponse::fail("参数错误：id 不合法");
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let Some(d) = list.iter_mut().find(|d| d.id == id) else {
         return ApiResponse::fail("文档不存在或已被删除");
     };
-    // 还没保存过版本时（current = 0），批注写在 v1 位，保存成 v1 时原地保留
+    if kind_of(d)=="pdf" {return ApiResponse::fail("PDF批注只在点击保存新版本时提交，不允许覆盖已保存版本");}
+    // Word retains its existing automatic-save path.
     let unsaved = d.current == 0 && d.pending.is_some();
     let v = if d.current == 0 { 1 } else { d.current };
     if let Some(expected)=params.get("v"){if expected.parse::<u32>().ok()!=Some(v){return ApiResponse::fail("文档版本已改变，未将批注写入其他版本");}}
@@ -603,6 +599,90 @@ pub async fn put_annots(
     d.updated = now_iso();
     let _ = save_index(&list);
     ApiResponse::ok(json!({ "saved": count, "v": v }))
+}
+
+/// New immutable PDF revision. Draft edits are supplied in this request only;
+/// neither the previous file nor its annotation sidecar is overwritten.
+#[derive(Deserialize)]
+pub struct SaveRevision {pub base_version:u32,pub request_id:String,pub annots:Value,#[serde(default)]pub file_drop:Vec<String>}
+fn validate_revision(q:&SaveRevision,raw:&[u8])->Result<(),String>{
+    if !id_ok(&q.request_id)||q.base_version==0{return Err("保存请求编号或版本无效".into());}
+    let annots:Vec<ExpAnnot>=serde_json::from_value(q.annots.clone()).map_err(|_|"批注数据格式无效")?;
+    let doc=lopdf::Document::load_mem(raw).map_err(|_|"原PDF无法解析，未创建新版本")?;let pages=doc.get_pages();
+    if q.annots.to_string().len()>MAX_ANNOT_BYTES||q.file_drop.len()>20000{return Err("批注数据过大".into());}
+    for a in &annots{if !pages.contains_key(&a.page)||a.rects.is_empty()||a.rects.len()>200||a.note.len()>40000||a.text.len()>40000{return Err("批注页码、区域或文字无效".into());}
+        for r in &a.rects{if ![r.x,r.y,r.w,r.h].iter().all(|n|n.is_finite())||r.x<0.0||r.y<0.0||r.w<=0.0||r.h<=0.0||r.x+r.w>1.0+1e-9||r.y+r.h>1.0+1e-9{return Err("批注区域越界，未创建版本".into());}}
+    }Ok(())
+}
+fn saved_revision_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str,q:&SaveRevision)->Result<Value,String>{
+    if !id_ok(id)||!id_ok(&q.request_id){return Err("文档或保存请求编号无效".into());}
+    let index=list.iter().position(|d|d.id==id).ok_or("文档不存在或已被删除")?;
+    let annot_file=|v:u32|dir.join(if v<=1{format!("{id}.annots.json")}else{format!("{id}.v{v}.annots.json")});
+    for v in &list[index].versions{
+        if let Ok(s)=std::fs::read_to_string(annot_file(v.v)){if let Ok(value)=serde_json::from_str::<Value>(&s){if value["saveRequestId"]==q.request_id{
+            if value["baseVersion"]!=q.base_version||value["annots"]!=q.annots||value["fileDrop"]!=json!(q.file_drop){return Err("同一保存编号已用于不同内容，请核对原请求".into());}
+            if std::fs::metadata(dir.join(&v.file)).map(|m|m.len()!=v.size).unwrap_or(true){return Err("已保存版本文件缺失或不完整，请核对，不重复创建".into());}
+            return Ok(json!({"version":v,"current":v.v,"latestCurrent":list[index].current,"saved":true,"requestId":q.request_id,"reused":true}));
+        }}}
+    }
+    let d=&list[index];if kind_of(d)!="pdf"{return Err("只有PDF支持此保存新版本功能".into());}
+    if d.current!=q.base_version{return Err("版本已改变，请重新打开最新版本；未写入其他版本".into());}
+    if d.pending.is_some(){return Err("请先确认或放弃已上传的待定版本".into());}
+    let previous=d.versions.iter().find(|v|v.v==q.base_version).ok_or("指定版本不存在")?;
+    if std::path::Path::new(&previous.file).file_name().and_then(|n|n.to_str())!=Some(previous.file.as_str()){return Err("原版本路径无效".into());}
+    let raw=std::fs::read(dir.join(&previous.file)).map_err(|_|"原PDF文件不存在")?;validate_revision(q,&raw)?;
+    let next=d.versions.iter().map(|v|v.v).max().unwrap_or(0).checked_add(1).ok_or("版本号过大")?;
+    let name=format!("{id}.v{next}.pdf");let path=dir.join(&name);let side=annot_file(next);
+    use std::io::Write;
+    // Only a complete, matching interrupted request may be resumed. Partial or
+    // unrelated files are never overwritten or guessed to be our revision.
+    let recover=if side.exists(){let value:Value=serde_json::from_slice(&std::fs::read(&side).map_err(|_|"中断保存的批注不可读，请核对")?).map_err(|_|"中断保存的批注不完整，请核对")?;
+        if value["saveRequestId"]!=q.request_id||value["baseVersion"]!=q.base_version||value["annots"]!=q.annots||value["fileDrop"]!=json!(q.file_drop){return Err("新版本路径属于不同保存请求，请核对，不覆盖文件".into());}
+        if std::fs::read(&path).map_err(|_|"中断保存的PDF不可读，请核对")?!=raw{return Err("中断保存的PDF不完整，请核对，不覆盖文件".into());}true
+    }else{false};
+    if !recover{
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|"新版本路径已存在或不可写，请核对保存状态，不要重复创建")?;
+        file.write_all(&raw).and_then(|_|file.sync_all()).map_err(|_|"新版本文件写入未确认，请核对保存状态")?;
+        let data=json!({"annots":q.annots,"fileDrop":q.file_drop,"updated":now_iso(),"saveRequestId":q.request_id,"baseVersion":q.base_version});
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&side).map_err(|_|"新版本批注路径不可写，保存状态需核对")?;
+        file.write_all(data.to_string().as_bytes()).and_then(|_|file.sync_all()).map_err(|_|"批注写入未确认，请核对保存状态")?;
+    }
+    let ver=PdfVersion{v:next,file:name,size:raw.len() as u64,at:now_iso(),label:"保存新版本".into()};
+    let mut updated=list.clone();let d=&mut updated[index];d.versions.push(ver.clone());d.current=next;d.size=ver.size;d.updated=ver.at.clone();d.annots=q.annots.as_array().map(|v|v.len() as u64).unwrap_or(0);
+    let temp=dir.join(format!("index-save-{id}-{}.tmp",q.request_id));
+    // If a prior attempt left a temp index, validate it and resume only the
+    // exact revision; other-document metadata comes from today's locked index.
+    let prior_temp=if temp.exists(){let pending:Vec<PdfDoc>=serde_json::from_slice(&std::fs::read(&temp).map_err(|_|"保存索引不可读，请核对")?).map_err(|_|"保存索引不完整，请核对")?;
+        let d=pending.iter().find(|d|d.id==id).ok_or("中断保存的索引不匹配，请核对")?;let old=d.versions.iter().find(|v|v.v==next).ok_or("中断保存的版本索引不匹配，请核对")?;
+        if !recover||d.current!=next||old.file!=ver.file||old.size!=ver.size{return Err("中断保存的版本索引不匹配，请核对".into());}true
+    }else{false};
+    let mut f=std::fs::OpenOptions::new().create_new(!prior_temp).write(true).truncate(prior_temp).open(&temp).map_err(|_|"保存索引不可写，结果需核对")?;
+    f.write_all(serde_json::to_string_pretty(&updated).map_err(|e|e.to_string())?.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"保存索引未确认，结果需核对")?;
+    std::fs::rename(&temp,dir.join("index.json")).map_err(|_|"版本索引提交未确认，请核对，不要重复创建")?;
+    *list=updated;
+    std::fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|_|"版本索引持久化结果未确认，请核对后重发同一请求")?;
+    Ok(json!({"version":ver,"current":next,"latestCurrent":next,"saved":true,"requestId":q.request_id,"reused":false}))
+}
+pub async fn save_revision(Path(id):Path<String>,body:Bytes)->Json<ApiResponse<Value>>{
+    if body.len()>MAX_ANNOT_BYTES{return ApiResponse::fail("保存数据过大");}
+    let q:SaveRevision=match serde_json::from_slice(&body){Ok(q)=>q,Err(_)=>return ApiResponse::fail("保存参数无效")};
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    if std::fs::read(index_path()).ok().and_then(|raw|serde_json::from_slice::<Vec<PdfDoc>>(&raw).ok()).is_none(){return ApiResponse::fail("文档索引读取失败，未改写历史版本，请核对文件");}
+    let mut list=load_index();match saved_revision_in(&data_dir(),&mut list,&id,&q){Ok(v)=>ApiResponse::ok(v),Err(e)=>ApiResponse::fail(e)}
+}
+/// Render a draft snapshot for export WITHOUT writing it into any saved version.
+pub async fn export_snapshot(Path(id):Path<String>,body:Bytes)->Response{
+    if !id_ok(&id)||body.len()>MAX_ANNOT_BYTES{return (StatusCode::BAD_REQUEST,"导出参数无效").into_response();}
+    let q:SaveRevision=match serde_json::from_slice(&body){Ok(q)=>q,Err(_)=>return (StatusCode::BAD_REQUEST,"导出参数无效").into_response()};
+    let result=(||{
+        let list=load_index();let d=list.iter().find(|d|d.id==id).ok_or("文档不存在")?;
+        if kind_of(d)!="pdf"{return Err("请使用Word导出".into());}
+        let v=d.versions.iter().find(|v|v.v==q.base_version).ok_or("导出版本不存在")?;
+        let raw=std::fs::read(data_dir().join(&v.file)).map_err(|_|"PDF文件不存在")?;validate_revision(&q,&raw)?;
+        let a:Vec<ExpAnnot>=serde_json::from_value(q.annots).map_err(|_|"批注数据无效")?;
+        if a.is_empty()&&q.file_drop.is_empty(){Ok(raw)}else{build_annotated_bytes(&id,&raw,&a,&q.file_drop)}
+    })();
+    match result{Ok(bytes)=>{let mut r=(StatusCode::OK,bytes).into_response();r.headers_mut().insert(header::CONTENT_TYPE,HeaderValue::from_static("application/pdf"));r.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));r.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff"));r},Err(e)=>(StatusCode::BAD_REQUEST,Json(json!({"success":false,"message":e}))).into_response()}
 }
 
 // ---------------- Word：本地删除（导出时写成 w:del 修订） ----------------
@@ -694,6 +774,7 @@ pub async fn upload_version(
             MAX_BYTES / 1024 / 1024
         ));
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let Some(d) = list.iter_mut().find(|d| d.id == id) else {
         return ApiResponse::fail("文档不存在或已被删除");
@@ -764,6 +845,7 @@ pub async fn commit_version(
     if !id_ok(&id) {
         return ApiResponse::fail("参数错误：id 不合法");
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let Some(idx) = list.iter().position(|d| d.id == id) else {
         return ApiResponse::fail("文档不存在或已被删除");
@@ -842,6 +924,7 @@ pub async fn discard_version(Path(id): Path<String>) -> Json<ApiResponse<Value>>
     if !id_ok(&id) {
         return ApiResponse::fail("参数错误：id 不合法");
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut list = load_index();
     let Some(d) = list.iter_mut().find(|d| d.id == id) else {
         return ApiResponse::fail("文档不存在或已被删除");
@@ -1148,9 +1231,8 @@ fn build_annotated(id: &str, version: Option<u32>) -> Result<Vec<u8>, String> {
         .cloned()
         .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
         .unwrap_or_default();
-    if annots.is_empty() && file_drop.is_empty() {
-        return Err("这份文档还没有批注，先在页面里划词写一条再导出".into());
-    }
+    // No annotations is a valid saved state (e.g. deleting the last sidecar note).
+    if annots.is_empty() && file_drop.is_empty() {return Ok(raw);}
     build_annotated_bytes(id,&raw,&annots,&file_drop)
 }
 fn build_annotated_bytes(id:&str,raw:&[u8],annots:&[ExpAnnot],file_drop:&[String])->Result<Vec<u8>,String> {
@@ -1269,6 +1351,11 @@ fn build_annotated_bytes(id:&str,raw:&[u8],annots:&[ExpAnnot],file_drop:&[String
         }
     }
     if total == 0 && dropped == 0 {
+        if annots.is_empty() {
+            // Empty snapshots and already-applied deletion lists are exportable.
+            // Returning the original byte stream also avoids a needless PDF rewrite.
+            return Ok(raw.to_vec());
+        }
         return Err("批注里没有可用的位置信息（rects 为空），无法写回 PDF".into());
     }
 
@@ -1369,6 +1456,10 @@ pub async fn export_annotated(Path(id): Path<String>, Query(q):Query<HashMap<Str
             .into_response(),
     }
 }
+
+#[cfg(test)]
+#[path = "pdf_revision_tests.rs"]
+mod pdf_revision_tests;
 
 #[cfg(test)]
 #[path = "pdf_export_tests.rs"]

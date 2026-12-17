@@ -38,47 +38,36 @@ pub async fn discover(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用SAP同步");}
     wrapped(discover_inner(q).await)
 }
-async fn discover_inner(q:Discover)->Result<Value,String>{
-    let c=client()?;let t=access(&c,&q.auth).await?;let x=q.cursor;
-    for s in [&x.token,&x.parent]{if !s.is_empty()&&!valid(s){return Err("目录游标无效".into());}}
+fn drive_query(x:&Cursor)->Result<Vec<(&'static str,String)>,String>{
+    if x.kind!="drive"{return Err("这里只读取用户云盘，不使用搜索或知识库接口，请刷新页面".into());}
+    if !x.parent.is_empty() || !x.token.is_empty()&&!valid(&x.token){return Err("云盘目录游标无效".into());}
     if x.page.len()>4096||x.page.contains(['\0','\r','\n']){return Err("分页游标无效".into());}
-    if x.kind=="search"{
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        let mut body=json!({"query":"","doc_filter":{},"wiki_filter":{},"page_size":20});if !x.page.is_empty(){body["page_token"]=json!(x.page);}
-        let d=call(c.post(format!("{BASE}/open-apis/search/v2/doc_wiki/search")).bearer_auth(&t).json(&body)).await?;
-        let rows=d["res_units"].as_array().ok_or("搜索清单缺少 res_units，未按空结果处理")?;
-        let mut items=Vec::new();for v in rows{
-            let meta=&v["result_meta"];if let Some(u)=meta["url"].as_str(){if let Ok(url)=reqwest::Url::parse(u){let seg:Vec<_>=url.path_segments().into_iter().flatten().collect();
-                if seg.len()>=2&&matches!(seg[0],"base"|"bitable")&&valid(seg[1]){items.push(json!({"token":seg[1],"name":v["title_highlighted"].as_str().unwrap_or("未命名").replace("<h>","").replace("</h>",""),"path":"用户可见搜索","url":u}));}
-            }}
-        }
-        let mut children=Vec::new();if d["has_more"]==true{let p=d["page_token"].as_str().filter(|p|!p.is_empty()&&*p!=x.page).ok_or("可见表格搜索分页中断，未声明全部可见")?;children.push(Cursor{page:p.into(),..x});}
-        return Ok(json!({"items":items,"children":children}));
-    }
-    let mut query=vec![("page_size","100".to_string())];if !x.page.is_empty(){query.push(("page_token",x.page.clone()));}
-    let (url,key)=match x.kind.as_str(){
-        "drive"=>{query[0].1="200".into();query.push(("folder_token",x.token.clone()));(format!("{BASE}/open-apis/drive/v1/files"),"files")},
-        "spaces"=>(format!("{BASE}/open-apis/wiki/v2/spaces"),"items"),
-        "wiki"=>{if !valid(&x.token){return Err("知识空间无效".into());}if !x.parent.is_empty(){query.push(("parent_node_token",x.parent.clone()));}(format!("{BASE}/open-apis/wiki/v2/spaces/{}/nodes",x.token),"items")},
-        _=>return Err("不支持的目录类型".into())
-    };
-    let d=call(c.get(url).bearer_auth(&t).query(&query)).await?;
-    let rows=d[key].as_array().ok_or("目录列表缺少条目，未按空目录处理")?;
-    let mut items=Vec::new();let mut children=Vec::new();
+    let mut query=vec![("page_size","200".into()),("folder_token",x.token.clone())];
+    if !x.page.is_empty(){query.push(("page_token",x.page.clone()));}Ok(query)
+}
+async fn discover_inner(q:Discover)->Result<Value,String>{
+    let query=drive_query(&q.cursor)?; // Validate scope BEFORE resolving a user token/network request.
+    let c=client()?;let t=access(&c,&q.auth).await?;
+    let d=call(c.get(format!("{BASE}/open-apis/drive/v1/files")).bearer_auth(&t).query(&query)).await?;
+    drive_page(q.cursor,&d)
+}
+fn drive_page(x:Cursor,d:&Value)->Result<Value,String>{
+    let rows=d["files"].as_array().ok_or("云盘列表缺少files，未按空目录处理")?;
+    let mut items=Vec::new();let mut children=Vec::new();let mut seen=HashSet::new();
     for v in rows{
-        let name=v[if x.kind=="wiki"{"title"}else{"name"}].as_str().unwrap_or("未命名");let path=format!("{} / {name}",x.path);
-        match x.kind.as_str(){
-            "spaces"=>{if let Some(id)=v["space_id"].as_str(){children.push(Cursor{kind:"wiki".into(),token:id.into(),parent:String::new(),page:String::new(),path});}},
-            "drive"=>{let id=v["token"].as_str().ok_or("云盘条目没有 token")?;
-                if v["type"]=="folder"{children.push(Cursor{kind:"drive".into(),token:id.into(),parent:String::new(),page:String::new(),path});}
-                else if v["type"]=="bitable"{items.push(json!({"token":id,"name":name,"path":path,"url":v["url"]}));}},
-            "wiki"=>{if v["obj_type"]=="bitable"{items.push(json!({"token":v["obj_token"],"name":name,"path":path}));}
-                if v["has_child"]==true{let id=v["node_token"].as_str().ok_or("知识节点没有 token")?;children.push(Cursor{kind:"wiki".into(),token:x.token.clone(),parent:id.into(),page:String::new(),path});}},
-            _=>{}
-        }
+        let kind=v["type"].as_str().unwrap_or("");if !matches!(kind,"folder"|"bitable"){continue;}
+        let id=v["token"].as_str().filter(|id|valid(id)).ok_or("云盘条目缺少有效token，列表未完整")?;
+        if !seen.insert((kind,id)){continue;}
+        let name=v["name"].as_str().unwrap_or("未命名");let path=format!("{} / {name}",x.path);
+        if kind=="folder"{children.push(Cursor{kind:"drive".into(),token:id.into(),parent:String::new(),page:String::new(),path});}
+        else{items.push(json!({"token":id,"name":name,"path":path,"url":v["url"]}));}
     }
-    if d["has_more"]==true{let p=d[if x.kind=="drive"{"next_page_token"}else{"page_token"}].as_str().filter(|p|!p.is_empty()).ok_or("目录分页中断，不能认为列表完整")?;if p==x.page{return Err("目录分页重复，列表未完整".into());}children.push(Cursor{page:p.into(),..x});}
-    Ok(json!({"items":items,"children":children}))
+    if d["has_more"]==true{
+        let p=d["next_page_token"].as_str().filter(|p|!p.is_empty()).ok_or("云盘分页中断，不能认为列表完整")?;
+        if p==x.page{return Err("云盘分页重复，列表未完整".into());}
+        children.push(Cursor{page:p.into(),..x});
+    }
+    Ok(json!({"items":items,"children":children,"source":"drive"}))
 }
 #[derive(Deserialize)]
 pub struct Target{#[serde(flatten)]auth:Auth,base:String,#[serde(default)]table:String}
@@ -281,6 +270,15 @@ pub async fn mail_cache(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Js
 #[cfg(test)]mod tests{
     use super::*;
     fn col(n:&str,l:&str,t:&str)->Column{Column{name:n.into(),label:l.into(),hana_type:t.into()}}
+    #[test]fn drive_only_query_and_page(){
+        let root=Cursor{kind:"drive".into(),token:String::new(),parent:String::new(),page:String::new(),path:"用户云盘".into()};
+        let q=drive_query(&root).unwrap();assert!(q.contains(&("folder_token",String::new())));assert!(q.contains(&("page_size","200".into())));
+        for kind in ["search","spaces","wiki"]{assert!(drive_query(&Cursor{kind:kind.into(),..root.clone()}).is_err());}
+        let r=drive_page(root.clone(),&json!({"files":[{"token":"folder1","name":"子目录","type":"folder"},{"token":"base1","name":"目标","type":"bitable","url":"https://fixture.feishu.cn/base/base1"},{"token":"base1","name":"目标重复","type":"bitable"},{"token":"sheet1","type":"sheet"}],"has_more":true,"next_page_token":"next"})).unwrap();
+        assert_eq!(r["items"].as_array().unwrap().len(),1);assert_eq!(r["items"][0]["token"],"base1");assert_eq!(r["children"].as_array().unwrap().len(),2);assert!(r["children"].as_array().unwrap().iter().all(|c|c["kind"]=="drive"));
+        let next=Cursor{page:"next".into(),..root.clone()};assert!(drive_query(&next).unwrap().contains(&("page_token","next".into())));
+        assert!(drive_page(next,&json!({"files":[],"has_more":true,"next_page_token":"next"})).is_err());assert!(drive_page(root,&json!({"files":[],"has_more":true})).is_err());
+    }
     #[test]fn identifiers_preserved(){assert_eq!(new_field(&col("BELNR","凭证编号","BIGINT"),[json!("0000123")].into_iter())["type"],1);assert_eq!(convert(&json!("0000123"),&json!({"type":1})).unwrap(),"0000123");assert!(number("000123").is_err());assert!(number("1234567890123456789").is_err());}
     #[test]fn numeric_and_checkbox(){assert_eq!(number("-12.25").unwrap(),-12.25);assert!(number("1,000").is_err());assert!(number("NaN").is_err());assert_eq!(convert(&json!("是"),&json!({"type":7})).unwrap(),true);assert!(convert(&json!("maybe"),&json!({"type":7})).is_err());}
     #[test]fn date_strict_timezone(){assert_eq!(date("20261217").unwrap(),date("2026-12-17T00:00:00+08:00").unwrap());assert_eq!(date("2026/12/17").unwrap(),date("2026-12-17").unwrap());assert!(date("2026-02-30").is_err());}

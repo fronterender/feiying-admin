@@ -665,7 +665,12 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
     }))
 }
 
-fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool)->Result<Value,String>{
+fn inventory_metadata(mail:&mail_parser::Message<'_>)->Value{
+    let cc=mail.cc().map(|list|list.mailboxes().map(|a|mp_mailbox(&a)).collect::<Vec<_>>().join("，")).unwrap_or_default();
+    let cc_addresses:Vec<String>=mail.cc().map(|list|list.mailboxes().filter_map(|a|a.address().map(str::to_string)).collect()).unwrap_or_default();
+    json!({"business_scan_version":1,"subject":mail.subject().unwrap_or(""),"cc":cc,"cc_addresses":cc_addresses,"body_text":(0..mail.text_body().len()).filter_map(|i|mail.body_text(i)).map(|s|s.into_owned()).collect::<Vec<_>>()})
+}
+fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:bool)->Result<Value,String>{
     let mut session=imap_session(acc,&acc.password)?;
     session.examine(folder).map_err(imap_error)?;
     let fetched=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[]<0.50331649>)").map_err(imap_error)?;
@@ -673,16 +678,18 @@ fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool)->Result<Val
     if raw.len()>48*1024*1024{return Err("邮件超过48MiB，无法扫描文件".into());}
     let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件解析失败")?;
     let files:Vec<_>=mail_file_parts(&mail).iter().enumerate().map(|(index,p)|json!({"index":index,"name":p.attachment_name().unwrap_or("未命名文件"),"size":p.decoded_len(),"inline":p.is_inline(),"content_id":p.content_id()})).collect();
-    let bodies:Vec<_>=if tables{(0..mail.html_body().len()).filter_map(|i|mail.body_html(i)).filter(|v|v.to_ascii_lowercase().contains("<table")).map(|v|v.into_owned()).collect()}else{Vec::new()};
-    let _=session.logout();Ok(json!({"files":files,"file_scan_version":2,"body_html":bodies,"body_table_scan_version":if tables{1}else{0}}))
+    let bodies:Vec<_>=if tables||business{(0..mail.html_body().len()).filter_map(|i|mail.body_html(i)).filter(|v|business||v.to_ascii_lowercase().contains("<table")).map(|v|v.into_owned()).collect()}else{Vec::new()};
+    let mut result=json!({"files":files,"file_scan_version":2,"body_html":bodies,"body_table_scan_version":if tables||business{1}else{0}});
+    if business{let metadata=inventory_metadata(&mail);for(key,value)in metadata.as_object().unwrap(){result[key]=value.clone();}}
+    let _=session.logout();Ok(result)
 }
 #[derive(Deserialize)]
-pub struct InventoryQ{account:String,folder:String,uid:u32,#[serde(default)]tables:bool}
+pub struct InventoryQ{account:String,folder:String,uid:u32,#[serde(default)]tables:bool,#[serde(default)]business:bool}
 pub async fn file_inventory(Query(q):Query<InventoryQ>,headers:axum::http::HeaderMap)->Json<ApiResponse<Value>>{
     if headers.get("sec-fetch-site").is_some_and(|v|v!="same-origin"&&v!="none"){return ApiResponse::fail("请在邮箱页面扫描文件");}
     let Some(acc)=active_account().filter(|a|a.id==q.account&&!a.password.is_empty())else{return ApiResponse::fail("邮箱账号已切换");};
     if q.uid==0||q.folder.is_empty()||q.folder.contains(['\r','\n','\0']){return ApiResponse::fail("参数不合法");}
-    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid,q.tables)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
+    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid,q.tables,q.business)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
 }
 
 #[derive(Deserialize)]
@@ -753,6 +760,14 @@ pub async fn attachment(Query(q):Query<AttachmentQ>,headers:axum::http::HeaderMa
 #[cfg(test)]
 mod attachment_tests {
     use super::*;
+    #[test]
+    fn business_inventory_keeps_actual_cc_and_all_text_bodies(){
+        let raw="Subject: business\r\nCc: Amy <AMYLIANG@tencent.com>, Other <other@example.invalid>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n送货人：张甲\r\nIDC：测试机房";
+        let mail=mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();let out=inventory_metadata(&mail);
+        assert_eq!(out["business_scan_version"],1);assert_eq!(out["cc_addresses"][0],"AMYLIANG@tencent.com");assert_eq!(out["cc_addresses"].as_array().unwrap().len(),2);assert!(out["body_text"][0].as_str().unwrap().contains("送货人"));
+        let none=mail_parser::MessageParser::new().parse(b"Subject: plain\r\n\r\nno cc").unwrap();assert!(inventory_metadata(&none)["cc_addresses"].as_array().unwrap().is_empty());
+        let grouped=mail_parser::MessageParser::new().parse(b"Cc: team: Amy <amyliang@tencent.com>, other@example.invalid;\r\n\r\nbody").unwrap();let info=inventory_metadata(&grouped);assert_eq!(info["cc_addresses"].as_array().unwrap().len(),2);assert!(info["cc"].as_str().unwrap().contains("amyliang@tencent.com"));
+    }
     #[test]
     fn files_include_embedded_templates_once_and_keep_original_indices(){
         let raw=concat!("MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=x\r\n\r\n",

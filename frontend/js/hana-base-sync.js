@@ -25,6 +25,36 @@ async function hanaBaseRequest(path,body){
   if(!r.ok)throw Error('多维表格同步接口失败（HTTP '+r.status+'），请核对本次同步状态后再继续');
   const v=await r.json();if(!v.success)throw Error(v.message||'多维表格同步失败');return v.data;
 }
+/* White, accessible Base picker. Keep the hidden select as the existing value/cache contract. */
+function hanaBaseIcon(){return '<svg viewBox="0 0 28 28" width="24" height="24" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="6" fill="#7C5CFF"/><path d="M14 6.5 16.5 9 14 11.5 11.5 9zM14 16.5 16.5 19 14 21.5 11.5 19zM9 11.5 11.5 14 9 16.5 6.5 14zM19 11.5 21.5 14 19 16.5 16.5 14z" fill="#fff"/></svg>';}
+function hanaBasePicker(select){
+  const root=document.createElement('div');root.className='hb-base-picker';
+  const id='hb-base-list-'+(hanaBasePicker.next=(hanaBasePicker.next||0)+1);
+  root.innerHTML='<button type="button" class="hb-base-trigger" data-base-trigger aria-haspopup="listbox" aria-expanded="false" aria-controls="'+id+'" aria-label="目标多维表格"><span data-base-value></span><span class="hb-base-chevron" aria-hidden="true">⌄</span></button><div class="hb-base-menu" data-base-menu role="listbox" aria-label="多维表格列表" id="'+id+'" hidden></div>';
+  select.hidden=true;select.tabIndex=-1;select.setAttribute('aria-hidden','true');select.after(root);
+  const trigger=root.querySelector('[data-base-trigger]'),menu=root.querySelector('[data-base-menu]'),value=root.querySelector('[data-base-value]');let items=[],opened=false;
+  const close=focus=>{opened=false;menu.hidden=true;trigger.setAttribute('aria-expanded','false');if(focus)trigger.focus();};
+  const refresh=()=>{
+    const option=select.selectedOptions[0]||select.options[0];trigger.disabled=select.disabled;
+    value.replaceChildren();if(option?.value){const icon=document.createElement('span');icon.className='hb-base-icon';icon.innerHTML=hanaBaseIcon();value.append(icon);}
+    const label=document.createElement('span');label.className='hb-base-current';label.textContent=option?.dataset.name||option?.textContent||'请选择多维表格';value.append(label);trigger.title=option?.textContent||'';
+    items=[];menu.replaceChildren();for(const opt of [...select.options].filter(o=>o.value)){
+      const row=document.createElement('button');row.type='button';row.className='hb-base-option';row.setAttribute('role','option');row.setAttribute('aria-selected',String(opt.value===select.value));row.tabIndex=-1;row.dataset.token=opt.value;
+      row.innerHTML='<span class="hb-base-icon">'+hanaBaseIcon()+'</span><span class="hb-base-copy"><span class="hb-base-name"></span><span class="hb-base-path"></span></span><span class="hb-base-check" aria-hidden="true">'+(opt.value===select.value?'✓':'')+'</span>';
+      row.querySelector('.hb-base-name').textContent=opt.dataset.name||opt.textContent;row.querySelector('.hb-base-path').textContent=opt.dataset.path||'';row.title=opt.textContent;
+      row.onclick=()=>{select.value=opt.value;close(true);select.dispatchEvent(new Event('change',{bubbles:true}));refresh();};menu.append(row);items.push(row);
+    }
+    if(!items.length){const empty=document.createElement('div');empty.className='hb-base-empty';empty.textContent=option?.textContent||'暂无多维表格';menu.append(empty);}
+    if(select.disabled)close(false);
+  };
+  const open=last=>{if(trigger.disabled)return;opened=true;menu.hidden=false;trigger.setAttribute('aria-expanded','true');const target=last?items.at(-1):items.find(r=>r.dataset.token===select.value)||items[0];target?.focus();};
+  trigger.onclick=()=>opened?close(false):open(false);
+  trigger.onkeydown=e=>{if(['ArrowDown','ArrowUp','Home','End'].includes(e.key)){e.preventDefault();open(e.key==='ArrowUp'||e.key==='End');}};
+  menu.onkeydown=e=>{const i=items.indexOf(document.activeElement);if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close(true);}else if(e.key==='Tab')close(false);else if(['ArrowDown','ArrowUp','Home','End'].includes(e.key)){e.preventDefault();const n=e.key==='Home'?0:e.key==='End'?items.length-1:e.key==='ArrowDown'?Math.min(i+1,items.length-1):Math.max(i-1,0);items[n]?.focus();}};
+  root.addEventListener('keydown',e=>{if(e.key==='Escape'&&opened){e.preventDefault();e.stopPropagation();close(true);}});
+  const outside=e=>{if(!root.contains(e.target))close(false);};document.addEventListener('pointerdown',outside);select.addEventListener('change',refresh);
+  refresh();return {refresh,close:()=>close(false),destroy:()=>{document.removeEventListener('pointerdown',outside);select.removeEventListener('change',refresh);}};
+}
 const HANA_BASE_SESSION_KEY=location.pathname.endsWith('/hana-base-selftest.html')?'hana-base-selftest-session-v1':'hana-base-pending-session-v1'; // Opaque handle only, never rows or credentials.
 async function hanaBaseOpen(options={}){
   if(document.querySelector('.hana-base-dialog'))return;
@@ -34,18 +64,20 @@ async function hanaBaseOpen(options={}){
   const d=document.createElement('dialog');d.className='hana-alias-dialog hana-base-dialog';
   d.innerHTML=`<h3>同步多维表格</h3><div class="hb-tabs" role="tablist" aria-label="同步功能"><button role="tab" aria-selected="true" data-tab-sync class="active">同步数据</button><button role="tab" aria-selected="false" data-tab-history>同步历史</button></div><section data-sync-panel role="tabpanel"><p>同步当前SAP查询返回的全部行、勾选显示的字段。按显示别名或原字段名精确匹配；缺字段先新增。每次追加记录，不覆盖、不删除旧记录。</p>
     <label class="hb-field">应用凭证<select data-credential aria-label="同步应用凭证"><option value="">正在读取凭证…</option></select></label>
-    <div class="hb-buttons"><button class="btn btn-light" data-auth hidden>设置用户授权</button><button class="btn btn-light" data-load disabled>读取可见多维表格</button></div>
+    <div class="hb-buttons"><button class="btn btn-light" data-auth hidden>设置用户授权</button></div>
     <p data-identity>选择凭证后自动复用凭证管理的用户授权，后台续期，无需重复授权。</p>
-    <label class="hb-field">多维表格<select data-base aria-label="目标多维表格" disabled><option value="">先选择凭证并完成用户授权</option></select></label>
-    <div class="hb-buttons"><input data-link placeholder="可补充已有多维表格链接" aria-label="补充多维表格链接"><button class="btn btn-light" data-add>验证链接</button></div>
+    <div class="hb-field"><span>多维表格</span><div class="hb-base-control"><select data-base aria-label="目标多维表格" disabled><option value="">先选择凭证并完成用户授权</option></select></div></div>
     <label class="hb-field">数据表<select data-table aria-label="目标数据表" disabled><option value="">先选择多维表格</option></select></label>
-    <p data-inventory></p><div data-preview class="hb-preview"></div><p data-status role="status" aria-live="polite"></p>
+    <p data-inventory hidden></p><div data-preview class="hb-preview"></div><p data-status role="status" aria-live="polite" hidden></p>
     <div class="hana-alias-actions"><button class="btn btn-light" data-close>关闭</button><button class="btn btn-light" data-preview-button>同步前预览</button><button class="btn btn-primary" data-start disabled>开始同步</button><button class="btn btn-light" data-stop hidden>停止后续批次</button></div></section><section data-history-panel role="tabpanel" hidden><div class="hb-buttons"><button class="btn btn-light" data-history-refresh>刷新历史</button><span data-history-count></span></div><p data-history-status role="status" aria-live="polite"></p><div data-history-list></div><button class="btn btn-light" data-history-more hidden>加载更多历史</button><div data-history-detail></div><div class="hana-alias-actions"><button class="btn btn-light" data-history-close>关闭</button></div></section>`;
   d.querySelectorAll('button').forEach(b=>b.type='button');
   document.querySelector(isMail?'.ml-collect':'#tool-panel-hana').append(d);d.showModal();
   if(isMail)d.querySelector('[data-sync-panel]>p').textContent='同步当前邮件归集页签的全部结果，不仅是当前显示的一页。已授权凭证直接复用；未授权先完成一次用户授权。按字段名匹配并转换，缺字段先新增，每次追加，不覆盖或删除。';
-  const el=s=>d.querySelector('[data-'+s+']');let auth=null,plan=null,snapshot=null,signature='',seq=0,running=false,stop=false,closed=false,authTimer=null;
-  const text=(s,msg)=>{el(s).textContent=msg;};
+  const el=s=>d.querySelector('[data-'+s+']');let auth=null,plan=null,snapshot=null,signature='',seq=0,running=false,stop=false,closed=false,authTimer=null,needsConsent=false;
+  const missingConsent=error=>{if(!/99991679/.test(error?.message||''))return false;needsConsent=true;el('auth').hidden=false;el('auth').textContent='补充用户授权';text('identity','已有用户授权尚未包含本次接口需要的权限。应用权限已开通时，只需补充用户授权；不会退出或撤销已有授权。');return true;};
+  const text=(s,msg)=>{const node=el(s);node.textContent=msg;if(s==='inventory'||s==='status')node.hidden=!String(msg||'').trim();};
+  const picker=hanaBasePicker(el('base'));let baseLoading=false;
+  const placeholder=message=>{el('base').innerHTML='<option value="">'+escapeHtml(message)+'</option>';el('base').disabled=true;picker.refresh();};
   let historySeq=0,historyOffset=0,historyBusy=false;
   const stateLabel={preview:'待开始（仅预览）',in_progress:'同步中',completed:'已完成',paused:'已停止后续批次',partial_failed:'部分成功/失败',failed:'失败',unknown:'结果待核对',ended:'已核对结束'};
   const time=sec=>sec?new Date(sec*1000).toLocaleString('zh-CN',{hour12:false}):'—';
@@ -64,66 +96,66 @@ async function hanaBaseOpen(options={}){
     }catch(e){text('history-status',e.message);}finally{historyBusy=false;el('history-more').disabled=false;el('history-refresh').disabled=false;}
   };
   el('tab-sync').onclick=()=>{el('sync-panel').hidden=false;el('history-panel').hidden=true;el('tab-sync').classList.add('active');el('tab-history').classList.remove('active');el('tab-sync').setAttribute('aria-selected','true');el('tab-history').setAttribute('aria-selected','false');};
-  el('tab-history').onclick=async()=>{el('sync-panel').hidden=true;el('history-panel').hidden=false;el('tab-history').classList.add('active');el('tab-sync').classList.remove('active');el('tab-history').setAttribute('aria-selected','true');el('tab-sync').setAttribute('aria-selected','false');await loadHistory(true);};
+  el('tab-history').onclick=async()=>{picker.close();el('sync-panel').hidden=true;el('history-panel').hidden=false;el('tab-history').classList.add('active');el('tab-sync').classList.remove('active');el('tab-history').setAttribute('aria-selected','true');el('tab-sync').setAttribute('aria-selected','false');await loadHistory(true);};
   el('history-refresh').onclick=()=>loadHistory(true);el('history-more').onclick=()=>loadHistory(false);el('history-close').onclick=()=>{if(!running)d.close();};
   const clear=()=>{plan=null;snapshot=null;signature='';el('start').disabled=true;el('preview').replaceChildren();};
-  const lock=on=>{running=on;if(on)el('stop').disabled=false;for(const name of ['credential','auth','load','base','link','add','table','preview-button','close'])el(name).disabled=on;el('history-close').disabled=on;el('start').disabled=on||!plan?.ready;el('stop').hidden=!on;};
-  const renderBases=items=>{const selected=el('base').value;el('base').innerHTML='<option value="">请选择多维表格</option>'+items.map(v=>`<option value="${escapeHtml(v.token)}">${escapeHtml(v.name+' · '+v.path)}</option>`).join('');el('base').value=selected;el('base').disabled=!auth;};
+  const lock=on=>{running=on;if(on){el('stop').disabled=false;picker.close();}for(const name of ['credential','auth','base','table','preview-button','close'])el(name).disabled=on;el('base').disabled=on||!auth||baseLoading||!bases.size;picker.refresh();el('history-close').disabled=on;el('start').disabled=on||!plan?.ready;el('stop').hidden=!on;};
+  const renderBases=items=>{const selected=el('base').value;el('base').innerHTML='<option value="">'+(baseLoading?'正在加载多维表格…':items.length?'请选择多维表格':'暂无可选多维表格')+'</option>'+items.map(v=>`<option value="${escapeHtml(v.token)}" data-name="${escapeHtml(v.name)}" data-path="${escapeHtml(v.path||'')}">${escapeHtml(v.name+(v.path?' · '+v.path:''))}</option>`).join('');el('base').value=selected;el('base').disabled=running||!auth||baseLoading||!items.length;picker.refresh();};
   const authBody=()=>{if(!auth)throw Error('请先完成所选凭证的用户授权');return {...auth};};
   const loadTables=async token=>{
-    clear();const revision=++seq;el('table').disabled=true;el('table').innerHTML='<option value="">读取数据表…</option>';text('status','正在读取目标数据表…');
+    clear();baseLoading=false;const revision=++seq;el('table').disabled=true;el('table').innerHTML='<option value="">读取数据表…</option>';text('status','正在读取目标数据表…');
     try{const data=await request('tables',{...authBody(),base:token});if(revision!==seq||closed)return;
-      el('table').innerHTML='<option value="">请选择数据表</option>'+data.items.map(v=>`<option value="${escapeHtml(v.table_id)}">${escapeHtml(v.name)}</option>`).join('');el('table').disabled=false;text('status',data.items.length?'请选择要追加记录的数据表':'这个多维表格没有可选数据表');
-    }catch(e){if(revision===seq)text('status',e.message);}
+      el('table').innerHTML='<option value="">请选择数据表</option>'+data.items.map(v=>`<option value="${escapeHtml(v.table_id)}">${escapeHtml(v.name)}</option>`).join('');el('table').disabled=false;text('status',data.items.length?'':'这个多维表格没有可选数据表');
+    }catch(e){if(revision===seq&&!closed){missingConsent(e);text('status',e.message);}}
   };
   let bases=new Map();
   const discover=async()=>{
-    clear();const revision=++seq;const a=authBody();el('load').disabled=true;const errors=[],queue=[{kind:'search',path:'可见搜索'},{kind:'drive',path:'我的云空间'},{kind:'spaces',path:'知识空间'},{kind:'wiki',token:'my_library',path:'我的文档库'}],seen=new Set();bases=new Map();renderBases([]);let pages=0;
+    clear();const revision=++seq;el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';text('status','正在自动加载多维表格…');const a=authBody();needsConsent=false;baseLoading=true;picker.close();const errors=[],queue=[{kind:'drive',path:'用户云盘'}],seen=new Set();bases=new Map();renderBases([]);let pages=0;
     try{while(queue.length&&revision===seq&&!closed){const cursor=queue.shift();const key=JSON.stringify([cursor.kind,cursor.token||'',cursor.parent||'',cursor.page||'']);if(seen.has(key))continue;seen.add(key);
-      text('inventory','读取可见多维表格中 · '+pages+' 页 · '+bases.size+' 个，尚未完整');
+      text('inventory','读取云盘多维表格中 · '+pages+' 页 · '+bases.size+' 个，尚未完整');
       try{const data=await request('discover',{...a,cursor});if(revision!==seq||closed)return;
-        for(const item of data.items||[]){if(item.token&&!bases.has(item.token))bases.set(item.token,item);}queue.push(...(data.children||[]));pages++;renderBases([...bases.values()]);
-      }catch(e){errors.push((cursor.path||cursor.kind)+'：'+e.message);if(e.message.includes('未启用多维表格同步接口'))break;}
+        for(const item of data.items||[]){if(item.token&&!bases.has(item.token))bases.set(item.token,item);}for(const child of data.children||[]){if(child.kind!=='drive'){errors.push('服务返回非云盘目录，未读取，请更新后端');continue;}const childKey=JSON.stringify([child.kind,child.token||'',child.parent||'',child.page||'']);if(seen.has(childKey)||queue.some(c=>JSON.stringify([c.kind,c.token||'',c.parent||'',c.page||''])===childKey))continue;queue.push(child);}pages++;renderBases([...bases.values()]);
+      }catch(e){if(revision!==seq||closed)return;missingConsent(e);errors.push((cursor.path||cursor.kind)+'：'+e.message);if(e.message.includes('未启用多维表格同步接口'))break;}
     }
-    if(revision!==seq||closed)return;text('inventory',(errors.length?'部分读取完成':'可访问目录读取完成')+' · '+bases.size+' 个多维表格。'+(errors.length?'以下范围未完整：'+errors.join('；'):'不代表整个组织的全部表格；独立共享但未被索引的表格可补充链接。'));
-    text('status',bases.size?'请选择多维表格与其中的数据表':'没有读到可见多维表格，请检查用户授权和权限，或补充目标链接');
-      if(isMail&&savedChoice.credential===el('credential').value&&savedChoice.base&&bases.has(savedChoice.base)){el('base').value=savedChoice.base;await loadTables(savedChoice.base);if([...el('table').options].some(o=>o.value===savedChoice.table))el('table').value=savedChoice.table;}if(isMail&&!localPending)await persistChoice();
-    }finally{if(revision===seq&&!closed)el('load').disabled=!auth;}
+    if(revision!==seq||closed)return;baseLoading=false;renderBases([...bases.values()]);if(!needsConsent){el('auth').hidden=true;el('auth').textContent='设置用户授权';}text('inventory',errors.length?'云盘部分读取完成 · '+bases.size+' 个多维表格。以下云盘目录未完整：'+errors.join('；'):'');
+    text('status',needsConsent?'应用权限已开通也需要用户授予新增范围，请点击“补充用户授权”。现有授权自动续期不会增加权限；无需退出已有授权。':bases.size?'':'没有读到云盘多维表格，请检查云盘读取权限和所选用户');
+      if(isMail&&savedChoice.credential===el('credential').value&&savedChoice.base&&bases.has(savedChoice.base)){el('base').value=savedChoice.base;picker.refresh();await loadTables(savedChoice.base);if([...el('table').options].some(o=>o.value===savedChoice.table))el('table').value=savedChoice.table;}if(isMail&&!localPending)await persistChoice();
+    }finally{if(revision===seq&&!closed){baseLoading=false;renderBases([...bases.values()]);}}
   };
   let savedChoice={},localPending='';
   const persistChoice=async()=>{if(!isMail||!cacheKey)return;const value={pending:localPending,credential:el('credential').value,base:el('base').value,table:el('table').value,bases:[...bases.values()],source:sourceName,snapshot:(()=>{try{return snapshotFor()}catch{return savedChoice.snapshot||null}})()};await request('cache',{key:cacheKey,value});};
   const rememberAuth=(c,data)=>{if(typeof credAuth!=='undefined'){credAuth.set(c.id,{name:data.name||'',state:data.state||auth?.state||'',autoRefresh:!!data.auto_refresh,expiresAt:Date.now()+(data.expires_in||0)*1000,uat:''});}if(typeof credNotifyChanged==='function')credNotifyChanged();};
   let authorizing=false;
   el('credential').onchange=async()=>{
-    clearInterval(authTimer);authorizing=false;el('auth').disabled=false;
-    ++seq;clear();auth=null;el('auth').hidden=true;bases.clear();renderBases([]);el('load').disabled=true;el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';text('inventory','');
-    const c=credAll().find(c=>c.id===el('credential').value);if(!c){text('identity','请选择应用凭证');return;}const revision=seq;
+    clearInterval(authTimer);authorizing=false;needsConsent=false;el('auth').textContent='设置用户授权';el('auth').disabled=false;
+    ++seq;clear();auth=null;baseLoading=false;el('auth').hidden=true;bases.clear();placeholder('正在确认凭证授权…');el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';text('inventory','');text('status','');text('identity','正在读取所选凭证的用户授权…');
+    const c=credAll().find(c=>c.id===el('credential').value);if(!c){placeholder('请选择应用凭证');text('identity','请选择应用凭证');return;}const revision=seq;
     try{const r=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(c.appId));if(revision!==seq||closed)return;
       if(!r.success)throw Error(r.message||'暂时无法读取后台授权，请稍后重试，不需要重复授权');
-      if(r.data?.status==='ok'&&r.data?.state){auth={credential:c.id,state:r.data.state};rememberAuth(c,r.data);text('identity','用户：'+(r.data.name||'已授权')+' · 已复用后台授权'+(r.data.auto_refresh?' · 自动续期':'')+'，无需重复授权。');el('load').disabled=false;await discover();}
-      else {el('auth').hidden=false;text('identity','凭证管理中尚未设置用户授权；请先设置一次，之后自动复用并续期。');}
-    }catch(e){text('status',e.message);}
+      if(r.data?.status==='ok'&&r.data?.state){auth={credential:c.id,state:r.data.state};rememberAuth(c,r.data);text('identity','用户：'+(r.data.name||'已授权')+' · 已复用后台授权'+(r.data.auto_refresh?' · 自动续期':'')+'，无需重复授权。');await discover();}
+      else {placeholder('请先完成用户授权');el('auth').hidden=false;text('identity','凭证管理中尚未设置用户授权；请先设置一次，之后自动复用并续期。');}
+    }catch(e){if(revision!==seq||closed)return;placeholder('加载失败，请重新选择凭证');text('status',e.message);}
   };
   el('auth').onclick=async()=>{
     if(authorizing)return;
-    const c=credAll().find(c=>c.id===el('credential').value);if(!c)return text('status','请先选择凭证');if(auth)return text('status','已复用后台用户授权，无需再次授权');
+    const c=credAll().find(c=>c.id===el('credential').value);if(!c)return text('status','请先选择凭证');if(auth&&!needsConsent)return text('status','已复用后台用户授权，无需再次授权');
     const popup=window.open('about:blank','_blank');if(!popup)return text('status','浏览器阻止了授权窗口，请允许弹窗后再点击');
+    const priorAuth=auth, supplement=needsConsent;
     authorizing=true;el('auth').disabled=true;
-    clearInterval(authTimer);++seq;clear();auth=null;el('load').disabled=true;const revision=seq;
-    try{const prior=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(c.appId));if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!prior.success)throw Error(prior.message||'授权状态暂不可读取，请稍后重试');if(prior.data?.status==='ok'&&prior.data.state){popup.close();auth={credential:c.id,state:prior.data.state};rememberAuth(c,prior.data);el('auth').hidden=true;authorizing=false;el('auth').disabled=false;await discover();return;}
-      const r=await apiPost('/api/auth/oauth/start',{app_id:c.appId,cred_id:c.id,scopes:['offline_access','search:docs:read','drive:drive.metadata:readonly','wiki:wiki:readonly','bitable:app']});if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!r.success)throw Error(r.message||'授权无法发起');
-      popup.location.href=typeof credNormalizeAuthorizationUrl==='function'?credNormalizeAuthorizationUrl(r.data.url):r.data.url;text('identity','请在新窗口登录并授权。提示20027时，需先在该应用后台开通offline_access及请求的业务权限并发布生效，刷新不能解决。');let ticks=0,inflight=false;
+    clearInterval(authTimer);++seq;clear();placeholder('等待用户授权…');const revision=seq;
+    try{const prior=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(c.appId));if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!prior.success)throw Error(prior.message||'授权状态暂不可读取，请稍后重试');if(!supplement&&prior.data?.status==='ok'&&prior.data.state){popup.close();auth={credential:c.id,state:prior.data.state};rememberAuth(c,prior.data);el('auth').hidden=true;authorizing=false;el('auth').disabled=false;await discover();return;}
+      const r=await apiPost('/api/auth/oauth/start',{app_id:c.appId,cred_id:c.id,scopes:['offline_access','drive:drive:readonly','bitable:app']});if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!r.success)throw Error(r.message||'授权无法发起');
+      popup.location.href=typeof credNormalizeAuthorizationUrl==='function'?credNormalizeAuthorizationUrl(r.data.url):r.data.url;text('identity',supplement?'请在新窗口补充用户授权，将已开通的云盘读取权限授予当前账号；无需退出原授权。':'请在新窗口登录并授权。提示20027时，请检查所选应用的请求权限是否已开通并发布。');let ticks=0,inflight=false;
       authTimer=setInterval(async()=>{if(inflight)return;if(++ticks>600||revision!==seq||closed){clearInterval(authTimer);authorizing=false;el('auth').disabled=false;if(ticks>600)text('status','授权等待超时，尚未完成。已有授权不会被撤销；请检查权限配置后重试。');return;}inflight=true;
         try{const result=await apiGet('/api/auth/oauth/result?state='+encodeURIComponent(r.data.state));if(revision!==seq||closed)return;
-          if(result.success&&result.data?.status==='ok'){clearInterval(authTimer);el('auth').hidden=true;auth={credential:c.id,state:r.data.state};rememberAuth(c,{...result.data,state:r.data.state});authorizing=false;el('auth').disabled=false;text('identity','用户：'+(result.data.name||'已授权')+' · 已保存至凭证管理，后续自动复用');el('load').disabled=false;await discover();}
+          if(result.success&&result.data?.status==='ok'){clearInterval(authTimer);needsConsent=false;el('auth').textContent='设置用户授权';el('auth').hidden=true;auth={credential:c.id,state:r.data.state};rememberAuth(c,{...result.data,state:r.data.state});authorizing=false;el('auth').disabled=false;text('identity','用户：'+(result.data.name||'已授权')+' · 已保存至凭证管理，后续自动复用');await discover();}
           else if(result.data?.status==='none'){clearInterval(authTimer);authorizing=false;el('auth').disabled=false;text('status','授权未完成或已过期，请重新授权');}
         }catch(e){clearInterval(authTimer);authorizing=false;el('auth').disabled=false;text('status',e.message);}finally{inflight=false;}
       },1800);
-    }catch(e){popup.close();authorizing=false;el('auth').disabled=false;text('status',e.message);}
+    }catch(e){popup.close();if(revision!==seq||closed)return;auth=priorAuth;authorizing=false;el('auth').disabled=false;renderBases([...bases.values()]);text('status',e.message+'。原有用户授权未撤销。');}
   };
-  el('load').onclick=()=>discover().catch(e=>text('status',e.message));
-  el('base').onchange=()=>{if(el('base').value)loadTables(el('base').value);else{++seq;clear();el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';}};
-  el('table').onchange=async()=>{++seq;clear();try{await persistChoice();if(isMail&&el('table').value)await el('preview-button').onclick();}catch(e){text('status',e.message);}};  el('add').onclick=async()=>{try{const token=hanaBaseToken(el('link').value);const data=await request('tables',{...authBody(),base:token});bases.set(token,{token,name:data.app?.name||'已验证多维表格',path:'补充链接'});renderBases([...bases.values()]);el('base').value=token;await loadTables(token);}catch(e){text('status',e.message);}};
+  el('base').onchange=()=>{picker.refresh();if(el('base').value)loadTables(el('base').value);else{++seq;clear();el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';}};
+  el('table').onchange=async()=>{++seq;clear();try{await persistChoice();if(isMail&&el('table').value)await el('preview-button').onclick();}catch(e){text('status',e.message);}};
   const body=()=>({...authBody(),base:el('base').value,table:el('table').value,context:{credential_name:credAll().find(c=>c.id===el('credential').value)?.name||'',base_name:bases.get(el('base').value)?.name||'',table_name:el('table').selectedOptions[0]?.textContent||'',source:isMail?sourceName:(HANA_RESULT_TABLE||'SQL查询')}});
   const paintPlan=p=>{const type={1:'文本',2:'数字',3:'单选',4:'多选',5:'日期',7:'复选框',13:'电话',15:'超链接'};
     el('preview').innerHTML=`<p>本次 ${p.row_count} 行 · ${p.new_fields||0} 个缺少字段 · 追加写入</p><div class="hb-map-wrap"><table class="hana-grid"><thead><tr><th>源字段</th><th>目标字段</th><th>格式</th><th>操作</th></tr></thead><tbody>${(p.mappings||[]).map(m=>`<tr><td>${escapeHtml(m.source+' / '+m.label)}</td><td>${escapeHtml(m.target)}</td><td>${escapeHtml(type[m.type]||'不支持 '+m.type)}</td><td>${m.action==='create'?'新增字段':'匹配已有'}</td></tr>`).join('')}</tbody></table></div>`;
@@ -134,7 +166,7 @@ async function hanaBaseOpen(options={}){
     try{clear();snapshot=snapshotFor();if(!el('base').value||!el('table').value)throw Error('请选择多维表格与数据表');const target=body(),revision=++seq;signature=JSON.stringify(snapshot);el('preview-button').disabled=true;text('status','只读匹配字段并转换数据，不写入目标表…');
       const p=await request('preview',{...target,...snapshot});if(revision!==seq||closed)return;plan=p;paintPlan(p);el('start').disabled=!p.ready;
       text('status',p.ready?'预览通过。点击开始同步，将先新增缺少字段，然后追加记录。再次同步会产生重复记录。':'存在转换或字段冲突，未创建字段、未写记录；请调整字段或数据后重新预览');
-    }catch(e){text('status',e.message);}finally{if(!closed)el('preview-button').disabled=false;}
+    }catch(e){missingConsent(e);text('status',e.message);}finally{if(!closed)el('preview-button').disabled=false;}
   };
   async function executeSession(id,offset){
     lock(true);stop=false;try{
@@ -156,7 +188,7 @@ async function hanaBaseOpen(options={}){
   };
   el('stop').onclick=()=>{stop=true;el('stop').disabled=true;};
   el('close').onclick=()=>d.close();d.addEventListener('cancel',e=>{if(running)e.preventDefault();});
-  d.addEventListener('close',()=>{closed=true;++seq;clearInterval(authTimer);d.remove();},{once:true});
+  d.addEventListener('close',()=>{closed=true;++seq;clearInterval(authTimer);picker.destroy();d.remove();},{once:true});
   try{const synced=await credSync();if(synced===false)throw Error('无法读取凭证管理，未使用旧缓存冒充最新凭证');const cs=credAll().filter(c=>(c.kind||'app')==='app'&&c.hasSecret);el('credential').innerHTML='<option value="">请选择已保存的应用凭证</option>'+cs.map(c=>`<option value="${escapeHtml(c.id)}">${escapeHtml(c.name||c.appId)}</option>`).join('');if(!cs.length)text('status','凭证管理中没有已保存密钥的自建应用，请先添加凭证。');}
   catch(e){text('status','凭证读取失败：'+e.message);}
   if(isMail&&cacheKey){try{const cached=await request('cache',{key:cacheKey});savedChoice=cached.value||{};localPending=savedChoice.pending||'';if(savedChoice.credential&&[...el('credential').options].some(o=>o.value===savedChoice.credential)){el('credential').value=savedChoice.credential;await el('credential').onchange();}}catch(e){text('status','本地缓存读取失败：'+e.message);}}

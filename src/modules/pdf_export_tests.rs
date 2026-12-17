@@ -61,4 +61,8 @@ fn dropping_original_annotation_on_rotated_page_does_not_duplicate() {
     let out=Document::load_mem(&build_annotated_bytes("test",&raw,&[],&["1|Text|40.0,50.0,60.0,70.0".into()]).unwrap()).unwrap();assert!(out.get_dictionary(out.get_pages()[&1]).unwrap().get(b"Annots").unwrap().as_array().unwrap().is_empty());
 }
 #[test]
+fn empty_annotations_and_already_applied_deletions_are_exportable(){let raw=fixture(270,true);assert_eq!(build_annotated_bytes("empty",&raw,&[],&[]).unwrap(),raw);assert_eq!(build_annotated_bytes("empty",&raw,&[],&["1|Text|40.0,50.0,60.0,70.0".into()]).unwrap(),raw);}
+#[test]
+fn delete_all_native_annotations_keeps_page_content(){let mut d=Document::load_mem(&fixture(270,true)).unwrap();let p=d.get_pages()[&1];let annotations=[d.add_object(dictionary!{"Type"=>"Annot","Subtype"=>"Text","Rect"=>pdf_nums(&[40.0,50.0,60.0,70.0])}),d.add_object(dictionary!{"Type"=>"Annot","Subtype"=>"Highlight","Rect"=>pdf_nums(&[80.0,90.0,120.0,130.0])})];d.get_dictionary_mut(p).unwrap().set("Annots",annotations.map(Object::Reference).to_vec());let content=d.get_page_content(p);let mut raw=vec![];d.save_to(&mut raw).unwrap();let result=build_annotated_bytes("all-deleted",&raw,&[],&["1|Text|40.0,50.0,60.0,70.0".into(),"1|Highlight|80.0,90.0,120.0,130.0".into()]).unwrap();let out=Document::load_mem(&result).unwrap();let p=out.get_pages()[&1];assert!(out.get_dictionary(p).unwrap().get(b"Annots").unwrap().as_array().unwrap().is_empty());assert_eq!(out.get_page_content(p),content);assert_eq!(page_rotate(&out,p),270);}
+#[test]
 fn invalid_rotation_reports_error_not_shifted_output() {assert!(build_annotated_bytes("test",&fixture(45,false),&[sample()],&[]).unwrap_err().contains("旋转角度"));}
