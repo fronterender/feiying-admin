@@ -60,8 +60,13 @@ fn remote_address(raw:&str) -> Result<reqwest::Url,String> {
     }
     Ok(url)
 }
+fn login_destination(url:&reqwest::Url)->bool{
+    let host=url.host_str().unwrap_or("");let path=url.path().to_ascii_lowercase();
+    (host=="accounts.feishu.cn"||host=="accounts.larksuite.com")&&(path.contains("/login")||path.contains("/signin"))
+}
 async fn fetch_pdf(raw:&str) -> Result<(String,Vec<u8>),String> {
     let mut url=remote_address(raw)?;
+    if login_destination(&url){return Err("PDF地址指向登录页，请在妙搭提供可直接下载的授权链接；本机后端不能共享浏览器登录态".into());}
     for hop in 0..=5 {
         let host=url.host_str().ok_or("PDF 地址缺少主机名")?.to_string();
         let port=url.port_or_known_default().unwrap();
@@ -77,6 +82,7 @@ async fn fetch_pdf(raw:&str) -> Result<(String,Vec<u8>),String> {
             if hop==5 {return Err("在线 PDF 重定向次数过多".into());}
             let target=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or("PDF 重定向缺少目标地址")?;
             url=remote_address(url.join(target).map_err(|_|"PDF 重定向地址无效")?.as_str())?;
+            if login_destination(&url){return Err("PDF源地址重定向到飞书登录页，并非PDF下载响应。请在妙搭获取带有效下载授权的文件直链，本机后端不共享浏览器登录态".into());}
             continue;
         }
         if !response.status().is_success(){return Err(format!("在线 PDF 返回 HTTP {}，未导入",response.status().as_u16()));}
@@ -98,7 +104,8 @@ async fn fetch_pdf(raw:&str) -> Result<(String,Vec<u8>),String> {
     }
     Err("在线 PDF 下载未完成".into())
 }
-pub async fn import_url(State(_state):State<AppState>,Json(input):Json<RemoteInput>) -> Json<ApiResponse<Value>> {
+pub async fn import_url(State(_state):State<AppState>,input:Result<Json<RemoteInput>,axum::extract::rejection::JsonRejection>) -> Json<ApiResponse<Value>> {
+    let input=match input{Ok(Json(v))=>v,Err(_)=>return ApiResponse::fail("PDF导入参数必须是JSON并包含有效url，外部id无需提供")};
     // id/ID fields are intentionally unknown/ignored, never validated or used.
     if let Err(e)=remote_address(&input.url){return ApiResponse::fail(e);}
     let key=source_key(&input.url);
@@ -132,8 +139,8 @@ mod tests {
         assert!(name.ends_with(".pdf"));
         assert!(!lopdf::Document::load_mem(&bytes).unwrap().get_pages().is_empty());
     }
-    #[test]
-    fn rejects_nonpublic_destinations_without_network() {
+    #[test]fn identifies_login_redirects_without_fetching_them(){assert!(login_destination(&reqwest::Url::parse("https://accounts.feishu.cn/accounts/page/login?redirect_uri=ignored").unwrap()));assert!(!login_destination(&reqwest::Url::parse("https://example.com/login.pdf").unwrap()));assert!(!login_destination(&reqwest::Url::parse("https://example.com/contract.pdf").unwrap()));}
+    #[test]fn rejects_nonpublic_destinations_without_network() {
         for address in ["file:///tmp/test.pdf","http://127.0.0.1/x","http://10.0.0.1/x","http://[::1]/x","http://localhost/x","https://user:pwd@example.com/x","http://example.com:8899/x","http://169.254.169.254/x"]{assert!(remote_address(address).is_err(),"{address}");}
         assert!(remote_address("https://example.com/sample.pdf?token=a%2Fb%25").is_ok());
         assert!(!public_ip(IpAddr::V4(std::net::Ipv4Addr::new(192,168,1,1))));

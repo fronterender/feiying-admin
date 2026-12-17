@@ -668,7 +668,9 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
 fn inventory_metadata(mail:&mail_parser::Message<'_>)->Value{
     let cc=mail.cc().map(|list|list.mailboxes().map(|a|mp_mailbox(&a)).collect::<Vec<_>>().join("，")).unwrap_or_default();
     let cc_addresses:Vec<String>=mail.cc().map(|list|list.mailboxes().filter_map(|a|a.address().map(str::to_string)).collect()).unwrap_or_default();
-    json!({"business_scan_version":1,"subject":mail.subject().unwrap_or(""),"cc":cc,"cc_addresses":cc_addresses,"body_text":(0..mail.text_body().len()).filter_map(|i|mail.body_text(i)).map(|s|s.into_owned()).collect::<Vec<_>>()})
+    let to=mail.to().map(|list|list.mailboxes().map(|a|mp_mailbox(&a)).collect::<Vec<_>>().join("，")).unwrap_or_default();
+    let to_addresses:Vec<String>=mail.to().map(|list|list.mailboxes().filter_map(|a|a.address().map(str::to_string)).collect()).unwrap_or_default();
+    json!({"business_scan_version":1,"subject":mail.subject().unwrap_or(""),"to":to,"to_addresses":to_addresses,"cc":cc,"cc_addresses":cc_addresses,"body_text":(0..mail.text_body().len()).filter_map(|i|mail.body_text(i)).map(|s|s.into_owned()).collect::<Vec<_>>()})
 }
 fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:bool)->Result<Value,String>{
     let mut session=imap_session(acc,&acc.password)?;
@@ -762,9 +764,9 @@ mod attachment_tests {
     use super::*;
     #[test]
     fn business_inventory_keeps_actual_cc_and_all_text_bodies(){
-        let raw="Subject: business\r\nCc: Amy <AMYLIANG@tencent.com>, Other <other@example.invalid>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n送货人：张甲\r\nIDC：测试机房";
+        let raw="Subject: business\r\nTo: Receiver <to@example.invalid>\r\nCc: Amy <AMYLIANG@tencent.com>, Other <other@example.invalid>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n送货人：张甲\r\nIDC：测试机房";
         let mail=mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();let out=inventory_metadata(&mail);
-        assert_eq!(out["business_scan_version"],1);assert_eq!(out["cc_addresses"][0],"AMYLIANG@tencent.com");assert_eq!(out["cc_addresses"].as_array().unwrap().len(),2);assert!(out["body_text"][0].as_str().unwrap().contains("送货人"));
+        assert_eq!(out["to_addresses"][0],"to@example.invalid");assert!(out["to"].as_str().unwrap().contains("Receiver"));assert_eq!(out["business_scan_version"],1);assert_eq!(out["cc_addresses"][0],"AMYLIANG@tencent.com");assert_eq!(out["cc_addresses"].as_array().unwrap().len(),2);assert!(out["body_text"][0].as_str().unwrap().contains("送货人"));
         let none=mail_parser::MessageParser::new().parse(b"Subject: plain\r\n\r\nno cc").unwrap();assert!(inventory_metadata(&none)["cc_addresses"].as_array().unwrap().is_empty());
         let grouped=mail_parser::MessageParser::new().parse(b"Cc: team: Amy <amyliang@tencent.com>, other@example.invalid;\r\n\r\nbody").unwrap();let info=inventory_metadata(&grouped);assert_eq!(info["cc_addresses"].as_array().unwrap().len(),2);assert!(info["cc"].as_str().unwrap().contains("amyliang@tencent.com"));
     }

@@ -225,6 +225,25 @@ async function pdAfterLoad() {
   if(selected)return pdOpenProject(selected.id);
   pdBlankDocument();
 }
+async function pdImportResponse(response){
+  const raw=await response.text();let result;
+  try{result=JSON.parse(raw);}catch{
+    if(response.status===422&&/Failed to deserialize[\s\S]*missing field [`'"]id[`'"]/.test(raw))return {legacyIdRequired:true};
+    if(response.status===401||response.status===403)throw Error('PDF导入接口拒绝访问（HTTP '+response.status+'）');
+    if(response.status===404||response.status===405)throw Error('当前运行服务不支持在线PDF导入，请手动运行新版后端');
+    if(response.status===422)throw Error('PDF导入请求未通过参数校验（HTTP 422），请更新前后端，不是PDF内容错误');
+    throw Error('PDF导入接口返回了非JSON响应（HTTP '+response.status+'），导入结果未确认，请核对服务；未自动重复导入');
+  }
+  if(!result||typeof result!=='object'||typeof result.success!=='boolean')throw Error('PDF导入响应结构不完整，结果未确认；未自动重复导入');
+  if(!response.ok||!result.success)throw Error(result.message||'PDF导入失败（HTTP '+response.status+'）');
+  return result;
+}
+async function pdRemoteInternalId(source){
+  // Compatible with the new backend source ID. Never use external id/ID.
+  if(!globalThis.crypto?.subtle)throw Error('旧后端需要内部来源标识，请手动运行新版后端');
+  const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(source));
+  return 'url-'+Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('').slice(0,60);
+}
 async function pdLoadRemotePdf() {
   if(PDFV.remoteLoading)return;
   const source=PDFV.remoteUrl,seq=PDFV.openSeq;
@@ -235,10 +254,18 @@ async function pdLoadRemotePdf() {
   PDFV.remoteLoading=true;
   const empty=document.getElementById('pd-empty');if(empty)empty.innerHTML='<b>正在加载在线 PDF…</b><div class="sub">文件加载完成后自动显示，不会跳转页面。</div>';
   try {
-    const response=await fetch(API_BASE+'/api/modules/pdf/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:source}),cache:'no-store'});
-    const result=await response.json();
+    let response=await fetch(API_BASE+'/api/modules/pdf/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:source}),cache:'no-store'});
+    let result=await pdImportResponse(response);
     if(seq!==PDFV.openSeq||source!==PDFV.remoteUrl||!document.getElementById('pd-work'))return;
-    if(!response.ok||!result.success)throw Error(/missing field.*id|有效的 id 参数/i.test(result.message||'')?'当前后端仍要求外部ID，请手动运行新版程序后重试':result.message||'在线 PDF 加载失败');
+    if(result.legacyIdRequired){
+      // 422 deserialize failure proves the first request never entered the write handler.
+      const internalId=await pdRemoteInternalId(source);
+      if(seq!==PDFV.openSeq||source!==PDFV.remoteUrl)return;
+      response=await fetch(API_BASE+'/api/modules/pdf/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:internalId,url:source}),cache:'no-store'});
+      result=await pdImportResponse(response);
+      if(seq!==PDFV.openSeq||source!==PDFV.remoteUrl)return;
+      if(result.legacyIdRequired)throw Error('旧后端参数不兼容，请手动运行新版后端');
+    }
     const id=result.data?.id;if(typeof id!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(id))throw Error('未收到系统生成的文档标识，未打开其他文档');
     PDFV.requestedId=id;
     await pdLoadFiles();

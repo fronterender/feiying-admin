@@ -936,6 +936,8 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect-status.warn, .ml-collect-issues { color: #9a4418; }
 .ml-collect-tabs { display: flex; flex-wrap: wrap; flex: none; gap: 8px; }
 .ml-collect-tabs [aria-selected="true"] { background: var(--primary-weak); color: var(--primary); border-color: var(--primary); }
+.ml-lingyun-tabs[hidden] { display:none; }
+.ml-lingyun-tabs { border-bottom:1px solid var(--line); padding-bottom:8px; }
 .ml-collect-grid { flex: 1; min-height: 80px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
 .ml-collect-grid table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; text-align: left; font-size: 12px; }
 .ml-collect-grid :is(th, td) { min-width: 104px; max-width: 280px; padding: 8px 10px; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; }
@@ -946,6 +948,10 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-lingyun-table thead tr:first-child th { text-align:center; background:#fff; color:#3859ac; }
 .ml-lingyun-table thead tr:nth-child(2) th { top:35px; }
 .ml-lingyun-table :is(th,td):nth-child(3) { border-right:2px solid #bdcaf1; }
+.ml-lingyun-mail-table thead th { text-align:left!important; background:#f6f8fc!important; }
+.ml-lingyun-mail-table :is(th,td):nth-child(3) { border-right:1px solid var(--line); }
+.ml-lingyun-mail-table .ml-lingyun-group th { position:static; background:#edf3ff; color:#3859ac; font-weight:600; }
+.ml-lingyun-mail-table td:nth-child(3) { min-width:240px; }
 .ml-collect-empty { text-align: center; padding: 32px 12px; color: var(--muted); }
 .ml-collect-pager { justify-content: center; color: var(--sub); }
 .ml-collect-pager[hidden] { display: none; }
