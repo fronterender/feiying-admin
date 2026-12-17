@@ -557,6 +557,7 @@ pub async fn get_annots(
 /// 存批注：整份覆盖写。前端每次增删改后调一次，数据量小、逻辑最简单。
 pub async fn put_annots(
     Path(id): Path<String>,
+    Query(params):Query<HashMap<String,String>>,
     body: Bytes,
 ) -> Json<ApiResponse<Value>> {
     if !id_ok(&id) {
@@ -569,6 +570,7 @@ pub async fn put_annots(
     // 还没保存过版本时（current = 0），批注写在 v1 位，保存成 v1 时原地保留
     let unsaved = d.current == 0 && d.pending.is_some();
     let v = if d.current == 0 { 1 } else { d.current };
+    if let Some(expected)=params.get("v"){if expected.parse::<u32>().ok()!=Some(v){return ApiResponse::fail("文档版本已改变，未将批注写入其他版本");}}
     let file_ok = if unsaved {
         pending_path(&id).exists()
     } else {

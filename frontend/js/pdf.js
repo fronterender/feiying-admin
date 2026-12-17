@@ -1,6 +1,6 @@
 /* =========================================================
    PDF 批注 —— 仿 WPS「批注」模式
-   pdf.js 渲染页面 + 透明文本层，划词即高亮，右侧虚线引到批注卡。
+   pdf.js 渲染页面 + 透明文本层，区域框选确认后标记，右侧虚线引到批注卡。
    批注坐标存归一化比例（0~1），所以缩放后仍然对得上。
    ========================================================= */
 
@@ -85,9 +85,9 @@ function renderPdf() {
         <button class="pd-tool" onclick="pdZoom(1)">+</button>
       </div>
       <div class="pd-gap"></div>
-      <button class="pd-tool on" id="pd-t-annot" onclick="pdTool('annot')" title="开启后选中文字即可写批注">
+      <button class="pd-tool on" id="pd-t-annot" onclick="pdTool('annot')" title="拖框选择页面区域，确认后标记并批注">
         <svg viewBox="0 0 24 24"><path d="M20 12.5V19a1.6 1.6 0 0 1-1.6 1.6H5.6A1.6 1.6 0 0 1 4 19V5.6A1.6 1.6 0 0 1 5.6 4h6.9"/><path d="M15.6 4.4l4 4-7 7H8.6v-4l7-7z"/></svg>
-        批注模式
+        区域批注
       </button>
       <button class="pd-tool" id="pd-t-cm" onclick="pdDocxAddComment()" title="选中正文里的文字，给它写一条批注">
         <svg viewBox="0 0 24 24"><path d="M4 5.4h16v11.2H12l-4.4 3.4v-3.4H4z"/><path d="M8.4 9.4h7.2M8.4 12.6h4.6"/></svg>
@@ -195,6 +195,7 @@ function pdBackHome() {
 }
 
 function pdBlankDocument() {
+  pdMarqClear();
   Object.assign(PDFV,{cur:null,doc:null,kind:'pdf',annots:[],fileAnnots:[],pages:{},pending:null,viewVer:null,readonly:false,unsaved:false,ver:0,docxModel:null,docxEdits:{},docxIns:{},docxComments:[],docxCaret:null,activeId:'',diff:[]});
   pdShowWork();pdShowEmpty();
   const doc=document.getElementById('pd-doc');if(doc)doc.innerHTML='';
@@ -380,6 +381,7 @@ function pdShowEmpty() {
 }
 
 async function pdOpenDoc(id, name, fresh, viewVer) {
+  pdMarqClear();
   if(PDFV.requestedId!==null && id!==PDFV.requestedId)return;
   const seq=++PDFV.openSeq;
   // 上一个文档还没落盘的批注先按它自己的 id 写回去，再切换，免得串到新文档上
@@ -1744,13 +1746,15 @@ function pdMergeRects(rects) {
   rects.slice()
     .sort((a, b) => (a.top - b.top) || (a.left - b.left))
     .forEach((r) => {
-      const line = lines.find((l) => Math.abs(l.top - r.top) < Math.max(2.5, r.height * 0.5));
+      // Join neighboring glyphs only; never bridge the gap between columns/cells.
+      const line = lines.find((l) => Math.abs(l.top - r.top) < Math.max(2.5, r.height * 0.5)
+        && r.left <= l.right + Math.max(2, r.height * 0.6) && r.left + r.width >= l.left - 2);
       if (line) {
         line.left = Math.min(line.left, r.left);
-        line.right = Math.max(line.right, r.right);
+        line.right = Math.max(line.right, r.right ?? (r.left+r.width));
         line.height = Math.max(line.height, r.height);
       } else {
-        lines.push({ top: r.top, left: r.left, right: r.right, height: r.height });
+        lines.push({ top: r.top, left: r.left, right: r.right ?? (r.left+r.width), height: r.height });
       }
     });
   return lines.map((l) => ({
@@ -1901,32 +1905,8 @@ function pdDrawAllAnnots() {
 /* ---------------- 划词 → 高亮 / 批注 ---------------- */
 
 function pdOnMouseUp() {
-  if (!PDFV.doc || PDFV.rendering || !PDFV.annotMode) return;
-  const sel = window.getSelection();
-  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
-  const range = sel.getRangeAt(0);
-  if (!range.toString().trim()) return;
-
-  // 选区所在页：取起点最近的 .pd-sheet
-  let node = range.startContainer;
-  if (node.nodeType === 3) node = node.parentNode;
-  const sheet = node && node.closest ? node.closest(".pd-sheet") : null;
-  if (!sheet) return;
-  const pageNo = parseInt(sheet.dataset.page, 10);
-  const pageRect = sheet.getBoundingClientRect();
-  const rects = [...range.getClientRects()]
-    .filter((r) => r.width > 1 && r.height > 1)
-    .filter((r) => r.left >= pageRect.left - 4 && r.right <= pageRect.right + 4
-                && r.top >= pageRect.top - 4 && r.bottom <= pageRect.bottom + 4);
-  if (!rects.length) return;
-
-  // 允许多条草稿并存：草稿不落盘，刷新即消失，没必要互相打断
-
-  const text = range.toString().replace(/\s+/g, " ").trim().slice(0, 300);
-  if (!text) return;
-
-  pdAddAnnot(pageNo, pdNormRects(rects, pageRect), text);
-  sel.removeAllRanges();
+  // PDF annotations are explicit spatial selections. Native DOM ranges can
+  // contain unrelated interleaved columns; the region controller handles marking.
 }
 
 function pdAddAnnot(pageNo, normRects, text) {
@@ -2045,10 +2025,11 @@ function pdOpenCard(id) {
 
 function pdTool(t) {
   if (t !== "annot") return;
+  pdMarqClear();
   PDFV.annotMode = !PDFV.annotMode;
   const an = document.getElementById("pd-t-annot");
   if (an) an.classList.toggle("on", PDFV.annotMode);
-  pdToast(PDFV.annotMode ? "批注模式：选中文字直接写批注" : "已关闭批注，可以自由复制文字");
+  pdToast(PDFV.annotMode ? "区域批注：拖框选择范围，再点击标记并批注" : "已关闭区域批注，可以自由复制文字");
   Object.values(PDFV.pages).forEach((p) => {
     if (p.sheet) p.sheet.classList.toggle("mode-annot", PDFV.annotMode);
   });
@@ -2433,6 +2414,7 @@ function pdGoto(n) {
 }
 
 async function pdRerender() {
+  pdMarqClear();
   if (!PDFV.doc) return;
   PDFV.rendering = true;
   for (let n = 1; n <= PDFV.doc.numPages; n++) {
@@ -2564,26 +2546,30 @@ function pdScheduleSave() {
   PDFV.saveTimer = setTimeout(pdSaveNow, 600);
 }
 
-async function pdSaveNow() {
-  if (!PDFV.cur || PDFV.readonly) return;
-  const payload = PDFV.annots
-    .filter((a) => !a.draft)
-    .map((a) => ({ id: a.id, page: a.page, rects: a.rects, text: a.text, note: a.note, author: a.author, time: a.time }));
-  try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/annots/" + PDFV.cur.id + "?v=" + (PDFV.ver || 1), {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ annots: payload, fileDrop: PDFV.fileDrop || [] }),
-    });
-    const j = await r.json();
-    if (!j.success) pdToast(j.message || "保存失败");
-  } catch (e) { /* 断网时静默 */ }
+let pdPersistQueue=Promise.resolve();
+async function pdSaveNow(options={}) {
+  const docId=PDFV.cur?.id,version=PDFV.ver||1;
+  if(!docId||PDFV.readonly){const error=Error('当前文档不可保存');if(options.strict)throw error;return {saved:false};}
+  const job=async()=>{
+    if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==version||PDFV.readonly){const error=Error('文档或版本已切换，未写入其他文档');error.code='DOCUMENT_CHANGED';throw error;}
+    const payload=PDFV.annots.filter(a=>!a.draft).map(a=>({id:a.id,page:a.page,rects:a.rects,text:a.text,note:a.note,author:a.author,time:a.time}));
+    let response;
+    try{response=await fetch(API_BASE+'/api/modules/pdf/annots/'+encodeURIComponent(docId)+'?v='+version,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({annots:payload,fileDrop:PDFV.fileDrop||[]})});}catch{const error=Error('保存请求中断，结果未知，请核对后不要重复追加');error.code='SAVE_UNKNOWN';throw error;}
+    let result;try{result=await response.json();}catch{const error=Error('保存响应无法解析，结果未知');error.code='SAVE_UNKNOWN';throw error;}
+    if(!response.ok&&response.status>=500){const error=Error(result.message||'服务器保存中断，结果未知');error.code='SAVE_UNKNOWN';throw error;}
+    if(!response.ok||!result.success){const error=Error(result.message||'批注保存失败');error.code='SAVE_FAILED';throw error;}
+    if(options.strict&&result.data?.v!==version){const error=Error('服务器未确认目标版本，保存结果需核对');error.code='SAVE_UNKNOWN';throw error;}
+    return {saved:true,docId,version};
+  };
+  const pending=pdPersistQueue.then(job,job);pdPersistQueue=pending.catch(()=>{});
+  try{return await pending;}catch(error){if(options.strict)throw error;pdToast(error.message);return {saved:false,error:error.message};}
 }
 
 
 /* ---------------- 版本比对（只比文字，不比批注） ---------------- */
 
 async function pdCompare() {
+  pdMarqClear();
   if (!PDFV.cur) { pdToast("先打开一份文档"); return; }
   if (!PDFV.pending) { pdToast("先上传一个新版本"); return; }
   if (PDFV.kind === "docx") { pdCompareDocx(); return; }
@@ -3123,91 +3109,67 @@ document.addEventListener("mouseup", (e) => {
 })();
 
 
-/* ---------------- 拖框选择：从空白、字间拖出一个框，命中的字都算选中 ---------------- */
-let pdMarq = null;
-
-function pdMarqClear() {
-  if (pdMarq && pdMarq.sheet) {
-    const box = pdMarq.sheet.querySelector(".pd-marquee");
-    if (box) box.remove();
-  }
-  pdMarq = null;
+/* ---------------- Spatial area selection -> explicit marking ---------------- */
+let pdMarq=null,pdRegionPending=null;
+function pdMarqClear(){
+  if(pdMarq?.sheet)pdMarq.sheet.querySelector('.pd-marquee')?.remove();
+  if(pdRegionPending?.sheet){pdRegionPending.sheet.querySelector('.pd-marquee')?.remove();pdRegionPending.sheet.querySelector('.pd-region-actions')?.remove();}
+  pdMarq=null;pdRegionPending=null;
 }
-
-document.addEventListener("mousedown", (e) => {
-  if (e.button !== 0) return;
-  const work = document.getElementById("pd-work");
-  if (!work || work.style.display === "none" || !PDFV.doc) return;
-  const t = e.target;
-  if (!t || !t.closest) return;
-  if (t.closest(".pd-card") || t.closest(".pd-side") || t.closest(".pd-toolbar")) return;
-  const sheet = t.closest(".pd-sheet");
-  if (!sheet) return;
-  // 从字形上起拖交给浏览器原生选词；从空白、字间起拖才走框选
-  if (t.closest(".textLayer span")) { pdMarq = null; return; }
-  const r = sheet.getBoundingClientRect();
-  pdMarq = { sheet, pageRect: r, x0: e.clientX - r.left, y0: e.clientY - r.top, moved: false, box: null };
-});
-
-document.addEventListener("mousemove", (e) => {
-  if (!pdMarq) return;
-  const r = pdMarq.pageRect;
-  const x = Math.max(0, Math.min(r.width, e.clientX - r.left));
-  const y = Math.max(0, Math.min(r.height, e.clientY - r.top));
-  if (!pdMarq.moved && Math.abs(x - pdMarq.x0) < 3 && Math.abs(y - pdMarq.y0) < 3) return;
-  pdMarq.moved = true;
-  let box = pdMarq.sheet.querySelector(".pd-marquee");
-  if (!box) {
-    box = document.createElement("div");
-    box.className = "pd-marquee";
-    pdMarq.sheet.appendChild(box);
+function pdRegionRect(sheet,box){const r=sheet.getBoundingClientRect();const x=Math.max(0,Math.min(r.width,box.left)),y=Math.max(0,Math.min(r.height,box.top));return {left:r.left+x,top:r.top+y,width:Math.max(0,Math.min(box.w,r.width-x)),height:Math.max(0,Math.min(box.h,r.height-y)),right:r.left+Math.min(r.width,x+box.w),bottom:r.top+Math.min(r.height,y+box.h)};}
+function pdRegionHits(sheet,box){
+  const bounds=pdRegionRect(sheet,box),hits=[];
+  // Glyph-level ranges avoid selecting an entire wide span when only a few
+  // characters are inside the box; DOM order does not define selected columns.
+  for(const span of sheet.querySelectorAll('.textLayer span')){
+    if(span.children.length)continue;const sr=span.getBoundingClientRect();
+    if(sr.right<bounds.left||sr.left>bounds.right||sr.bottom<bounds.top||sr.top>bounds.bottom)continue;
+    const walker=document.createTreeWalker(span,NodeFilter.SHOW_TEXT);let node;
+    while(node=walker.nextNode()){let offset=0;for(const ch of node.data){const range=document.createRange();range.setStart(node,offset);offset+=ch.length;range.setEnd(node,offset);const rect=range.getBoundingClientRect();if(rect.width<0.1||rect.height<0.1)continue;
+      const cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
+      if(cx<bounds.left||cx>bounds.right||cy<bounds.top||cy>bounds.bottom)continue;
+      const left=Math.max(rect.left,bounds.left),top=Math.max(rect.top,bounds.top),right=Math.min(rect.right,bounds.right),bottom=Math.min(rect.bottom,bounds.bottom);
+      if(right>left&&bottom>top)hits.push({left,top,right,bottom,width:right-left,height:bottom-top,text:ch});
+    }}
   }
-  let left = Math.min(pdMarq.x0, x);
-  let top = Math.min(pdMarq.y0, y);
-  const w = Math.abs(x - pdMarq.x0);
-  let h = Math.abs(y - pdMarq.y0);
-  // 横向拖一条线时框会扁成 0 高，命中不了任何字：给一个最小高度，视觉上也看得见
-  if (h < 16) { top -= (16 - h) / 2; h = 16; }
-  if (w < 8) { left -= (8 - w) / 2; }
-  box.style.left = left + "px";
-  box.style.top = top + "px";
-  box.style.width = w + "px";
-  box.style.height = h + "px";
-  pdMarq.box = { left, top, w, h };
-});
-
-document.addEventListener("mouseup", () => {
-  if (!pdMarq) return;
-  const st = pdMarq;
-  pdMarqClear();
-  if (!st.moved || !st.box) return;
-  const sel = window.getSelection();
-  if (sel && !sel.isCollapsed && sel.toString().trim()) return; // 原生选区优先
-  pdMarqueeToAnnot(st.sheet, st.box, st.pageRect);
-});
-
-function pdMarqueeToAnnot(sheet, box, pageRect) {
-  if (PDFV.rendering) return;
-  const hits = [];
-  let txt = "";
-  sheet.querySelectorAll(".textLayer span").forEach((sp) => {
-    const cr = sp.getBoundingClientRect();
-    const left = cr.left - pageRect.left;
-    const top = cr.top - pageRect.top;
-    const ix = Math.min(left + cr.width, box.left + box.w) - Math.max(left, box.left);
-    const iy = Math.min(top + cr.height, box.top + box.h) - Math.max(top, box.top);
-    if (ix > 1 && iy > 1 && cr.width > 0.5 && cr.height > 0.5) {
-      hits.push(cr);
-      txt += sp.textContent;
-    }
-  });
-  if (!hits.length) return;
-  const pageNo = parseInt(sheet.dataset.page, 10) || 1;
-  const clean = txt.replace(/[\u0000-\u001f]/g, "").replace(/\s+/g, " ").trim().slice(0, 300);
-  const sel = window.getSelection();
-  if (sel) sel.removeAllRanges();
-  return pdAddAnnot(pageNo, pdNormRects(hits, pageRect), clean);
+  return hits.sort((a,b)=>Math.abs(a.top-b.top)<Math.min(a.height,b.height)*.5?a.left-b.left:a.top-b.top);
 }
+function pdRegionQuote(hits){let text='',previous=null;for(const h of hits){if(previous){if(Math.abs(h.top-previous.top)>Math.min(h.height,previous.height)*.5)text+='\n';else if(h.left-previous.right>Math.max(2,h.height*.6))text+=' ';}text+=h.text;previous=h;}return text.trim();}
+function pdPrepareRegion(sheet,box){
+  if(!PDFV.doc||PDFV.kind==='docx'||PDFV.cmp||PDFV.readonly||PDFV.rendering||!PDFV.annotMode)return;
+  const rect=sheet.getBoundingClientRect();if(box.w<3||box.h<3)return;
+  const hits=pdRegionHits(sheet,box),area=pdRegionRect(sheet,box);
+  const rects=hits.length?pdNormRects(hits,rect):[{x:(area.left-rect.left)/rect.width,y:(area.top-rect.top)/rect.height,w:area.width/rect.width,h:area.height/rect.height}];
+  const text=pdRegionQuote(hits)||'所选页面区域（无可提取文本）';
+  pdRegionPending={sheet,box,rects,text,doc:PDFV.cur?.id,ver:PDFV.ver,page:parseInt(sheet.dataset.page,10)};
+  let mark=sheet.querySelector('.pd-marquee');if(!mark){mark=document.createElement('div');mark.className='pd-marquee';sheet.append(mark);}Object.assign(mark.style,{left:box.left+'px',top:box.top+'px',width:box.w+'px',height:box.h+'px'});
+  const actions=document.createElement('div');actions.className='pd-region-actions';actions.setAttribute('role','group');actions.setAttribute('aria-label','区域选择确认');
+  const ax=Math.min(230,rect.width);actions.style.maxWidth=Math.max(0,rect.width-4)+'px';actions.style.left=Math.max(0,Math.min(rect.width-ax,box.left))+'px';actions.style.top=Math.max(0,Math.min(rect.height-40,box.top+box.h+4))+'px';
+  const label=document.createElement('span');label.textContent='已选区域';const confirm=document.createElement('button');confirm.type='button';confirm.textContent='标记并批注';confirm.onclick=()=>pdConfirmRegion();const cancel=document.createElement('button');cancel.type='button';cancel.textContent='取消';cancel.onclick=pdMarqClear;actions.append(label,confirm,cancel);sheet.append(actions);
+  window.getSelection()?.removeAllRanges();
+}
+function pdConfirmRegion(){const pending=pdRegionPending;if(!pending)return;
+  if(PDFV.cmp||PDFV.readonly||PDFV.rendering||!PDFV.annotMode||!pending.sheet.isConnected||pending.doc!==PDFV.cur?.id||pending.ver!==PDFV.ver){pdMarqClear();return;}
+  const {page,rects,text}=pending;pdMarqClear();return pdAddAnnot(page,rects,text);
+}
+document.addEventListener('mousedown',e=>{
+  if(e.button!==0||!PDFV.doc||PDFV.kind==='docx'||PDFV.cmp||PDFV.readonly||PDFV.rendering||!PDFV.annotMode)return;
+  const t=e.target;if(!t?.closest||t.closest('.pd-region-actions,.pd-card,.pd-side,.pd-bar'))return;
+  const sheet=t.closest('.pd-sheet');if(!sheet||!sheet.closest('#pd-doc'))return;
+  pdMarqClear();e.preventDefault();window.getSelection()?.removeAllRanges();
+  const r=sheet.getBoundingClientRect();pdMarq={sheet,x0:Math.max(0,Math.min(r.width,e.clientX-r.left)),y0:Math.max(0,Math.min(r.height,e.clientY-r.top)),moved:false,box:null};
+},true);
+document.addEventListener('mousemove',e=>{
+  if(!pdMarq)return;if(!pdMarq.sheet.isConnected||PDFV.readonly||!PDFV.annotMode){pdMarqClear();return;}
+  e.preventDefault();const r=pdMarq.sheet.getBoundingClientRect(),x=Math.max(0,Math.min(r.width,e.clientX-r.left)),y=Math.max(0,Math.min(r.height,e.clientY-r.top));
+  const w=Math.abs(x-pdMarq.x0),h=Math.abs(y-pdMarq.y0);if(!pdMarq.moved&&w<3&&h<3)return;pdMarq.moved=true;
+  pdMarq.box={left:Math.min(x,pdMarq.x0),top:Math.min(y,pdMarq.y0),w,h};
+  let mark=pdMarq.sheet.querySelector('.pd-marquee');if(!mark){mark=document.createElement('div');mark.className='pd-marquee';pdMarq.sheet.append(mark);}Object.assign(mark.style,{left:pdMarq.box.left+'px',top:pdMarq.box.top+'px',width:w+'px',height:h+'px'});
+},true);
+document.addEventListener('mouseup',()=>{if(!pdMarq)return;const st=pdMarq;pdMarq=null;if(!st.moved||!st.box||st.box.w<3||st.box.h<3){st.sheet.querySelector('.pd-marquee')?.remove();pdMarqClear();return;}pdPrepareRegion(st.sheet,st.box);});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&(pdMarq||pdRegionPending)){e.preventDefault();e.stopPropagation();pdMarqClear();}},true);
+window.addEventListener('blur',()=>{if(pdMarq)pdMarqClear();});
+function pdMarqueeToAnnot(sheet,box){return pdPrepareRegion(sheet,box);}
 
 window.addEventListener("resize", () => {
   if (!document.querySelector(".pd-root") || !PDFV.doc) return;

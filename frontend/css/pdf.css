@@ -137,6 +137,9 @@
 }
 .pd-sheet .textLayer ::selection { background: rgba(47, 107, 255, .32); }
 .pd-sheet.mode-annot .textLayer span { cursor: crosshair; }
+.pd-sheet.mode-annot .textLayer { user-select:none; -webkit-user-select:none; }
+.pd-region-actions { position:absolute; z-index:8; display:flex; gap:6px; align-items:center; padding:6px 8px; border:1px solid #bcd3ff; border-radius:7px; background:#fff; color:#235dc5; font-size:12px; box-shadow:0 3px 12px rgba(0,0,0,.12); white-space:nowrap; user-select:none; }
+.pd-region-actions button { padding:5px 8px; border:1px solid #bcd3ff; border-radius:5px; background:#eef4ff; color:#235dc5; cursor:pointer; }
 /* 批注模式下高亮不拦鼠标，方便在已高亮的文字上继续划词（取消高亮走底部条/侧栏/键盘） */
 .pd-sheet.mode-annot .pd-hl { pointer-events: none; }
 

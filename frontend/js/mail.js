@@ -772,7 +772,7 @@ function mlPickFolder(f) {
   ML.items = [];
   mlRepaintTabs();
   mlViewEmpty();
-  mlLoad();
+  return mlLoad();
 }
 
 function mlSearch() {
@@ -1452,6 +1452,16 @@ async function mlCollectProjects(account,selection,onProgress){
   const logisticsScope=selection.logistics?.length?mlCollectScopes(selection.logistics):[];
   return {...data,sn:mlCollectProjectTable(data,'sn',shippingScope),shipping:mlCollectProjectTable(data,'shipping',shippingScope),logistics:mlCollectProjectTable(data,'logistics',logisticsScope),lingyun:{fields:[],rows:[]}};
 }
+function mlLogisticsMailList(report){
+  const mails=new Map();
+  for(const row of report?.logistics?.rows||[]){const source=report.sources?.[row.source];if(!source)continue;
+    const identified=!!source.folder&&Number.isSafeInteger(source.uid)&&source.uid>0;
+    const id=identified?JSON.stringify([source.folder,source.uid]):'source:'+row.source;
+    if(!mails.has(id))mails.set(id,{folder:source.folder||'',uid:source.uid,subject:source.subject||'（无主题）',sent_at:source.sent_at||'',from:source.from||'',rows:0,tables:new Set(),identified});
+    const mail=mails.get(id);mail.rows++;mail.tables.add(row.source);
+  }
+  return [...mails.values()].map(mail=>({...mail,table_count:mail.tables.size}));
+}
 function mlBaseSnapshot(report,key,title,demo){
   if(demo)throw Error('演示数据不能同步到真实多维表格');
   if(key==='lingyun')throw Error('凌云商务暂时占位，没有可同步数据');
@@ -1495,6 +1505,7 @@ function mlCollectOpen() {
       <details class="ml-collect-scope" hidden><summary></summary><ul></ul></details>
       <details class="ml-collect-attachments" hidden><summary></summary><ul></ul></details>
       <details class="ml-collect-issues" hidden><summary></summary><ul></ul></details>
+      <section class="ml-collect-mails" hidden aria-label="符合条件表格对应邮件"><header><strong>符合条件表格对应的邮件</strong><span data-mail-total></span></header><p data-mail-note></p><div class="ml-collect-mail-list"></div><button type="button" class="ml-btn" data-mail-more hidden>加载更多邮件</button></section>
     </form>`;
   root.append(dialog);
   const runButtons=[...dialog.querySelectorAll('[data-project-run]')];
@@ -1530,7 +1541,27 @@ function mlCollectOpen() {
     if(report.issue_count){issues.hidden=false;issues.open=true;issues.querySelector('summary').textContent=`查看未完成项（${report.issues?.length||0}${report.issue_count>(report.issues?.length||0)?' / '+report.issue_count:''}）`;issues.querySelector('ul').innerHTML=(report.issues||[]).map(item=>`<li>${mlEsc([mlFolderLabel(item.folder||''),item.subject,item.file,item.message].filter(Boolean).join(' · '))}</li>`).join('');}
   }
 
+  const mailSection=dialog.querySelector('.ml-collect-mails');
+  let shownMail=80,mailReport=null;
+  function paintMailList(){
+    const state=states.logistics,report=state?.report;mailSection.hidden=key!=='logistics'||!report;
+    if(mailSection.hidden)return;
+    if(mailReport!==report){mailReport=report;shownMail=80;}
+    const mails=mlLogisticsMailList(report),visible=mails.slice(0,shownMail);
+    const unresolved=mails.filter(mail=>!mail.identified).length;
+    mailSection.querySelector('[data-mail-total]').textContent=unresolved?'已定位 '+(mails.length-unresolved)+' 封 · '+unresolved+' 项来源待核对':'共 '+mails.length+' 封';
+    mailSection.querySelector('[data-mail-note]').textContent=state.warn?'仅列已成功读取的匹配邮件，本次执行存在未完成项或保留上次结果，暂不能视为完整结果。':mails.length?'同一邮件的多张表只列一次；点击查看邮件会打开原邮件，并按正常阅读流程标为已读。':'没有符合条件表格对应的邮件。';
+    if(unresolved)mailSection.querySelector('[data-mail-note]').textContent+=' 部分来源缺少目录或邮件定位，单独列出待核对，不按主题猜测合并。';
+    const list=mailSection.querySelector('.ml-collect-mail-list');list.replaceChildren();
+    for(const mail of visible){const item=document.createElement('article');item.className='ml-collect-mail-item';const title=document.createElement('strong');title.textContent=mail.subject;const meta=document.createElement('span');meta.textContent=[mail.folder?mlFolderLabel(mail.folder):'目录未知',mail.sent_at||'时间未知',mail.from,mail.table_count+' 张表',mail.rows+' 行'].filter(Boolean).join(' · ');const button=document.createElement('button');button.type='button';button.className='ml-btn';button.textContent='查看邮件';button.disabled=busy||!mail.identified||demo;button.title=!mail.identified?'来源缺少邮件定位，无法打开':busy?'请等待归集完成':'打开原邮件（会标记已读）';
+      button.onclick=async()=>{if(busy||account!==ML.active||demo!==ML.demo||!mlIsFolderVisible(mail.folder))return;if(!mlAllFolders().some(f=>f.name===mail.folder&&f.selectable!==false))return;dialog.close();if(ML.folder===mail.folder)await mlLoad();else await mlPickFolder(mail.folder);if(account!==ML.active||ML.folder!==mail.folder)return;await mlOpen(mail.uid);};
+      item.append(title,meta,button);list.append(item);
+    }
+    const more=mailSection.querySelector('[data-mail-more]');more.hidden=shownMail>=mails.length;more.textContent='加载更多邮件（已显示 '+visible.length+' / '+mails.length+'）';
+  }
+  mailSection.querySelector('[data-mail-more]').onclick=()=>{shownMail+=80;paintMailList();};
   function paint() {
+    paintMailList();
     const state=states[projectForKey(key)],data=state?.report;
     const isRunning=busy&&runningProject===projectForKey(key);
     const table = data?.[key];
