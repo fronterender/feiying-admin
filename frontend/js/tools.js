@@ -137,7 +137,6 @@ function openTools(tab) {
               <select id="hana-schema" onchange="hanaLoadTables()"><option value="">先测试连接</option></select>
             </label>
             <button class="btn btn-light" onclick="hanaReloadSchemas()">刷新</button>
-            <button type="button" class="btn btn-light" id="hana-demo-toggle" onclick="hanaToggleDemo()">模拟数据预览</button>
             <span class="hana-status" id="hana-status"></span>
           </div>
           <div class="hana-split">
@@ -157,7 +156,6 @@ function openTools(tab) {
                 <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"><option value="5000"><option value="10000"></datalist>
                 <label for="hana-month">月份</label>
                 <input id="hana-month" type="month" aria-label="查询月份" onchange="hanaFiltersChanged()">
-                <button type="button" class="btn btn-light" onclick="hanaClearMonth()">全部月份</button>
                 <button type="button" class="btn btn-light" id="hana-field-map" disabled onclick="hanaFieldMapping()">字段映射</button>
                 <button type="button" class="btn btn-light" id="hana-field-filter" disabled onclick="hanaFieldFilter()">显示字段</button>
                 <button type="button" class="btn btn-primary" id="hana-table-query" disabled onclick="hanaQueryTable()">查询</button>
