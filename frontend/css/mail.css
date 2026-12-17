@@ -953,7 +953,11 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-lingyun-mail-table .ml-lingyun-group th { position:static; background:#edf3ff; color:#3859ac; font-weight:600; }
 .ml-lingyun-mail-table td:nth-child(3) { min-width:240px; }
 .ml-collect-empty { text-align: center; padding: 32px 12px; color: var(--muted); }
-.ml-collect-pager { justify-content: center; color: var(--sub); }
+.ml-lingyun-export { display:flex; flex:none; justify-content:flex-end; }
+.ml-lingyun-export[hidden],.ml-lingyun-jump[hidden] { display:none; }
+.ml-lingyun-jump { display:flex; align-items:center; gap:6px; font-size:12px; }
+.ml-lingyun-jump input { width:72px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+.ml-collect-pager { justify-content: center; flex-wrap:wrap; gap:8px; color: var(--sub); }
 .ml-collect-pager[hidden] { display: none; }
 .ml-collect-issues { flex: none; max-height: 120px; overflow: auto; font-size: 12px; }
 .ml-collect-issues summary { cursor: pointer; }
