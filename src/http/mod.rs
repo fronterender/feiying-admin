@@ -330,6 +330,8 @@ fn mail_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/mail/activate",
         post(crate::modules::mail::activate),
     )
+    .route("/api/modules/mail/events", get(crate::modules::mail::events))
+    .route("/api/modules/mail/live-status", get(crate::modules::mail::live_status))
     .route("/api/modules/mail/list", get(crate::modules::mail::list))
     .route("/api/modules/mail/read", get(crate::modules::mail::read))
     .route("/api/modules/mail/collect", post(crate::modules::mail::collect_data))

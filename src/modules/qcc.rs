@@ -59,7 +59,7 @@ impl WorkModule for QccModule {
         ModuleMeta {
             key: "qcc".into(),
             title: "企业查询".into(),
-            description: "用本机无头浏览器按企业名称查询天眼查或企查查，展示网页可见的搜索结果。"
+            description: "在当前浏览器的新标签页按企业名称查询天眼查或企查查，展示网页可见的搜索结果。"
                 .into(),
             icon: "search".into(),
             icon_bg: Some("blue".into()),
@@ -169,12 +169,13 @@ pub async fn search(
         Err(message) => return ApiResponse::fail(message),
     };
     let started = Instant::now();
+    let mut shots: Vec<Value> = Vec::new();
     let result = timeout(Duration::from_secs(55), async {
         let mut cdp = Cdp::attach_target(remote.port, &target_id)
             .await
             .map_err(|_| "无法连接本机浏览器的新标签页".to_string())?;
         cdp.call("Page.enable", json!({})).await.map_err(|_| "无法初始化标签页".to_string())?;
-        let mut shots: Vec<Value> = Vec::new();
+        cdp.call("Page.bringToFront", json!({})).await.map_err(|e| format!("无法激活查询标签页：{e}"))?;
         let out = search_page(
             &mut cdp,
             &url,
@@ -185,21 +186,21 @@ pub async fn search(
             &mut shots,
         )
         .await?;
-        Ok::<(Value, Vec<Value>), String>((out, shots))
+        Ok::<Value, String>(out)
     })
     .await;
     let _ = browser_cdp.close_target(&target_id).await;
     let _ = permit;
     match result {
-        Ok(Ok((mut result, shots))) => {
+        Ok(Ok(mut result)) => {
             result["screenshots"] = json!(shots);
             result["site"] = json!(site.name());
             result["company"] = json!(company);
             result["elapsed_ms"] = json!(started.elapsed().as_millis());
             ApiResponse::ok(result)
         }
-        Ok(Err(message)) => ApiResponse::fail(message),
-        Err(_) => ApiResponse::fail("查询超时，请检查所选官网是否可正常打开"),
+        Ok(Err(message)) => ApiResponse::ok(json!({"status":"error","message":message,"screenshots":shots,"site":site.name(),"company":company})),
+        Err(_) => ApiResponse::ok(json!({"status":"error","message":"自动查询超时，不能据此判定网站无法打开；请查看截图或在浏览器中核对。","screenshots":shots})),
     }
 }
 
@@ -252,7 +253,7 @@ async fn key(
 
 fn blocked(status: &str) -> Option<Value> {
     let message = match status {
-        "login" => "所选网站要求登录。独立无头会话不会使用你的登录状态，请在官网手动登录后查询。",
+        "login" => "所选网站要求登录，已停止自动操作。请在当前浏览器中完成登录后重新查询。",
         "verification" => "所选网站要求安全验证或限制了当前访问。已停止，请在官网手动处理。",
         "restricted" => "当前结果要求会员权限，已停止。请在官网查看可用结果。",
         "outside" => "页面跳转到了非本模块支持的地址，已停止操作。",
@@ -272,6 +273,10 @@ async fn take_shot(cdp: &mut Cdp, shots: &mut Vec<Value>, step: &str, started: I
     }
 }
 
+fn navigation_error(result: &Value) -> Option<&str> {
+    result.get("errorText").and_then(Value::as_str).map(str::trim).filter(|e| !e.is_empty())
+}
+
 async fn search_page(
     cdp: &mut Cdp,
     url: &Url,
@@ -282,12 +287,27 @@ async fn search_page(
     shots: &mut Vec<Value>,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let nav = cdp
-        .call("Page.navigate", json!({"url":url.as_str()}))
-        .await
-        .map_err(|_| "无法打开查询网站".to_string())?;
-    if nav.get("errorText").is_some() {
-        return Err("无法打开查询网站，请检查网络或在官网重试".into());
+    let nav = cdp.call("Page.navigate", json!({"url":url.as_str()})).await;
+    // A cancelled navigation may already have committed via a redirect. Inspect
+    // the current page before deciding; null/empty errorText is not a failure.
+    let error = match &nav {
+        Ok(v) => navigation_error(v).map(str::to_owned),
+        Err(e) => Some(format!("浏览器自动化打开指令失败：{e}")),
+    };
+    if let Some(error) = error {
+        let mut loaded = false;
+        for _ in 0..8 {
+            if let Ok(page) = cdp.eval("({url:location.href,ready:document.readyState,body:!!document.body && document.body.innerText.trim().length>0})").await {
+                loaded = page["url"].as_str().and_then(|u|Url::parse(u).ok())
+                    .is_some_and(|u| origins.contains(&u.origin().ascii_serialization().as_str())) && page["body"] == true;
+                if loaded { break; }
+            }
+            sleep(Duration::from_millis(350)).await;
+        }
+        if !loaded {
+            take_shot(cdp, shots, "打开网站异常（保留现场）", started).await;
+            return Err(format!("自动打开未完成：{error}。这不等于网站无法手动打开，请查看现场截图。"));
+        }
     }
     sleep(Duration::from_millis(600)).await;
     take_shot(cdp, shots, "打开网站首页", started).await;
@@ -396,6 +416,12 @@ async fn search_page(
         }
         sleep(Duration::from_millis(350)).await;
     }
+    take_shot(cdp, shots, "自动识别未完成（保留现场）", started).await;
+    let page = cdp.eval("({url:location.href,title:document.title,ready:document.readyState,textLength:(document.body?.innerText||'').trim().length})").await.unwrap_or(Value::Null);
+    let address = page["url"].as_str().unwrap_or("未知地址");
+    if address == "about:blank" || page["textLength"] == 0 {
+        return Err(format!("自动查询标签页尚未加载网站内容（地址：{address}，状态：{}）。官网可手动打开，但本机浏览器自动化标签未正常完成导航，请查看截图。", page["ready"].as_str().unwrap_or("未知")));
+    }
     Err(match (phase, covered) {
         (_, true) => "查询页面控件被弹窗遮挡，未强行关闭。请在官网手动查询。",
         ("results", _) => "未能识别网站结果列表，可能页面结构有变化，请到官网核对。",
@@ -408,6 +434,14 @@ async fn search_page(
 mod tests {
     use super::*;
     use super::super::chromium::Browser;
+
+    #[test]
+    fn navigation_checks_nonempty_error_text_only() {
+        for value in [json!({}), json!({"errorText": null}), json!({"errorText": ""}), json!({"errorText": "  "})] {
+            assert_eq!(navigation_error(&value), None);
+        }
+        assert_eq!(navigation_error(&json!({"errorText":"net::ERR_ABORTED"})),Some("net::ERR_ABORTED"));
+    }
 
     #[test]
     fn restricts_start_to_official_homepage() {

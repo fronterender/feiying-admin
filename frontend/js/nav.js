@@ -138,6 +138,7 @@ function navSetPath(key, extra) {
 }
 
 function switchSquare() {
+  if (typeof mlStopAutoRefresh === 'function') mlStopAutoRefresh();
   document.getElementById("content").classList.remove("audit-mode");
   document.getElementById("content").classList.remove("log-mode");
   document.getElementById("content").classList.remove("authz-mode");
@@ -156,6 +157,7 @@ function openModule(key) {
   const m = modules.find((x) => x.meta.key === key);
   if (!m) return;
   if (!m.enabled) { toast("请先开通该模块"); return; }
+  if (key !== 'mail' && typeof mlStopAutoRefresh === 'function') mlStopAutoRefresh();
   view = "module";
   currentModule = key;
   document.getElementById("content").classList.remove("log-mode");

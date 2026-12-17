@@ -23,6 +23,10 @@ const ML = {
   view: "none",   // none | read | compose
   draft: null,
   demo: null,
+  liveSource: null, liveAccount: "", livePending: false, liveStatus: "", liveStates: {},
+  noticeSeen: new Set(), noticeAccount: '',
+  autoBusy: false, autoEpoch: 0, autoDisabled: false,
+  refreshing: false,
 };
 
 // 预览入口保留「跳过验证」：内置演示邮件，每封带两个附件（SN 汇总表 + 发货清单）。
@@ -40,6 +44,7 @@ function mlDemoData() {
 }
 
 function mlResetMailboxView() {
+  mlStopAutoRefresh();
   Object.assign(ML, { folder: "INBOX", folders: [], items: [], total: null,
     folderError: "", folderAccount: "", displayFolders: null, hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
   ++ML.folderSeq;
@@ -152,13 +157,16 @@ async function mlPaint() {
   }
   mlShell(); // Settings remain available while only selected-folder counts refresh.
   await mlRefreshFolders();
-  mlRepaintTabs();
+  if (!ML.demo && !ML.autoDisabled && ML.displayFolders?.length) mlStartAutoRefresh();
+  mlRepaintTabs(); // Settings may reveal a new account or previously empty selection.
+  mlStartAutoRefresh();
   return mlLoad();
 }
 
 /* ---------------- 登录页 ---------------- */
 
 function mlLoginView(errText, okText) {
+  mlStopAutoRefresh();
   const root = document.getElementById("ml-root");
   if (!root) return;
   const preset = ML.accounts.find((a) => a.id === ML.active) || ML.accounts[0] || null;
@@ -358,7 +366,7 @@ async function mlDoLogin() {
 // Resolve user-facing names to the exact server path (including modified UTF-7).
 // Do not invent a mailbox or silently pick one of several matches.
 function mlResolveFolderNames(text) {
-  const folders = mlAllFolders().filter(f => f.selectable !== false);
+  const folders = mlAllFolders();
   const names = [], errors = [];
   const entries = [...new Set(String(text).split(/\r?\n/).map(s => s.trim()).filter(Boolean))];
   for (const input of entries) {
@@ -391,13 +399,13 @@ async function mlFolderSettings() {
   dialog.className = "ml-folder-settings";
   dialog.setAttribute("aria-labelledby", "ml-folder-settings-title");
   root.append(dialog);
-  dialog.addEventListener("close", () => dialog.remove(), {once:true});
+  dialog.addEventListener("close", () => { dialog.remove(); if (ML.livePending) mlDrainLiveUpdate(); }, {once:true});
   // Manual input is independent of mailbox enumeration. Save verifies only the entered paths.
   const current = (ML.displayFolders || []).map(n => n.toUpperCase() === 'INBOX' ? '收件箱' : mlFolderLabel(n)).join('\n');
   dialog.innerHTML = `
     <form>
       <h2 id="ml-folder-settings-title">显示文件夹</h2>
-      <p>手工输入文件夹名称，一行一个。服务器目录带 INBOX 前缀时自动补齐；也可输入完整路径。未指定时不显示内容，不会移动或删除邮件。</p>
+      <p>手工输入根文件夹名称，一行一个。将显示根目录、全部层级的子文件夹及各目录邮件；服务器目录带 INBOX 前缀时自动补齐。未指定时不显示内容，不会移动或删除邮件。</p>
       ${ML.folderError ? `<p class="ml-hint" role="status">${mlEsc(ML.folderError)}</p>` : ""}
       <label class="ml-folder-settings-input" for="ml-folder-names"><span>要显示的文件夹</span>
         <textarea id="ml-folder-names" rows="7" placeholder="邮件同步测试&#10;111/邮件同步测试&#10;收件箱">${mlEsc(current)}</textarea></label>
@@ -441,6 +449,7 @@ async function mlFolderSettings() {
       mlEnsureVisibleFolder();
       dialog.close();
       mlRepaintTabs(); mlViewEmpty();
+      mlStopAutoRefresh(); mlStartAutoRefresh();
       await mlLoad();
     } catch(error) { out.textContent = error.message || '保存失败，请重试'; }
     finally { run.disabled = false; }
@@ -458,7 +467,12 @@ function mlAllFolders() {
   if (!folders.some(f => f.name.toUpperCase() === "INBOX")) folders.unshift({name: "INBOX"});
   return folders;
 }
-function mlIsFolderVisible(name) { return Array.isArray(ML.displayFolders) && ML.displayFolders.includes(name); }
+function mlIsFolderVisible(name) {
+  if (!Array.isArray(ML.displayFolders) || !ML.displayFolders.length) return false;
+  if (ML.displayFolders.includes(name)) return true;
+  const folder = ML.folders.find(f => f.name === name);
+  return !!folder && ML.displayFolders.includes(folder.root) && !!folder.delimiter && name.startsWith(folder.root + folder.delimiter);
+}
 function mlVisibleFolders() { return mlAllFolders().filter(f => mlIsFolderVisible(f.name)); }
 function mlEnsureVisibleFolder() {
   const folders = mlVisibleFolders().filter(f => f.selectable !== false);
@@ -491,13 +505,16 @@ function mlFolderLabel(name) {
 
 function mlFoldersHtml() {
   const notice = ML.folderError && ML.displayFolders?.length ? `<div class="ml-folder-title" role="status">${mlEsc(ML.folderError)}</div>` : "";
-  const folders = mlVisibleFolders();
+  const folders = mlVisibleFolders().sort((a,b) => a.name.localeCompare(b.name));
   const items = folders.filter(f => f.name.toUpperCase() !== "INBOX").map((f) => {
     const on = ML.folder === f.name;
     const title = mlEsc(mlFolderLabel(f.name));
-    const label = f.role === "sent" ? "已发送" : title;
-    if (f.selectable === false) return `<div class="ml-folder-title" title="仅用于组织子文件夹">${title}（目录）</div>`;
-    return `<button type="button" class="ml-folder-node ${on ? "on" : ""}" data-folder="${mlEsc(f.name)}"
+    const depth = Math.max(0, Number(f.depth) || 0);
+    const displayName = depth && f.delimiter ? f.name.split(f.delimiter).pop() : f.name;
+    const label = f.role === "sent" ? "已发送" : mlEsc(mlFolderLabel(displayName));
+    const indent = `padding-left:${10 + Math.min(depth,20)*16}px`;
+    if (f.selectable === false) return `<div class="ml-folder-title" style="${indent}" title="${title}（仅用于组织子文件夹）">${label}（目录）</div>`;
+    return `<button type="button" class="ml-folder-node ${on ? "on" : ""}" data-folder="${mlEsc(f.name)}" style="${indent}" data-depth="${depth}"
       aria-current="${on ? "page" : "false"}" aria-controls="ml-list" onclick="mlPickFolder(this.dataset.folder)" title="${title}">
       <span class="ml-folder-name">${label}</span>
       ${Number.isInteger(f.count) ? `<span class="ml-tab-badge">${f.count}</span>` : ""}
@@ -533,9 +550,11 @@ function mlShell() {
   ${ML.demo ? '<div class="ml-demo-banner"><strong>测试环境</strong><span>仅使用模拟数据，不连接正式邮箱</span></div>' : ""}
   <div class="ml-bar">
     <span class="ml-acc" title="${mlEsc(mailbox)}">${mlEsc(mailbox)}</span>
+    <span id="ml-live-status" role="status" style="font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${mlEsc(ML.liveStatus)}</span>
     <input class="ml-search" id="ml-q" placeholder="搜主题、发件人、正文（回车）" value="${mlEsc(ML.q)}"
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
+    <button type="button" class="ml-btn" onclick="mlEnableDesktopNotifications()">桌面通知</button>
     <button class="ml-btn" onclick="mlRefreshMailbox(this)">刷新</button>
     <button type="button" class="ml-btn" onclick="mlFolderSettings()">显示文件夹</button>
     <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
@@ -556,6 +575,7 @@ function mlShell() {
   mlViewEmpty();
   const listEl = document.getElementById("ml-list");
   if (listEl) listEl.addEventListener("scroll", mlOnScroll);
+  mlStartAutoRefresh();
 }
 
 function mlViewEmpty() {
@@ -566,7 +586,161 @@ function mlViewEmpty() {
   ML.view = "none";
 }
 
+/* ---------------- 新邮件弹框与可选桌面通知 ---------------- */
+async function mlEnableDesktopNotifications() {
+  if (!('Notification' in window)) { toast('当前浏览器不支持桌面通知，仍会显示页面弹框'); return; }
+  try {
+    const permission = await Notification.requestPermission();
+    toast(permission === 'granted' ? '桌面通知已开启，新邮件也会在系统通知中提醒' : '未开启桌面通知，仍保留页面弹框提醒');
+  } catch { toast('无法开启桌面通知，仍保留页面弹框提醒'); }
+}
+function mlNotifyNewMail(data) {
+  if (!document.getElementById('ml-list') || !mlIsFolderVisible(data.folder)) return;
+  if (ML.noticeAccount !== ML.active) { ML.noticeAccount = ML.active; ML.noticeSeen.clear(); }
+  const items = (data.items || []).filter(it => {
+    const key = JSON.stringify([ML.active,data.folder,data.uid_validity,it.uid]);
+    if (!it.uid || ML.noticeSeen.has(key)) return false;
+    ML.noticeSeen.add(key); return true;
+  });
+  if (!items.length) return;
+  if (ML.noticeSeen.size > 5000) { for (const key of [...ML.noticeSeen].slice(0,1000)) ML.noticeSeen.delete(key); }
+  const item = items[0], count = Math.max(items.length, Number(data.count)||0);
+  const folder = mlFolderLabel(data.folder), account = ML.active;
+  const title = count > 1 ? `收到 ${count} 封新邮件` : '收到新邮件';
+  const body = `${mlShortFrom(item.from)} · ${item.subject || '（无主题）'}\n文件夹：${folder}`;
+  let region = document.getElementById('ml-mail-notices');
+  if (!region) {
+    region = document.createElement('div'); region.id = 'ml-mail-notices';region.className='ml-mail-notices';
+    region.setAttribute('aria-live','assertive'); document.getElementById('ml-root').append(region);
+  }
+  while (region.children.length >= 5) region.firstElementChild.remove();
+  const card = document.createElement('section'); card.className='ml-mail-notice';card.setAttribute('role','alert');
+  const heading=document.createElement('strong');heading.textContent=title;
+  const text=document.createElement('p');text.textContent=body;
+  const actions=document.createElement('div');const open=document.createElement('button'),close=document.createElement('button');
+  open.type=close.type='button';open.className=close.className='ml-btn';open.textContent='查看邮件';close.textContent='关闭';
+  const show=async()=>{
+    if (account!==ML.active || !mlIsFolderVisible(data.folder)) {card.remove();return;}
+    ML.folder=data.folder; ML.q='';ML.uid=0;
+    const search=document.getElementById('ml-q');if(search)search.value='';
+    mlRepaintTabs();await mlLoad();await mlOpen(item.uid);card.remove();
+  };
+  open.onclick=show;close.onclick=()=>card.remove();actions.append(open,close);card.append(heading,text,actions);region.append(card);
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try {
+      const notice=new Notification(title,{body,tag:JSON.stringify([account,data.folder,data.uid_validity,item.uid])});
+      notice.onclick=()=>{window.focus();show();notice.close();};
+    } catch { /* Page alert remains available if native notifications fail. */ }
+  }
+}
+
+/* ---------------- IMAP IDLE → SSE 事件同步（没有邮件轮询计时器） ---------------- */
+function mlPaintLiveStatus() {
+  const el = document.getElementById('ml-live-status');
+  if (el) { el.textContent = ML.liveStatus; el.title = ML.liveStatus; }
+}
+function mlStopAutoRefresh() {
+  ML.liveSource?.close(); ML.liveSource = null; ML.liveAccount = '';
+  ML.livePending = false; ML.liveStatus = ''; ML.liveStates = {};
+  ++ML.autoEpoch;
+}
+function mlQueueLiveUpdate() {
+  ML.livePending = true;
+  if (!document.hidden) mlDrainLiveUpdate();
+}
+async function mlDrainLiveUpdate() {
+  if (!ML.livePending || ML.autoBusy || ML.loading || ML.refreshing || document.hidden || document.querySelector('.ml-folder-settings[open],.ml-collect[open]')) return;
+  ML.livePending = false;
+  try { await mlAutoRefresh(); } catch { ML.liveStatus = '邮件事件已收到，同步失败，可手动重试'; mlPaintLiveStatus(); }
+}
+function mlStartAutoRefresh() {
+  if (ML.demo || ML.autoDisabled || !ML.active || !ML.displayFolders?.length) { mlStopAutoRefresh(); mlPaintLiveStatus(); return; }
+  if (ML.liveSource && ML.liveAccount === ML.active) return;
+  mlStopAutoRefresh();
+  const account = ML.active;
+  const base = typeof API_BASE === 'string' ? API_BASE : '';
+  const source = new EventSource(base + '/api/modules/mail/events?account=' + encodeURIComponent(account));
+  ML.liveSource = source; ML.liveAccount = account; ML.liveStatus = '正在连接邮件推送…'; mlPaintLiveStatus();
+  source.onmessage = event => {
+    if (source !== ML.liveSource || account !== ML.active) return;
+    let data; try { data = JSON.parse(event.data); } catch { return; }
+    if (data.type === 'fatal') { source.close(); ML.liveSource = null; ML.liveStatus = data.message || '邮箱未登录'; mlPaintLiveStatus(); return; }
+    if (data.type === 'reset') { source.close(); ML.liveSource = null; mlStartAutoRefresh(); mlQueueLiveUpdate(); return; }
+    if (data.type === 'snapshot') { ML.liveStates = {}; for (const state of data.states || []) ML.liveStates[state.folder || ''] = state; mlQueueLiveUpdate(); }
+    if (data.type === 'status' && data.state) ML.liveStates[data.state.folder || ''] = data.state;
+    const states = Object.values(ML.liveStates);
+    const errors = states.filter(s => ['error','reconnecting'].includes(s.status));
+    const watched = states.filter(s => s.status === 'watching').length;
+    ML.liveStatus = errors.length ? errors.map(s => s.message).join('；') : watched ? `邮件推送已连接 · ${watched} 个文件夹` : '正在连接邮件推送…';
+    mlPaintLiveStatus();
+    if (data.type === 'new-mail') { mlNotifyNewMail(data); mlQueueLiveUpdate(); }
+    if (data.type === 'change') mlQueueLiveUpdate();
+  };
+  source.onerror = () => { if (source === ML.liveSource) { ML.liveStatus = '邮件推送连接中断，正在重连…'; mlPaintLiveStatus(); } };
+}
+function mlUpdateFolderCount(name, data) {
+  const n = Number.isInteger(data.folder_total) ? data.folder_total : (!ML.q && Number.isInteger(data.total) ? data.total : null);
+  const folder = ML.folders.find(f => f.name === name);
+  if (folder && n !== null) folder.count = n;
+}
+async function mlAutoRefresh() {
+  const list = document.getElementById('ml-list');
+  const messages = document.getElementById('ml-messages');
+  if (!list || !messages || ML.demo || document.hidden || ML.autoBusy || ML.loading || ML.refreshing || !ML.displayFolders?.length || document.querySelector('.ml-folder-settings[open],.ml-collect[open]')) return;
+  ML.autoBusy = true;
+  const account = ML.active, folder = ML.folder, q = ML.q, seq = ML.loadSeq, epoch = ML.autoEpoch;
+  const oldTotal = ML.total, loaded = ML.items.length, oldPages = ML.page;
+  const current = () => list.isConnected && messages.isConnected && account === ML.active && folder === ML.folder && q === ML.q && seq === ML.loadSeq && epoch === ML.autoEpoch && !ML.demo && !ML.refreshing;
+  try {
+    await mlRefreshFolders();
+    if (!current()) {
+      if (list.isConnected && account === ML.active && q === ML.q && epoch === ML.autoEpoch && !ML.refreshing && !ML.demo && folder !== ML.folder) {
+        mlRepaintTabs(); mlViewEmpty(); await mlLoad();
+      }
+      return;
+    }
+    mlRepaintTabs(); // Update every folder's count, not just the currently selected one.
+    if (!ML.folder) return;
+    const items = []; let total = null, hasMore = false, pages = Math.max(1,oldPages);
+    for (let page = 1; page <= pages; page++) {
+      const r = await apiGet(mlListUrl((page-1)*ML.pageSize), {cache:'no-store'});
+      if (!current()) return;
+      if (!r?.success) return; // Keep existing list and reading/draft view on transient failures.
+      const data = r.data || {};
+      if (page === 1) {
+        total = data.total ?? null;
+        const added = Number.isInteger(total) && Number.isInteger(oldTotal) ? Math.max(0,total-oldTotal) : 0;
+        pages = Math.max(pages,Math.ceil((loaded+added)/ML.pageSize));
+        mlUpdateFolderCount(folder,data);
+      }
+      items.push(...(data.items || [])); hasMore = !!data.has_more;
+      if (!hasMore) { pages = page; break; }
+    }
+    if (!current()) return;
+    const unique = [...new Map(items.map(it=>[it.uid,it])).values()].sort((a,b)=>b.uid-a.uid);
+    // Retain the Seen state of the message currently being read during event synchronization.
+    if (ML.view === 'read') { const selected = unique.find(it=>it.uid === ML.uid); if (selected) selected.seen = true; }
+    const changed = JSON.stringify(unique) !== JSON.stringify(ML.items);
+    const oldScroll = list.scrollTop;
+    const anchor = oldScroll > 0 ? [...messages.querySelectorAll('.ml-item')].find(el=>el.offsetTop+el.offsetHeight>=oldScroll) : null;
+    const anchorUid = anchor?.dataset.uid, anchorOffset = anchor ? anchor.offsetTop-oldScroll : 0;
+    ML.items = unique; ML.total = total; ML.hasMore = hasMore; ML.page = pages;
+    if (changed) {
+      mlRenderList();
+      const target = anchorUid && [...messages.querySelectorAll('.ml-item')].find(el=>el.dataset.uid===anchorUid);
+      list.scrollTop = oldScroll === 0 ? 0 : (target ? target.offsetTop-anchorOffset : oldScroll);
+    }
+    mlPaintScrollStatus(); mlRepaintTabs();
+    // Do not clear the opened body, selected mail, draft or search on background refresh.
+  } finally { ML.autoBusy = false; if (ML.livePending) queueMicrotask(mlDrainLiveUpdate); }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !ML.autoDisabled) mlDrainLiveUpdate(); });
+window.addEventListener('focus', () => { if (!ML.autoDisabled) mlDrainLiveUpdate(); });
+
 async function mlRefreshMailbox(button) {
+  if (ML.refreshing) return;
+  ML.refreshing = true;
+  ++ML.loadSeq; // Discard a background snapshot started before this manual refresh.
   button.disabled = true;
   const label = button.textContent;
   button.textContent = "正在刷新文件夹…";
@@ -577,7 +751,7 @@ async function mlRefreshMailbox(button) {
     if (folder !== ML.folder) { ML.uid = 0; mlViewEmpty(); }
     mlRepaintTabs();
     await mlLoad();
-  } finally { button.disabled = false; button.textContent = label; }
+  } finally { ML.refreshing = false; button.disabled = false; button.textContent = label; if (ML.livePending) mlDrainLiveUpdate(); }
 }
 
 function mlPickFolder(f) {
@@ -638,7 +812,7 @@ async function mlLoad(page) {
 
   let r;
   try {
-    r = ML.demo ? mlDemoList(page) : await apiGet(mlListUrl((page - 1) * ML.pageSize));
+    r = ML.demo ? mlDemoList(page) : await apiGet(mlListUrl((page - 1) * ML.pageSize), {cache:"no-store"});
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
@@ -666,6 +840,7 @@ async function mlLoad(page) {
   }
   ML.page = page;
   if (data.total != null) ML.total = data.total;
+  mlUpdateFolderCount(ML.folder, data);
   ML.hasMore = !!data.has_more;
   if (ML.uid && !ML.items.some((it) => it.uid === ML.uid)) {
     ML.uid = 0;
@@ -674,6 +849,7 @@ async function mlLoad(page) {
   if (!append) mlRenderList();
   mlPaintScrollStatus();
   mlRepaintTabs();
+  if (ML.livePending) queueMicrotask(mlDrainLiveUpdate);
 }
 
 function mlAppendItems(items) {

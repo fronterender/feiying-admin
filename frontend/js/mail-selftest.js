@@ -1,7 +1,9 @@
 /* Only loaded by mail-selftest.html. No real API helper, login, storage or network access. */
+// Deterministic fixture: browser hosts may keep the test tab backgrounded.
+Object.defineProperty(document, 'hidden', {configurable:true, get:()=>false});
 const SHIP = 'INBOX/&U9GNJ24FU1U-', ACK = 'INBOX/回执', UNKNOWN = 'INBOX/数量未知';
 const box = new Map();
-let failFolders = false, folderRequests = 0, listRequests = 0;
+let failFolders = false, folderRequests = 0, listRequests = 0, holdList = null;
 const preferences = new Map();
 function resetFixture() {
   box.clear(); preferences.clear(); listRequests = 0;
@@ -12,7 +14,7 @@ function resetFixture() {
     }));
   }
   failFolders = false;
-  mlResetMailboxView(); ML.demo = null; ML.active = 'fixture';
+  mlResetMailboxView(); ML.autoDisabled = true; ML.demo = null; ML.active = 'fixture';
   ML.accounts = [{id:'fixture',email:'模拟邮箱（仅本页）',has_password:true}];
 }
 // Use the actual client folder/list/read paths. Unknown paths never fall back to HTTP.
@@ -24,16 +26,22 @@ async function apiGet(path, options) {
     if (failFolders) throw new Error('模拟目录请求失败');
     const folders = [SHIP, ACK, UNKNOWN].map(name => ({name, count:name===UNKNOWN ? null : box.get(name).length}));
     folders.push({name:'Sent', count:0, role:'sent', selectable:true}, {name:'工作目录', selectable:false, count:null});
+    for (const [name,rows] of box) if (!folders.some(f=>f.name===name)) folders.push({name,count:rows.length,selectable:true});
     const visible = preferences.get(ML.active) || [];
-    return {success:true,data:{folders:folders.filter(f => visible.includes(f.name)),display_folders:preferences.get(ML.active) ?? null}};
+    const selected = folders.map(f=>{
+      const root=visible.find(n=>f.name===n||f.name.startsWith(n+'/'));
+      return {...f,root,delimiter:'/',depth:root&&f.name!==root?f.name.slice(root.length+1).split('/').length:0};
+    }).filter(f=>f.root);
+    return {success:true,data:{folders:selected,display_folders:preferences.get(ML.active) ?? null}};
   }
   const rows = box.get(q.get('folder'));
   if (!rows) throw new Error('未识别的原始 IMAP 目录路径');
   if (pathname === '/api/modules/mail/list') {
+    if (holdList) { const wait=holdList;holdList=null;await wait; }
     listRequests++;
     const items = rows.filter(m=>!q.get('q') || [m.subject,m.from,m.text].some(s=>s.includes(q.get('q'))));
     const start=Number(q.get('offset')), size=Number(q.get('limit'));
-    return {success:true,data:{items:items.slice(start,start+size).map(m=>({...m})),total:items.length,has_more:start+size<items.length}};
+    return {success:true,data:{items:items.slice(start,start+size).map(m=>({...m})),total:items.length,folder_total:rows.length,has_more:start+size<items.length}};
   }
   if (pathname === '/api/modules/mail/read') {
     const data = rows.find(m=>m.uid===Number(q.get('uid')));
@@ -118,6 +126,74 @@ async function runChecks() {
     await check('清空名单不加载其他目录邮件','无目录，无邮件',async()=>{await setVisible([]);return !buttons().length && !ids().length && !ML.hasMore && !ML.folder && !el('ml-view').textContent && !el('ml-messages').textContent?'无目录，无邮件':'仍显示未选目录'});
     await check('切换账号不串显示设置','新账号未设置不显示',async()=>{ML.active='other-fixture';await mlRefreshFolders();mlRepaintTabs();const ok=!buttons().length&&ML.displayFolders===null;ML.active='fixture';await mlRefreshFolders();mlRepaintTabs();return ok?'新账号未设置不显示':'设置串账号'});
     await check('重新手工输入名单后恢复显示','恢复4个目录',async()=>{await setVisible(null);return buttons().length===4 && Array.isArray(ML.displayFolders)?'恢复4个目录':'恢复失败'});
+    await check('指定根目录自动列出所有层级，不显示相似前缀兄弟','根及2级子目录可见，其他隐藏',async()=>{
+      const child=SHIP+'/二级文件夹',deep=child+'/三级文件夹';
+      box.set(child,[{...box.get(ACK)[0],uid:1,subject:'子目录邮件',text:'子目录正文'}]);box.set(deep,[]);box.set(SHIP+'其他',[]);
+      await setVisible([SHIP]);
+      const ok=buttons().length===3&&buttons().some(b=>b.dataset.folder===child&&b.dataset.depth==='1')&&buttons().some(b=>b.dataset.folder===deep&&b.dataset.depth==='2');
+      await pick(child);const read=ids().length===1&&ML.total===1;
+      await pick(deep);const empty=ids().length===0&&ML.total===0;
+      box.delete(child);box.delete(deep);box.delete(SHIP+'其他');await setVisible([SHIP,ACK]);
+      return ok&&read&&empty?'根及2级子目录可见，其他隐藏':'层级、邮件或范围不正确';
+    });
+    await check('没有名单时仍不显示子文件夹','无目录无邮件',async()=>{await setVisible([]);const ok=!buttons().length&&!ids().length;await setVisible([SHIP,ACK]);return ok?'无目录无邮件':'仍显示子目录'});
+    await check('列表与目录徽标用同一个最新总数','徽标与列表相等',async()=>{await pick(SHIP);box.get(SHIP).unshift({...box.get(SHIP)[0],uid:162});await mlLoad();return buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent===String(ML.total)?'徽标与列表相等':'徽标仍旧'});
+    await check('自动接收新邮件且保留已加载页数','163封完整，其他目录计数同步',async()=>{
+      await scrollPage();await scrollPage();
+      box.get(SHIP).unshift({...box.get(SHIP)[0],uid:163,subject:'自动新邮件'});
+      box.get(ACK).unshift({...box.get(ACK)[0],uid:6});
+      await mlAutoRefresh();
+      return ids().length===163&&ids()[0]===163&&new Set(ids()).size===163&&ML.total===163&&buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent==='163'&&buttons().find(b=>b.dataset.folder===ACK)?.querySelector('.ml-tab-badge')?.textContent==='6'?'163封完整，其他目录计数同步':`自动同步有缺漏：loaded=${ids().length},first=${ids()[0]},total=${ML.total},page=${ML.page},ship=${buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent},ack=${buttons().find(b=>b.dataset.folder===ACK)?.querySelector('.ml-tab-badge')?.textContent}`;
+    });
+    await check('自动刷新不打断已打开正文','正文和选中状态保留',async()=>{await mlOpen(1);const body=el('ml-view').innerHTML;await mlAutoRefresh();return ML.uid===1&&ML.view==='read'&&el('ml-view').innerHTML===body?'正文和选中状态保留':'正文被清空'});
+    await check('自动刷新保留搜索，徽标仍显示文件夹总数','搜索结果1封，徽标163',async()=>{el('ml-q').value='自动新邮件';mlSearch();await nextTurn();await mlAutoRefresh();const n=buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent;return ML.q==='自动新邮件'&&ML.total===1&&n==='163'?'搜索结果1封，徽标163':'搜索或总数错误'});
+    await check('清空名单后自动刷新不发任何邮件请求','零新请求',async()=>{await setVisible([]);const n=listRequests,f=folderRequests;await mlAutoRefresh();await setVisible([SHIP,ACK]);return listRequests===n+1&&folderRequests===f+1?'零新请求':'仍有后台读取'});
+    await check('刷新进行中不会叠加重复自动任务','一次目录请求',async()=>{let release;holdList=new Promise(r=>release=r);const before=folderRequests;const job=mlAutoRefresh();await nextTurn();await mlAutoRefresh();release();await job;return folderRequests===before+1?'一次目录请求':`请求重叠：before=${before},after=${folderRequests},busy=${ML.autoBusy},hidden=${document.hidden},loading=${ML.loading},refreshing=${ML.refreshing},demo=${!!ML.demo},names=${ML.displayFolders?.length},dialogs=${!!document.querySelector('.ml-folder-settings,.ml-collect')}`});
+    await check('自动刷新失败保留原列表','原列表不丢失',async()=>{const before=ids().join(',');failFolders=true;await mlAutoRefresh();failFolders=false;return ids().join(',')===before?'原列表不丢失':'列表丢失'});
+    await check('事件连接不创建定时邮件刷新且只建立一条SSE','一条长连接，零定时器',async()=>{
+      const Original=window.EventSource,interval=window.setInterval;let created=0;
+      class Fake {constructor(url){this.url=url;this.closed=false;created++;}close(){this.closed=true;}}
+      window.EventSource=Fake;window.setInterval=()=>{throw Error('不允许邮件轮询定时器')};ML.autoDisabled=false;
+      try {mlStartAutoRefresh();mlStartAutoRefresh();return created===1&&ML.liveSource.url.includes('/events?account=')?'一条长连接，零定时器':'重复或没有连接';}
+      finally {mlStopAutoRefresh();ML.autoDisabled=true;window.EventSource=Original;window.setInterval=interval;}
+    });
+    await check('收到SSE邮件事件才更新列表和徽标','新事件164封，旧连接忽略',async()=>{
+      const Original=window.EventSource;class Fake {constructor(url){this.url=url;}close(){this.closed=true;}}
+      window.EventSource=Fake;ML.autoDisabled=false;mlStartAutoRefresh();const source=ML.liveSource;
+      try {
+        const before=folderRequests;box.get(SHIP).unshift({...box.get(SHIP)[0],uid:164});
+        const idleNoQuery=folderRequests===before;
+        source.onmessage({data:JSON.stringify({type:'change',folder:SHIP,reason:'imap-idle'})});
+        for(let n=0;n<20&&(ML.autoBusy||ML.livePending);n++) await nextTurn();
+        const received=ML.total===164&&ids()[0]===164&&buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent==='164';
+        mlStopAutoRefresh();const last=folderRequests;source.onmessage({data:JSON.stringify({type:'change'})});await nextTurn();
+        return idleNoQuery&&received&&folderRequests===last?'新事件164封，旧连接忽略':'事件同步失败';
+      } finally {mlStopAutoRefresh();ML.autoDisabled=true;window.EventSource=Original;}
+    });
+    await check('不支持IDLE时显示错误，不降级轮询','错误可见，零邮件查询',async()=>{
+      const Original=window.EventSource;class Fake {constructor(url){}close(){}}window.EventSource=Fake;ML.autoDisabled=false;mlStartAutoRefresh();
+      try {const before=folderRequests;ML.liveSource.onmessage({data:JSON.stringify({type:'status',state:{folder:SHIP,status:'error',message:'服务器不支持 IMAP IDLE'}})});await nextTurn();return ML.liveStatus.includes('不支持')&&folderRequests===before?'错误可见，零邮件查询':'静默轮询或错误丢失';}
+      finally {mlStopAutoRefresh();ML.autoDisabled=true;window.EventSource=Original;}
+    });
+    await check('新邮件弹框包含发件人主题目录且重复事件不重复提示','弹框正确，重复忽略',async()=>{
+      const Original=window.Notification;let native=0;class Fake {static permission='granted';constructor(title,options){native++;this.title=title;this.options=options;}close(){}}window.Notification=Fake;
+      try {const event={folder:ACK,uid_validity:7,count:1,items:[{uid:100,from:'测试发件人 <test@example.invalid>',subject:'新附件通知'}]};
+        mlNotifyNewMail(event);mlNotifyNewMail(event);
+        const card=document.querySelector('.ml-mail-notice');const ok=document.querySelectorAll('.ml-mail-notice').length===1&&card.textContent.includes('测试发件人')&&card.textContent.includes('新附件通知')&&card.textContent.includes('回执')&&native===1;
+        card?.querySelectorAll('button')[1].click();return ok&&!document.querySelector('.ml-mail-notice')?'弹框正确，重复忽略':'弹框或去重错误';
+      } finally {window.Notification=Original;document.getElementById('ml-mail-notices')?.remove();}
+    });
+    await check('未授权桌面通知也保留页面弹框，正文不执行HTML','安全页面弹框可见',async()=>{
+      const Original=window.Notification;class Fake {static permission='denied';constructor(){throw Error('不允许原生通知')}}window.Notification=Fake;
+      try {mlNotifyNewMail({folder:ACK,uid_validity:7,items:[{uid:101,from:'测试员',subject:'<img src=x onerror=alert(1)>'}]});const card=document.querySelector('.ml-mail-notice');return card?.textContent.includes('<img')&&!card.querySelector('img')?'安全页面弹框可见':'未弹框或HTML被执行';}
+      finally {window.Notification=Original;document.getElementById('ml-mail-notices')?.remove();}
+    });
+    await check('非指定文件夹的新邮件不弹框','未弹框',()=>{mlNotifyNewMail({folder:'无关目录',uid_validity:7,items:[{uid:102,subject:'无关'}]});return !document.querySelector('.ml-mail-notice')?'未弹框':'提示了无关目录'});
+    await check('弹框点击查看可切换到对应目录和新邮件','切到回执并打开新信',async()=>{
+      box.get(ACK).unshift({...box.get(ACK)[0],uid:103,subject:'点击通知查看',text:'通知邮件正文'});
+      mlNotifyNewMail({folder:ACK,uid_validity:7,items:[box.get(ACK)[0]]});await document.querySelector('.ml-mail-notice button').onclick();
+      const ok=ML.folder===ACK&&ML.uid===103&&el('ml-read-body')?.textContent.includes('通知邮件正文');document.getElementById('ml-mail-notices')?.remove();return ok?'切到回执并打开新信':'未定位邮件';
+    });
     await pick(SHIP);
     el('summary').textContent=`${pass} / ${total} 项通过`;
   } catch(e) {el('summary').textContent='自测未完成：'+e.message;}

@@ -11,7 +11,7 @@ let chatHistory = [];
 /**
  * 后端地址（前后端分离的关键）。
  * 优先级：地址栏 ?api=http://host:port → 全局 __API_BASE__ → 自动推断。
- * 自动推断：同源 8899 或同源且无自定义端口时直连同源；其余情况（独立端口 / file://）指向本机 8899。
+ * 自动推断：通过服务器 IP/域名打开时连接同源后端；本机独立前端或 file:// 连接本机 8899。
  */
 const DEFAULT_API_BASE = "http://127.0.0.1:8899";
 const API_BASE = (() => {
@@ -21,8 +21,10 @@ const API_BASE = (() => {
     return window.__API_BASE__.replace(/\/$/, "");
   }
   if (location.protocol === "file:") return DEFAULT_API_BASE;
-  const sameHost = location.hostname === "127.0.0.1" || location.hostname === "localhost" || location.hostname === "";
-  if (sameHost && (location.port === "8899" || location.port === "")) return "";
+  const localHost = ['127.0.0.1', 'localhost', '[::1]', '::1', ''].includes(location.hostname);
+  // A remote device must never call its own loopback for the server's APIs/SSE.
+  if (!localHost && ['http:', 'https:'].includes(location.protocol)) return '';
+  if (localHost && (location.port === '8899' || location.port === '')) return '';
   return DEFAULT_API_BASE;
 })();
 

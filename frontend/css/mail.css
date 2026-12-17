@@ -25,6 +25,13 @@
   color: var(--muted);
 }
 
+/* New-mail alerts do not cover the reading pane with a blocking modal. */
+.ml-mail-notices { position:fixed; right:20px; bottom:20px; z-index:1100; width:min(360px,calc(100vw - 32px)); display:flex; flex-direction:column; gap:10px; max-height:70vh; overflow:auto; }
+.ml-mail-notice { background:#fff; border:1px solid #bfdbfe; border-left:4px solid #3b82f6; box-shadow:0 8px 28px rgba(0,0,0,.15); border-radius:10px; padding:14px; }
+.ml-mail-notice strong { color:#1d4ed8; font-size:15px; }
+.ml-mail-notice p { margin:8px 0 12px; white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.6; }
+.ml-mail-notice > div { display:flex; gap:8px; }
+
 /* ---------------- 登录 ---------------- */
 
 .ml-login {

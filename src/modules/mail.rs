@@ -3,7 +3,7 @@
 //! 数据落地：`.platform_data/mail/accounts.json`，走 secure_store 加密；
 //! 密码只在勾了「记住密码」时才写盘。
 //!
-//! 收发都现连一次 IMAP —— 不维护长连接，简单可靠，代价是每次操作多 1~2 秒。
+//! 普通读写请求独立连接；通知走 IMAP IDLE 长连接与 SSE，按指定子树监听。
 
 use crate::error::ApiResponse;
 use crate::modules::{ModuleContext, ModuleError, ModuleMeta, WorkModule};
@@ -18,6 +18,9 @@ use std::time::Duration;
 
 #[path = "mail_collect.rs"]
 mod collect;
+#[path = "mail_live.rs"]
+mod live;
+pub use live::{events, live_status};
 pub use collect::collect_data;
 
 fn data_dir() -> PathBuf {
@@ -93,7 +96,11 @@ fn load_store() -> Store {
 
 fn save_store(s: &Store) -> bool {
     match serde_json::to_string_pretty(s) {
-        Ok(t) => crate::secure_store::write_text(&accounts_path(), &t),
+        Ok(t) => {
+            let saved = crate::secure_store::write_text(&accounts_path(), &t);
+            if saved { live::invalidate(); }
+            saved
+        },
         Err(_) => false,
     }
 }
@@ -236,6 +243,9 @@ impl std::io::Write for Stream {
 type ImapSess = imap::Session<Stream>;
 
 fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
+    imap_session_interrupt(acc, pwd, None)
+}
+fn imap_session_interrupt(acc: &Account, pwd: &str, interrupt: Option<&live::Interrupt>) -> Result<ImapSess, String> {
     if acc.imap_host.trim().is_empty() {
         return Err("没填 IMAP 服务器".into());
     }
@@ -247,6 +257,7 @@ fn imap_session(acc: &Account, pwd: &str) -> Result<ImapSess, String> {
         .ok_or_else(|| format!("服务器地址 {addr} 没有解析结果"))?;
     let tcp = TcpStream::connect_timeout(&sock, Duration::from_secs(12))
         .map_err(|e| format!("连不上 {}：{e}", acc.imap_host))?;
+    if let Some(interrupt) = interrupt { interrupt.register(&tcp)?; }
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
 
@@ -476,8 +487,9 @@ fn imap_list(
     limit: usize,
 ) -> Result<Value, String> {
     let mut s = imap_session(acc, pwd)?;
-    s.examine(folder)
+    let mailbox = s.examine(folder)
         .map_err(|e| format!("只读打开文件夹 {folder} 失败：{}", imap_error(e)))?;
+    let folder_total = mailbox.exists;
     let mut uids: Vec<u32> = s
         .uid_search(query)
         .map_err(|e| format!("搜索失败：{e}"))?
@@ -492,6 +504,7 @@ fn imap_list(
         return Ok(json!({
             "items": [],
             "total": 0,
+            "folder_total": folder_total,
             "offset": 0,
             "has_more": false,
         }));
@@ -513,6 +526,7 @@ fn imap_list(
     Ok(json!({
         "items": items,
         "total": total_all,
+        "folder_total": folder_total,
         "offset": start,
         "has_more": end < total_all,
     }))
@@ -680,6 +694,42 @@ mod folder_tests {
     use std::net::TcpListener;
 
     #[test]
+    fn selected_roots_include_all_descendants_without_siblings() {
+        for delimiter in ["/", "."] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr=listener.local_addr().unwrap();
+            let root="Root"; let child=format!("Root{delimiter}Child"); let grand=format!("{child}{delimiter}Deep");
+            let (c,g)=(child.clone(),grand.clone());
+            let server=std::thread::spawn(move || {
+                let (mut stream,_) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(stream.try_clone().unwrap());
+                write!(stream,"* OK fixture\r\n").unwrap();
+                for (expected,reply) in [
+                    ("LOGIN".to_string(),String::new()),
+                    ("LIST \"\" \"Root\"".into(),format!("* LIST (\\Noselect) \"{delimiter}\" Root\r\n")),
+                    (format!("LIST \"\" \"Root{delimiter}*\""),format!("* LIST () \"{delimiter}\" \"{c}\"\r\n* LIST () \"{delimiter}\" \"{g}\"\r\n* LIST () \"{delimiter}\" RootOther\r\n")),
+                    (format!("STATUS \"{c}\" (MESSAGES)"),format!("* STATUS \"{c}\" (MESSAGES 0)\r\n")),
+                    (format!("STATUS \"{g}\" (MESSAGES)"),format!("* STATUS \"{g}\" (MESSAGES 3)\r\n")),
+                ] {
+                    let mut line=String::new();reader.read_line(&mut line).unwrap();
+                    let (tag,cmd)=line.trim_end().split_once(' ').unwrap();
+                    if expected=="LOGIN" {assert!(cmd.starts_with("LOGIN"))}else{assert_eq!(cmd,expected);}
+                    write!(stream,"{reply}{tag} OK done\r\n").unwrap();
+                }
+            });
+            let mut client=imap::Client::new(TcpStream::connect(addr).unwrap()); client.read_greeting().unwrap();
+            let mut session=client.login("fixture","fixture").map_err(|(e,_)|e).unwrap();
+            let data=selected_folder_tree(&mut session,&[root.into()]).unwrap();
+            assert_eq!(data.len(),3);
+            let r=data.iter().find(|v|v["name"]==root).unwrap();assert_eq!(r["selectable"],false);
+            let c=data.iter().find(|v|v["name"]==child).unwrap();assert_eq!(c["count"],0);assert_eq!(c["depth"],1);
+            let g=data.iter().find(|v|v["name"]==grand).unwrap();assert_eq!(g["count"],3);assert_eq!(g["depth"],2);assert_eq!(g["root"],root);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn manual_folder_lookup_never_lists_all_and_encodes_prefix() {
         assert_eq!(encode_folder_name("发货清单"), "&U9GNJ24FU1U-");
         assert_eq!(encode_folder_name("INBOX/&U9GNJ24FU1U-"), "INBOX/&U9GNJ24FU1U-");
@@ -811,6 +861,7 @@ mod folder_tests {
         for (offset, size, more) in [(0, 80, true), (80, 80, true), (160, 1, false)] {
             let page = imap_list(&acc, "fixture", FOLDER, "ALL", offset, 80).unwrap();
             assert_eq!(page["total"], 161);
+            assert_eq!(page["folder_total"], 161);
             assert_eq!(page["has_more"], more);
             let items = page["items"].as_array().unwrap();
             assert_eq!(items.len(), size);
@@ -1195,7 +1246,7 @@ fn encode_folder_name(name: &str) -> String {
 fn exact_folder<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, name: &str) -> Result<bool, String> {
     let pattern = format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""));
     let found = s.list(None::<&str>, Some(&pattern)).map_err(|e| format!("验证指定文件夹失败：{}", imap_error(e)))?;
-    Ok(found.iter().any(|mb| mb.name() == name && !mb.attributes().contains(&imap::types::NameAttribute::NoSelect)))
+    Ok(found.iter().any(|mb| mb.name() == name)) // A hierarchy-only root may contain selectable descendants.
 }
 fn resolve_selected_folders<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, inputs: &[String]) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
@@ -1226,6 +1277,47 @@ fn selected_folder_counts<T: std::io::Read + std::io::Write>(s: &mut imap::Sessi
     }).collect()
 }
 
+fn folder_pattern(name: &str) -> String {
+    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+// Enumerate only root + root<delimiter>*, never LIST "" "*".
+fn selected_folder_tree<T: std::io::Read + std::io::Write>(s: &mut imap::Session<T>, roots: &[String]) -> Result<Vec<Value>, String> {
+    use imap::types::NameAttribute;
+    let mut folders = std::collections::BTreeMap::<String, Value>::new();
+    for root in roots {
+        if root.is_empty() || root.contains(['*','%','\r','\n','\0']) { return Err("指定根目录格式不正确".into()); }
+        let exact = s.list(None::<&str>, Some(&folder_pattern(root))).map_err(|e| format!("读取指定根目录失败：{}", imap_error(e)))?;
+        let mb = exact.iter().find(|mb| mb.name() == root).ok_or_else(||format!("指定文件夹已不存在：{root}"))?;
+        let delimiter = mb.delimiter().map(str::to_string);
+        let mut append = |mb: &imap::types::Name| {
+            let name = mb.name();
+            let relative = if name == root { "" } else if let Some(d) = delimiter.as_ref().filter(|d| !d.is_empty()) {
+                let Some(relative) = name.strip_prefix(&format!("{root}{d}")) else { return; };
+                relative
+            } else { return; };
+            let custom = |flag: &str| mb.attributes().iter().any(|a| matches!(a, NameAttribute::Custom(v) if v.eq_ignore_ascii_case(flag)));
+            let selectable = !(mb.attributes().contains(&NameAttribute::NoSelect) || custom("\\Noselect") || custom("\\NonExistent"));
+            let depth = if relative.is_empty() {0} else {1 + delimiter.as_ref().map(|d|relative.matches(d.as_str()).count()).unwrap_or(0)};
+            let parent = delimiter.as_ref().and_then(|d| name.rsplit_once(d.as_str()).map(|(p,_)|p)).unwrap_or("");
+            let value = json!({"name":name,"root":root,"delimiter":delimiter,"parent":parent,"depth":depth,"selectable":selectable,"role":if name.eq_ignore_ascii_case("INBOX") {"inbox"} else if custom("\\Sent") {"sent"} else {""},"count":null});
+            // An overlapping explicitly chosen child is its own root, not duplicated.
+            if !folders.contains_key(name) || name == root { folders.insert(name.to_string(), value); }
+        };
+        append(mb);
+        if let Some(d) = delimiter.as_ref().filter(|d| !d.is_empty()) {
+            let pattern = folder_pattern(&format!("{root}{d}*"));
+            let descendants = s.list(None::<&str>, Some(&pattern)).map_err(|e|format!("读取子文件夹失败：{}",imap_error(e)))?;
+            for mb in descendants.iter() { append(mb); }
+        }
+    }
+    let selectable: Vec<String> = folders.values().filter(|f|f["selectable"] == true).filter_map(|f|f["name"].as_str().map(str::to_string)).collect();
+    for count in selected_folder_counts(s, &selectable) {
+        if let Some(folder) = count["name"].as_str().and_then(|name|folders.get_mut(name)) { folder["count"] = count["count"].clone(); }
+    }
+    Ok(folders.into_values().collect())
+}
+
 pub async fn folders() -> Json<ApiResponse<Value>> {
     let Some(acc) = active_account() else {
         return ApiResponse::fail("先登录邮箱");
@@ -1239,9 +1331,10 @@ pub async fn folders() -> Json<ApiResponse<Value>> {
     let pwd = acc.password.clone();
     let r = tokio::task::spawn_blocking(move || {
         let mut s = imap_session(&acc, &pwd)?;
-        let counts = selected_folder_counts(&mut s, &names);
+        let counts = selected_folder_tree(&mut s, &names);
         let _ = s.logout();
-        Ok::<_, String>(counts)
+        if let Ok(tree) = &counts { live::observe_tree(&acc,&names,tree); }
+        counts
     })
         .await
         .unwrap_or_else(|e| Err(format!("取文件夹线程异常：{e}")));

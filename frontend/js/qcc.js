@@ -4,13 +4,13 @@ function renderQcc() {
   area.innerHTML = `
     <div class="lm-wrap qcc-wrap">
       <form class="lm-card" id="qcc-form">
-        <div class="lm-head"><div class="lm-title">企业查询 <span class="lm-tag">无头浏览器</span></div>
+        <div class="lm-head"><div class="lm-title">企业查询 <span class="lm-tag">本机浏览器</span></div>
           <button type="submit" class="lm-btn">执行</button></div>
         <div class="lm-form">
           <label class="lm-f wide"><span>网址</span><input name="url" type="url" value="https://www.tianyancha.com/" required></label>
           <label class="lm-f wide"><span>企业名称</span><input name="company" type="text" maxlength="120" required placeholder="输入企业名称，例如某某科技有限公司"></label>
         </div>
-        <div class="lm-hint">支持天眼查和企查查官网首页。查询会在当前浏览器的新标签页中打开并自动操作；遇到登录、验证或会员限制会停止，并保留各步骤截图。</div>
+        <div class="lm-hint">点击「执行」只在本机浏览器打开所选官网的新标签页，不使用无头浏览器、不后台操作，也不自动关闭页面。请先查看打开效果，再在官网手工搜索企业。</div>
       </form>
       <section class="lm-card" aria-labelledby="qcc-result-title">
         <div class="lm-head"><h2 class="lm-title" id="qcc-result-title">执行结果</h2></div>
@@ -27,10 +27,8 @@ function renderQcc() {
   const status = document.getElementById("qcc-status");
   const list = document.getElementById("qcc-results");
   const official = document.getElementById("qcc-official");
-  const submit = form.querySelector('button[type="submit"]');
   form.onsubmit = async (event) => {
     event.preventDefault();
-    if (submit.disabled) return;
     const company = form.elements.company.value.trim();
     const url = form.elements.url.value.trim();
     if (!company) { status.textContent = "请输入企业名称。"; return; }
@@ -46,60 +44,21 @@ function renderQcc() {
       list.hidden = official.hidden = true;
       return;
     }
-    submit.disabled = true;
-    submit.textContent = "查询中…";
-    form.setAttribute("aria-busy", "true");
-    status.className = "lm-empty";
-    status.textContent = "正在当前浏览器新标签打开所选网站并查询企业，请稍候…";
+    // Open synchronously in the user's click gesture, using the normal local
+    // browser. This preview mode never calls the backend/CDP/headless runner.
     list.replaceChildren();
-    list.hidden = official.hidden = true;
+    list.hidden = true;
+    official.hidden = false;
     renderQccShots(null);
     try {
-      const r = await apiPost("/api/modules/qcc/search", { url, company }, { timeout: 95000 });
-      if (!form.isConnected) return;
-      if (!r?.success) throw new Error(r?.message || "未收到有效的查询响应");
-      const data = r.data;
-      renderQccShots(data?.screenshots);
-      if (data?.status !== "ok") {
-        status.textContent = data?.message || "未获得查询结果。";
-        official.hidden = false;
-        return;
-      }
-      for (const entry of data.firms || []) {
-        const li = document.createElement("li");
-        const name = document.createElement("strong");
-        name.textContent = entry.name;
-        try {
-          const link = new URL(entry.url);
-          const tyc = ["https://www.tianyancha.com", "https://tianyancha.com"].includes(link.origin);
-          const qcc = ["https://www.qcc.com", "https://qcc.com"].includes(link.origin);
-          const detail = (tyc && /^\/company\/\d+\/?$/.test(link.pathname)) || (qcc && /^\/firm\/[\w-]+(?:\.html)?\/?$/.test(link.pathname));
-          if (detail && !link.username && !link.password) {
-            const a = document.createElement("a");
-            a.href = link.href;
-            a.target = "_blank";
-            a.rel = "noopener noreferrer";
-            a.append(name);
-            li.append(a);
-          } else li.append(name);
-        } catch { li.append(name); }
-        if (entry.details) {
-          const detail = document.createElement("p");
-          detail.textContent = entry.details;
-          li.append(detail);
-        }
-        list.append(li);
-      }
-      status.textContent = `“${company}” · ${data.site || "所选网站"} · 展示当前结果页的 ${list.children.length} 条记录` + (data.closed_ads ? ` · 已关闭 ${data.closed_ads} 个促销弹窗` : "");
-      list.hidden = !list.children.length;
+      // noopener can legitimately return null even when the tab opened; do not
+      // misreport it as a popup failure or leave a blank intermediate tab.
+      window.open(official.href, "_blank", "noopener,noreferrer");
+      status.className = "lm-empty";
+      status.textContent = `已请求在本机浏览器新标签页打开官网，页面不会自动关闭。待查询企业：${company}。本次仅打开官网，请在网站中手工搜索；不执行后台自动查询，也不采集结果或截图。若未看到新页面，请点击下方官网链接。`;
     } catch (error) {
       status.className = "lm-empty bad";
-      status.textContent = error.name === "AbortError" ? "等待查询结果超时，请稍后重试。" : `查询失败：${error.message}`;
-      official.hidden = false;
-    } finally {
-      form.removeAttribute("aria-busy");
-      submit.disabled = false;
-      submit.textContent = "执行";
+      status.textContent = "未能自动打开新标签页，请点击下方官网链接。没有启动后台查询。";
     }
   };
   renderQccShots(null);
@@ -116,7 +75,7 @@ function renderQccShots(shots) {
   if (!box) return;
   const list = Array.isArray(shots) ? shots : [];
   if (!list.length) {
-    box.innerHTML = '<div class="lm-empty">本次未取得页面截图，请查看执行结果。</div>';
+    box.innerHTML = '<div class="lm-empty">本机打开模式不采集截图，请直接查看浏览器中的官网页面。</div>';
     return;
   }
   box.innerHTML = `<div class="lm-shot-summary">共 ${list.length} 步 · 点击步骤可展开大图</div>
