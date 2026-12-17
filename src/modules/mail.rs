@@ -489,7 +489,7 @@ fn imap_list(
     let mut s = imap_session(acc, pwd)?;
     let mailbox = s.examine(folder)
         .map_err(|e| format!("只读打开文件夹 {folder} 失败：{}", imap_error(e)))?;
-    let folder_total = mailbox.exists;
+    let initial_total = mailbox.exists;
     let mut uids: Vec<u32> = s
         .uid_search(query)
         .map_err(|e| format!("搜索失败：{e}"))?
@@ -497,6 +497,14 @@ fn imap_list(
         .collect();
     uids.sort_unstable_by(|a, b| b.cmp(a));
     let total_all = uids.len();
+    // SEARCH runs after EXAMINE: an unsolicited EXISTS can lag the actual UID set.
+    // For ALL, use its exact count (also handles deletions); filtered results only
+    // establish a lower bound and must not replace the full mailbox count.
+    let folder_total = if query.trim().eq_ignore_ascii_case("ALL") {
+        total_all as u64
+    } else {
+        u64::from(initial_total).max(total_all as u64)
+    };
     let limit = limit.max(1);
 
     if uids.is_empty() {
@@ -936,6 +944,27 @@ mod folder_tests {
         }
         assert_eq!(ids, (1..=161).rev().collect::<Vec<_>>());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn search_snapshot_corrects_stale_exists_for_additions_and_deletions() {
+        for (reported,query,uids,expected) in [(3,"ALL",6,6),(6,"ALL",3,3),(6,"TEXT \"match\"",1,6),(3,"TEXT \"match\"",6,6),(3,"ALL",0,0)] {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();let port=listener.local_addr().unwrap().port();
+            let server=std::thread::spawn(move||{
+                let (mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(stream.try_clone().unwrap());write!(stream,"* OK fixture\r\n").unwrap();
+                loop {let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);let(tag,cmd)=line.trim_end().split_once(' ').unwrap();
+                    let data=if cmd.starts_with("LOGIN "){String::new()}else if cmd=="CAPABILITY"{"* CAPABILITY IMAP4rev1\r\n".into()}
+                    else if cmd=="EXAMINE \"INBOX\""{format!("* {reported} EXISTS\r\n")}
+                    else if cmd==format!("UID SEARCH {query}"){if uids==0{"* SEARCH\r\n".into()}else{format!("* SEARCH {}\r\n",(1..=uids).map(|u|u.to_string()).collect::<Vec<_>>().join(" "))}}
+                    else if let Some(fetch)=cmd.strip_prefix("UID FETCH "){fetch.split_once(' ').unwrap().0.split(',').map(|u|format!("* {u} FETCH (UID {u} FLAGS () RFC822.SIZE 12)\r\n")).collect::<String>()}
+                    else if cmd=="LOGOUT"{write!(stream,"* BYE done\r\n{tag} OK done\r\n").unwrap();break;}else{panic!("unexpected {cmd}")};
+                    write!(stream,"{data}{tag} OK done\r\n").unwrap();
+                }
+            });
+            let acc=Account{email:"fixture@example.invalid".into(),imap_host:"127.0.0.1".into(),imap_port:port,..Default::default()};
+            let page=imap_list(&acc,"fixture","INBOX",query,0,80).unwrap();assert_eq!(page["total"],uids);assert_eq!(page["folder_total"],expected);server.join().unwrap();
+        }
     }
 
     // Exercise the real imap crate, including where it delivers STATUS responses.

@@ -9,6 +9,7 @@ const ML = {
   folder: "INBOX",
   folders: [],    // name 是服务器原始路径；count 为 null 表示数量未知
   folderAccount: "", folderError: "", folderSeq: 0,
+  folderCountRevisions: new Map(), // Prevent an older directory response replacing a newer list count.
   displayFolders: null, // null = not configured, [] = none; both show no folders
   items: [],
   total: null,    // 当前视图邮件总数
@@ -47,6 +48,7 @@ function mlDemoData() {
 function mlResetMailboxView() {
   mlStopAutoRefresh();
   ML.readData=null;
+  ML.folderCountRevisions.clear();
   Object.assign(ML, { folder: "INBOX", folders: [], items: [], total: null,
     folderError: "", folderAccount: "", displayFolders: null, hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
   ++ML.folderSeq;
@@ -124,15 +126,22 @@ async function mlRefreshAccounts() {
 async function mlRefreshFolders() {
   const account = ML.active, seq = ++ML.folderSeq;
   if (ML.demo || ML.folderAccount !== account) {
+    ML.folderCountRevisions.clear();
     ML.folders = []; ML.folderError = ""; ML.folderAccount = account;
     ML.displayFolders = ML.demo?.displayFolders ?? null;
   }
   if (ML.demo) return;
+  const countRevisions = new Map(ML.folderCountRevisions);
   try {
     const r = await apiGet("/api/modules/mail/folders", { cache: "no-store" });
     if (ML.demo || account !== ML.active || seq !== ML.folderSeq) return;
     if (!r?.success || !Array.isArray(r.data?.folders)) throw new Error(r?.message || "服务没有返回文件夹列表");
-    ML.folders = r.data.folders;
+    const previous = new Map(ML.folders.map(folder => [folder.name, folder]));
+    ML.folders = r.data.folders.map(folder => {
+      const old = previous.get(folder.name);
+      return old && ML.folderCountRevisions.get(folder.name) !== countRevisions.get(folder.name)
+        ? {...folder, count: old.count} : folder;
+    });
     ML.displayFolders = Array.isArray(r.data.display_folders) ? r.data.display_folders : null;
     ML.folderError = "";
   } catch (e) {
@@ -519,7 +528,7 @@ function mlFoldersHtml() {
     return `<button type="button" class="ml-folder-node ${on ? "on" : ""}" data-folder="${mlEsc(f.name)}" style="${indent}" data-depth="${depth}"
       aria-current="${on ? "page" : "false"}" aria-controls="ml-list" onclick="mlPickFolder(this.dataset.folder)" title="${title}">
       <span class="ml-folder-name">${label}</span>
-      ${Number.isInteger(f.count) ? `<span class="ml-tab-badge">${f.count}</span>` : ""}
+      ${Number.isInteger(f.count) ? `<span class="ml-tab-badge" title="邮件总数：${f.count}" aria-label="邮件总数：${f.count}">${f.count}</span>` : ""}
     </button>`;
   }).join("");
   return items ? `<div class="ml-folder-section">${notice}${items}</div>` : notice;
@@ -666,10 +675,18 @@ function mlStartAutoRefresh() {
   };
   source.onerror = () => { if (source === ML.liveSource) { ML.liveStatus = '邮件推送连接中断，正在重连…'; mlPaintLiveStatus(); } };
 }
-function mlUpdateFolderCount(name, data) {
-  const n = Number.isInteger(data.folder_total) ? data.folder_total : (!ML.q && Number.isInteger(data.total) ? data.total : null);
+function mlUpdateFolderCount(name, data, query = ML.q) {
+  const valid = n => Number.isSafeInteger(n) && n >= 0;
+  // SEARCH ALL runs after EXAMINE and reflects the same snapshot as the list.
+  // EXAMINE/STATUS may lag (e.g. 3) while SEARCH already returns 6 UIDs.
+  // A filtered search is not the mailbox total; it is only a lower bound.
+  let n = !query && valid(data.total) ? data.total : (valid(data.folder_total) ? data.folder_total : null);
+  if (query && n !== null && valid(data.total)) n = Math.max(n, data.total);
   const folder = ML.folders.find(f => f.name === name);
-  if (folder && n !== null) folder.count = n;
+  if (folder && n !== null) {
+    folder.count = n;
+    ML.folderCountRevisions.set(name, (ML.folderCountRevisions.get(name) || 0) + 1);
+  }
 }
 async function mlAutoRefresh() {
   const list = document.getElementById('ml-list');
@@ -687,9 +704,10 @@ async function mlAutoRefresh() {
       }
       return;
     }
-    mlRepaintTabs(); // Update every folder's count, not just the currently selected one.
-    if (!ML.folder) return;
-    const items = []; let total = null, hasMore = false, pages = Math.max(1,oldPages);
+    // Commit the selected-folder count together with the refreshed list, never
+    // briefly paint an older STATUS count over the currently displayed snapshot.
+    if (!ML.folder) { mlRepaintTabs(); return; }
+    const items = []; let total = null, countData = null, hasMore = false, pages = Math.max(1,oldPages);
     for (let page = 1; page <= pages; page++) {
       const r = await apiGet(mlListUrl((page-1)*ML.pageSize), {cache:'no-store'});
       if (!current()) return;
@@ -699,7 +717,7 @@ async function mlAutoRefresh() {
         total = data.total ?? null;
         const added = Number.isInteger(total) && Number.isInteger(oldTotal) ? Math.max(0,total-oldTotal) : 0;
         pages = Math.max(pages,Math.ceil((loaded+added)/ML.pageSize));
-        mlUpdateFolderCount(folder,data);
+        countData = data;
       }
       items.push(...(data.items || [])); hasMore = !!data.has_more;
       if (!hasMore) { pages = page; break; }
@@ -713,6 +731,7 @@ async function mlAutoRefresh() {
     const anchor = oldScroll > 0 ? [...messages.querySelectorAll('.ml-item')].find(el=>el.offsetTop+el.offsetHeight>=oldScroll) : null;
     const anchorUid = anchor?.dataset.uid, anchorOffset = anchor ? anchor.offsetTop-oldScroll : 0;
     ML.items = unique; ML.total = total; ML.hasMore = hasMore; ML.page = pages;
+    if (countData) mlUpdateFolderCount(folder, countData, q);
     if (changed) {
       mlRenderList();
       const target = anchorUid && [...messages.querySelectorAll('.ml-item')].find(el=>el.dataset.uid===anchorUid);
@@ -786,6 +805,7 @@ async function mlLoad(page) {
   page = page || 1;
   const append = page > 1;
   const seq = ++ML.loadSeq;
+  const account = ML.active, folder = ML.folder, query = ML.q;
 
   if (!append) {
     ML.page = 1;
@@ -804,7 +824,7 @@ async function mlLoad(page) {
   } catch (e) {
     r = { success: false, message: "连不上本地服务：" + e.message };
   }
-  if (seq !== ML.loadSeq || !messages.isConnected) return;
+  if (seq !== ML.loadSeq || !messages.isConnected || account !== ML.active || folder !== ML.folder || query !== ML.q) return;
   ML.loading = false;
   messages.removeAttribute("aria-busy");
   if (!r || !r.success) {
@@ -828,7 +848,7 @@ async function mlLoad(page) {
   }
   ML.page = page;
   if (data.total != null) ML.total = data.total;
-  mlUpdateFolderCount(ML.folder, data);
+  mlUpdateFolderCount(folder, data, query);
   ML.hasMore = !!data.has_more;
   if (ML.uid && !ML.items.some((it) => it.uid === ML.uid)) {
     ML.uid = 0;

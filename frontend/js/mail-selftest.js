@@ -4,6 +4,7 @@ Object.defineProperty(document, 'hidden', {configurable:true, get:()=>false});
 const SHIP = 'INBOX/&U9GNJ24FU1U-', ACK = 'INBOX/回执', UNKNOWN = 'INBOX/数量未知';
 const box = new Map();
 let failFolders = false, folderRequests = 0, listRequests = 0, holdList = null;
+let holdFolders = null, overrideFolderTotal = null;
 const preferences = new Map();
 function resetFixture() {
   box.clear(); preferences.clear(); listRequests = 0;
@@ -32,6 +33,7 @@ async function apiGet(path, options) {
       const root=visible.find(n=>f.name===n||f.name.startsWith(n+'/'));
       return {...f,root,delimiter:'/',depth:root&&f.name!==root?f.name.slice(root.length+1).split('/').length:0};
     }).filter(f=>f.root);
+    if (holdFolders) { const wait=holdFolders;holdFolders=null;await wait; }
     return {success:true,data:{folders:selected,display_folders:preferences.get(ML.active) ?? null}};
   }
   const rows = box.get(q.get('folder'));
@@ -41,7 +43,7 @@ async function apiGet(path, options) {
     listRequests++;
     const items = rows.filter(m=>!q.get('q') || [m.subject,m.from,m.text].some(s=>s.includes(q.get('q'))));
     const start=Number(q.get('offset')), size=Number(q.get('limit'));
-    return {success:true,data:{items:items.slice(start,start+size).map(m=>({...m})),total:items.length,folder_total:rows.length,has_more:start+size<items.length}};
+    return {success:true,data:{items:items.slice(start,start+size).map(m=>({...m})),total:items.length,folder_total:overrideFolderTotal ?? rows.length,has_more:start+size<items.length}};
   }
   if (pathname === '/api/modules/mail/read') {
     const data = rows.find(m=>m.uid===Number(q.get('uid')));
@@ -169,6 +171,36 @@ async function runChecks() {
         mlStopAutoRefresh();const last=folderRequests;source.onmessage({data:JSON.stringify({type:'change'})});await nextTurn();
         return idleNoQuery&&received&&folderRequests===last?'新事件164封，旧连接忽略':'事件同步失败';
       } finally {mlStopAutoRefresh();ML.autoDisabled=true;window.EventSource=Original;}
+    });
+    await check('复现旧EXISTS数量3但最新列表6封','列表6封，徽标6',async()=>{
+      await pick(ACK); const folder=ML.folders.find(f=>f.name===ACK);folder.count=3;mlRepaintTabs();overrideFolderTotal=3;
+      try {await mlLoad();return ML.total===6&&ids().length===6&&buttons().find(b=>b.dataset.folder===ACK)?.querySelector('.ml-tab-badge')?.textContent==='6'?'列表6封，徽标6':'列表与徽标仍不同';}
+      finally {overrideFolderTotal=null;await pick(SHIP);}
+    });
+    await check('邮件删除后徽标也减少，不保留历史最大值','数量准确减少',()=>{
+      const folder=ML.folders.find(f=>f.name===SHIP),old=folder.count;
+      try {mlUpdateFolderCount(SHIP,{total:2,folder_total:99},'');mlRepaintTabs();return folder.count===2&&buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent==='2'?'数量准确减少':'仍使用过期较大数字';}
+      finally {mlUpdateFolderCount(SHIP,{total:old},'');mlRepaintTabs();}
+    });
+    await check('旧目录响应不能覆盖更新后的列表计数','新计数保留，后续新目录响应可减少',async()=>{
+      const folder=ML.folders.find(f=>f.name===SHIP),old=folder.count;let release;
+      holdFolders=new Promise(r=>release=r);const job=mlRefreshFolders();
+      mlUpdateFolderCount(SHIP,{total:old+1},'');release();await job;mlRepaintTabs();
+      const kept=buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent===String(old+1);
+      await mlRefreshFolders();mlRepaintTabs();return kept&&ML.folders.find(f=>f.name===SHIP).count===old?'新计数保留，后续新目录响应可减少':'旧响应覆盖或计数无法减少';
+    });
+    await check('过滤结果不冒充文件夹总数，未知数不归零','搜索总数独立，未知数保留',()=>{
+      const folder=ML.folders.find(f=>f.name===SHIP),old=folder.count;
+      try {mlUpdateFolderCount(SHIP,{total:1,folder_total:old},'关键词');const correct=folder.count===old;mlUpdateFolderCount(SHIP,{total:0},'关键词');return correct&&folder.count===old?'搜索总数独立，未知数保留':'过滤数覆盖总数';}
+      finally {mlUpdateFolderCount(SHIP,{total:old},'');}
+    });
+    await check('推送后旧EXISTS也不导致徽标滞后','推送同步列表和总量',async()=>{
+      const Original=window.EventSource;class Fake {constructor(url){this.url=url;}close(){}}
+      window.EventSource=Fake;ML.autoDisabled=false;mlStartAutoRefresh();overrideFolderTotal=3;
+      try {ML.liveSource.onmessage({data:JSON.stringify({type:'change',folder:SHIP,reason:'imap-idle'})});
+        for(let n=0;n<20&&(ML.autoBusy||ML.livePending);n++)await nextTurn();
+        return ML.total===164&&buttons().find(b=>b.dataset.folder===SHIP)?.querySelector('.ml-tab-badge')?.textContent==='164'?'推送同步列表和总量':'推送数量滞后';
+      } finally {mlStopAutoRefresh();ML.autoDisabled=true;window.EventSource=Original;overrideFolderTotal=null;}
     });
     await check('不支持IDLE时显示错误，不降级轮询','错误可见，零邮件查询',async()=>{
       const Original=window.EventSource;class Fake {constructor(url){}close(){}}window.EventSource=Fake;ML.autoDisabled=false;mlStartAutoRefresh();
