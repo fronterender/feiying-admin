@@ -2,7 +2,7 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
 <title>邮箱自测 · MD 邮箱</title>
-<link rel="stylesheet" href="css/base.css"><link rel="stylesheet" href="css/mail.css?v=5.68">
+<link rel="stylesheet" href="css/base.css"><link rel="stylesheet" href="css/mail.css?v=5.75">
 <style>
 body{overflow:auto;height:auto;min-height:100vh}main{width:min(1080px,100%);margin:auto;padding:18px}h1{font-size:22px;margin:0}.top,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.top{justify-content:space-between}.top a{color:var(--primary)}p{color:var(--sub);line-height:1.65}.summary{font-weight:600}.report{background:white;border:1px solid var(--line);border-radius:10px;margin:12px 0;padding:12px}.report li{padding:4px}.pass{color:#166534}.fail{color:#a12828}#ml-root{height:clamp(430px,60vh,720px);border:1px solid var(--line);border-radius:10px;overflow:hidden}.ml-bar .ml-btn:not([onclick^="mlRefreshMailbox"]),.ml-read-meta .ml-btn{display:none}.ml-bar{flex-wrap:wrap;height:auto;padding:8px}.ml-list-wrap{width:46%}.ml-main{margin-bottom:0}@media(max-width:700px){main{padding:10px}.ml-list-wrap{width:52%}.ml-view{min-width:0}}
 </style></head><body><main>
@@ -11,4 +11,4 @@ body{overflow:auto;height:auto;min-height:100vh}main{width:min(1080px,100%);marg
 <div class="actions"><button type="button" class="btn btn-primary" id="run">运行全部自测</button><span id="summary" class="summary" role="status">准备就绪</span></div>
 <details class="report" open><summary>逐项结果（预期 / 实际）</summary><ol id="results"></ol></details>
 <section class="ml-root" id="ml-root" aria-label="模拟邮箱"></section><div id="toast" role="status"></div>
-</main><script src="js/ui.js"></script><script src="js/mail.js?v=6.00"></script><script src="js/mail-selftest.js?v=19"></script></body></html>
+</main><script src="js/ui.js"></script><script src="js/mail-logistics.js?v=1"></script><script src="js/mail.js?v=6.11"></script><script src="js/mail-selftest.js?v=29"></script></body></html>

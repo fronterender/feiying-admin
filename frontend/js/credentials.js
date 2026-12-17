@@ -215,6 +215,7 @@ async function openCredentials() {
   }
   document.getElementById("content").innerHTML = `
     <div class="cred-page">
+      <div class="cred-oauth-help" role="note"><strong>用户授权与自动续期</strong><span>应用管理员需在开发者后台的「权限管理 → API权限」开通 offline_access（持续访问已授权的数据）并发布生效。授权页提示20027表示所选应用尚未开通所请求的权限，刷新不能修复；若安全设置中有刷新 user_access_token 开关，也需开启后发布。已有后台授权会自动复用，不需重复授权。</span></div>
       <div class="cred-detect" id="cred-detect" style="display:none">
         <span class="cd-icon">🔔</span>
         <span class="cd-text">
@@ -687,11 +688,13 @@ function credAuthCell(id) {
       <button class="tool-btn cred-auth-exit" onclick="credRevoke('${id}')">退出</button>`;
   }
   const pending = credAuthPending.has(id);
-  return `<button class="tool-btn cred-auth-btn" onclick="credAuthorize('${id}')" ${pending ? "disabled" : ""}>${pending ? "授权中…" : "👤 用户授权"}</button>`;
+  return `<button class="tool-btn cred-auth-btn" onclick="credAuthorize('${id}')" ${pending ? "disabled" : ""}>${pending ? "授权中…" : "👤 用户授权"}</button>${pending?`<button class="tool-btn" onclick="credCancelAuth('${id}')">取消/重试</button><small class="cred-auth-hint">提示20027？先开通offline_access并发布，再重试。</small>`:''}`;
 }
 
 /** 点「用户授权」：用该凭证发起飞书 OAuth，回跳 http://127.0.0.1:8899。 */
 async function credAuthorize(id) {
+  if(credAuthPending.has(id))return;
+  if(credAuthState(id)){toast('已有用户授权，直接复用后台授权，无需重复授权');return;}
   const c = credAll().find((x) => x.id === id);
   if (!c) return;
   if (!c.appId) { toast("该凭证缺少 App ID，无法发起授权"); return; }
@@ -701,12 +704,13 @@ async function credAuthorize(id) {
     return;
   }
   try {
-    const res = await apiPost("/api/auth/oauth/start", { app_id: c.appId });
+    const res = await apiPost("/api/auth/oauth/start", { app_id: c.appId,cred_id:c.id,scopes:['offline_access'] });
     if (!res.success) { toast(res.message || "发起授权失败"); return; }
     const state = res.data.state;
+    const authorizeUrl=credNormalizeAuthorizationUrl(res.data.url);
     credAuthPending.set(id, state);
     credRenderList();
-    window.open(res.data.url, "_blank", "width=520,height=700");
+    window.open(authorizeUrl, "_blank", "width=520,height=700");
     toast("已打开授权页，请在新窗口完成登录授权");
     credPollAuth(id, state);
   } catch (e) {
@@ -714,20 +718,28 @@ async function credAuthorize(id) {
   }
 }
 
+function credNormalizeAuthorizationUrl(raw){const u=new URL(raw);if(u.protocol!=='https:'||!['accounts.feishu.cn','accounts.larksuite.com'].includes(u.hostname)||u.pathname!=='/open-apis/authen/v1/authorize')throw Error('授权地址不受支持');u.searchParams.set('response_type','code');return u.href;}
+async function credCancelAuth(id){const state=credAuthPending.get(id);clearInterval(window.__credAuthPolls?.[id]);credAuthPending.delete(id);credRenderList();if(state){try{await apiPost('/api/auth/oauth/cancel',{state});}catch{}}toast('已结束等待，已有用户授权未撤销。若提示20027，请开通offline_access并发布后再点击用户授权。',6000);}
+
 function credPollAuth(id, state) {
   if (!window.__credAuthPolls) window.__credAuthPolls = {};
   clearInterval(window.__credAuthPolls[id]);
-  let tries = 0;
+  let tries = 0,inflight=false;
   window.__credAuthPolls[id] = setInterval(async () => {
+    if(credAuthPending.get(id)!==state){clearInterval(window.__credAuthPolls[id]);return;}
+    if(inflight)return;
     tries += 1;
     if (tries > 60) {
       clearInterval(window.__credAuthPolls[id]);
       credAuthPending.delete(id);
       credRenderList();
+      toast('授权等待已超时。若授权页提示20027，请先开通所需权限并发布后重试。',6000);
       return;
     }
+    inflight=true;
     try {
       const r = await apiGet(`/api/auth/oauth/result?state=${encodeURIComponent(state)}`);
+      if(credAuthPending.get(id)!==state)return;
       const d = r && r.success ? r.data : null;
       if (!d) return;
       if (d.status === "ok") {
@@ -745,13 +757,13 @@ function credPollAuth(id, state) {
         if (typeof idHydrateAll === "function") idHydrateAll();
         toast(d.auto_refresh
           ? `已授权：${d.name || "当前用户"}（已存到本地，会自动续期）`
-          : `已授权：${d.name || "当前用户"}（未开通 offline_access，2 小时后需重新授权）`);
+          : `已授权：${d.name || "当前用户"}（未返回续期凭证，按服务器有效期使用；自动续期需开通offline_access并发布）`);
       } else if (d.status === "none") {
         clearInterval(window.__credAuthPolls[id]);
         credAuthPending.delete(id);
         credRenderList();
       }
-    } catch (e) { /* 轮询失败继续等 */ }
+    } catch (e) { /* 轮询失败继续等 */ }finally{inflight=false;}
   }, 1500);
 }
 

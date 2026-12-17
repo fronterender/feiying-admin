@@ -1256,19 +1256,21 @@ function mlCollectFolderScope(root) {
   return all.filter(f=>f.name===root||(delimiter&&f.name.startsWith(root+delimiter)))
     .sort((a,b)=>a.name.localeCompare(b.name));
 }
+function mlCollectScopes(roots){const scope=new Map();for(const root of [...new Set(roots)]){const nodes=mlCollectFolderScope(root);if(!nodes.length)throw Error('所选目录不存在：'+mlFolderLabel(root));for(const node of nodes)if(!scope.has(node.name))scope.set(node.name,node);}return [...scope.values()].sort((a,b)=>a.name.localeCompare(b.name));}
 function mlMergeCollections(parts) {
-  const out={matching_mail:0,excel_files:0,parsed_files:0,attachment_count:0,scope:[],attachments:[],issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]}};
-  const maps={sn:new Map(),shipping:new Map()};
+  const out={matching_mail:0,excel_files:0,parsed_files:0,attachment_count:0,scope:[],attachments:[],body_tables:[],issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]}};
+  const maps={sn:new Map(),shipping:new Map(),tables:new Map()};
   for(const part of parts){
     const d=part.data;const folder=part.folder;
     for(const key of ['matching_mail','excel_files','parsed_files','issue_count'])out[key]+=Number(d[key])||0;
     out.attachment_count+=Number(d.attachment_count??d.excel_files)||0;
-    out.scope.push(...(d.scope?.length?d.scope:[{folder,selectable:true,scanned_mail:d.matching_mail||0,status:'scanned'}]));
+    out.scope.push(...(d.scope?.length?d.scope:[{folder,selectable:true,scanned_mail:d.matching_mail||0,status:'scanned'}]).map(s=>({...s,status:s.status==='failed'||s.selectable===false?s.status:d.issue_count?'partial':s.status})));
     out.attachments.push(...(d.attachments||[]).map(a=>({...a,folder:a.folder||folder})));
     out.issues.push(...(d.issues||[]).map(i=>({...i,folder:i.folder||folder})));
     const sourceStart=out.sources.length;out.sources.push(...(d.sources||[]).map(s=>({...s,folder:s.folder||folder})));
-    for(const kind of ['sn','shipping']){
-      const table=d[kind]||{fields:[],rows:[]},seen=new Map();
+    out.body_tables.push(...(d.body_tables||[]).map(b=>({...b,folder:b.folder||folder})));
+    for(const kind of ['sn','shipping','tables']){
+      const table=(kind==='tables'?(d.tables||mlAllExcelTable(d)):d[kind])||{fields:[],rows:[]},seen=new Map();
       const indices=table.fields.map(label=>{const count=(seen.get(label)||0)+1;seen.set(label,count);const key=JSON.stringify([label,count]);
         if(!maps[kind].has(key)){maps[kind].set(key,out[kind].fields.length);out[kind].fields.push(label);}return maps[kind].get(key);});
       out[kind].rows.push(...table.rows.map(row=>({...row,source:row.source+sourceStart,cells:row.cells.map(([column,value])=>[indices[column],value])})));
@@ -1277,7 +1279,7 @@ function mlMergeCollections(parts) {
 }
 function mlParseExcelInWorker(bytes,info) {
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('js/mail-excel-worker.js?v=1',location.href));
+    const worker=new Worker(new URL('js/mail-excel-worker.js?v=4',location.href));
     const timer=setTimeout(()=>{worker.terminate();reject(Error('Excel解析超时，已停止该附件，未影响其他文件'));},45000);
     const done=()=>{clearTimeout(timer);worker.terminate();};
     worker.onmessage=e=>{done();if(e.data.success)resolve(e.data.data);else reject(Error(e.data.message||'Excel解析失败'));};
@@ -1286,8 +1288,9 @@ function mlParseExcelInWorker(bytes,info) {
   });
 }
 function mlIsExcelFile(name) {return /\.(xls|xlsx|xlsm|xlsb|xltx|xltm)$/i.test(String(name||'').trim());}
-async function mlRecoverExcelSizeErrors(data,account,folder,onProgress) {
-  if(data.file_scan_version>=2)return data; // Updated backend has already scanned all MIME files.
+async function mlRecoverExcelSizeErrors(data,account,folder,onProgress,logistics=false) {
+  const rematch=logistics&&!(data.table_match_version>=2);
+  if(data.file_scan_version>=2&&!rematch)return data; // Updated backend has already scanned all MIME files.
   const problems=(data.issues||[]).filter(i=>i.file&&i.uid&&i.message==='Excel 解压后的内容过大，未收集');
   const replacements=[],recovered=new Set(),diagnostics=[],dates=new Map(),mails=[];
   let offset=0;
@@ -1320,26 +1323,104 @@ async function mlRecoverExcelSizeErrors(data,account,folder,onProgress) {
       if(!isExcel){diagnostics.push({folder,uid,file,subject:mail.subject,status:'unsupported',message:'普通附件/内嵌文件已扫描：非Excel格式，未归入SN/发货汇总'});continue;}
       // Ordinary XLS/XLSX attachments need the same recovery as templates: no
       // source rows means not yet collected, even if the old server reported no issue.
-      if(already){diagnostics.push({folder,uid,file,subject:mail.subject,status:'parsed',message:'Excel已成功归集，未重复添加数据'});continue;}
+      if(already&&!rematch){diagnostics.push({folder,uid,file,subject:mail.subject,status:'parsed',message:'Excel已成功归集，未重复添加数据'});continue;}
       const known=(data.attachments||[]).some(a=>a.uid===uid&&a.file===file&&a.status!=='unsupported')||!!issue;
       if(!known)newExcel++;
       onProgress('正在读取 Excel：'+file+'（'+mlFolderLabel(folder)+'）…');
-      try {const extra=await mlParseExcelInWorker(await response.arrayBuffer(),{file,uid,folder,subject:mail.subject||issue?.subject||'',sent_at:dates.get(uid)||''});replacements.push({folder,data:extra});if(issue)recovered.add(issue);
+      try {const extra=await mlParseExcelInWorker(await response.arrayBuffer(),{file,uid,folder,subject:mail.subject||issue?.subject||'',sent_at:dates.get(uid)||''});if(already){extra.sn={fields:[],rows:[]};extra.shipping={fields:[],rows:[]};extra.parsed_files=0;}replacements.push({folder,data:extra});if(issue)recovered.add(issue);
         diagnostics.push({folder,uid,file,subject:mail.subject,status:'parsed',message:'Excel普通附件/模板文件已读取并归集'});
       }catch(e){diagnostics.push({folder,uid,file,subject:mail.subject,status:'failed',message:e.message});}
     }
   }
   const extraIssues=diagnostics.filter(a=>a.status==='failed').map(a=>({folder,uid:a.uid,file:a.file,subject:a.subject,message:a.message}));
-  const base={...data,excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
+  const base={...data,...(rematch?{tables:{fields:[],rows:[]},table_match_version:2,sources:(data.sources||[]).map(s=>({...s,delivery_table:false}))}:{}),excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
   const merged=mlMergeCollections([{folder,data:base},...replacements]);
   merged.scope=data.scope||[];merged.attachments=[...(data.attachments||[]).filter(a=>!diagnostics.some(d=>d.uid===a.uid&&d.file===a.file)),...diagnostics];
   return merged;
 }
-async function mlCollectSubtree(account,root,onProgress=()=>{}) {
+function mlAllExcelTable(data){
+  if(data.tables)return {fields:(data.tables.fields||[]).slice(),rows:(data.tables.rows||[]).map(r=>({...r,cells:r.cells.map(c=>c.slice())}))};
+  const out={fields:[],rows:[]},mapping=new Map();
+  for(const kind of ['sn','shipping']){const t=data[kind]||{fields:[],rows:[]},seen=new Map();const indices=t.fields.map(label=>{const n=(seen.get(label)||0)+1;seen.set(label,n);const key=JSON.stringify([label,n]);if(!mapping.has(key)){mapping.set(key,out.fields.length);out.fields.push(label);}return mapping.get(key);});out.rows.push(...t.rows.map(r=>({...r,cells:r.cells.map(([i,v])=>[indices[i],v])})));}return out;
+}
+// Parse in an inert template: never execute scripts, resolve remote links, or fetch images.
+function mlDeliveryField(value){return typeof MLLogistics!=='undefined'?MLLogistics.deliveryField(value):String(value??'').replace(/\s/g,'')==='送货单号';}
+function mlHtmlTableData(html,info,deliveryOnly=false){
+  if(new TextEncoder().encode(html).length>24*1024*1024)throw Error('正文表格超过24MiB，未截断读取');
+  const template=document.createElement('template');template.innerHTML=html;
+  template.content.querySelectorAll('script,style,iframe,object,embed,link').forEach(n=>n.remove());
+  const parts=[];let count=0,bytes=0;
+  for(const [index,table] of [...template.content.querySelectorAll('table')].entries()){
+    const matrix=new Map();const trs=[...table.querySelectorAll('tr')].filter(r=>r.closest('table')===table);
+    for(let r=0;r<trs.length;r++){
+      if(!matrix.has(r))matrix.set(r,new Map());let c=0;
+      for(const cell of [...trs[r].children].filter(n=>/^(TD|TH)$/.test(n.tagName))){while(matrix.get(r).has(c))c++;
+        const node=cell.cloneNode(true);node.querySelectorAll('table').forEach(t=>t.remove());node.querySelectorAll('br').forEach(br=>br.replaceWith('\n'));
+        const value=node.textContent||'';const rows=Number(cell.getAttribute('rowspan')||1),cols=Number(cell.getAttribute('colspan')||1);
+        if(!Number.isSafeInteger(rows)||!Number.isSafeInteger(cols)||rows<1||cols<1||rows>1000||cols>1000)throw Error('正文表格跨度不合法，未错位或截断');
+        for(let rr=r;rr<Math.min(r+rows,trs.length);rr++){if(!matrix.has(rr))matrix.set(rr,new Map());for(let cc=c;cc<c+cols;cc++){if(matrix.get(rr).has(cc))throw Error('正文表格合并格冲突');matrix.get(rr).set(cc,value);if(++count>500000||(bytes+=new TextEncoder().encode(value).length)>24*1024*1024)throw Error('正文表格数据超过安全范围');}}
+        c+=cols;
+      }
+    }
+    if(deliveryOnly){const flat=MLLogistics.flatten(matrix);if(!flat)continue;parts.push({folder:info.folder,data:{sources:[{...info,file:info.file||'邮件正文',sheet:'正文表格 '+(index+1),delivery_table:true,fields:flat.fields,headerless:flat.headerless}],tables:{fields:flat.fields,rows:flat.rows}}});continue;}
+    const populated=[...matrix].filter(([,cells])=>[...cells.values()].some(v=>v.trim()));if(!populated.length)continue;
+    let header=populated[0][0];const named=populated.find(([r])=>[...trs[r]?.children||[]].some(n=>n.tagName==='TH'));if(named)header=named[0];
+    else if(populated[0][1].size===1&&populated[1]?.[1].size>1&&[...populated[1][1].values()].every(v=>/\p{L}/u.test(v)&&!/[0-9]/.test(v)))header=populated[1][0];
+    const delivery=populated.find(([,cells])=>[...cells.values()].some(mlDeliveryField));if(deliveryOnly&&!delivery)continue;
+    if(deliveryOnly)header=delivery[0];
+    const cols=[...new Set(populated.flatMap(([,cells])=>[...cells.keys()]))].sort((a,b)=>a-b),fields=cols.map(c=>matrix.get(header).get(c)||'未命名列 '+(c+1));
+    const rows=populated.filter(([r])=>deliveryOnly?r>header:r!==header).map(([r,cells])=>({source:0,line:r+1,cells:cols.map((c,i)=>[i,cells.get(c)??''])}));
+    if(!rows.length)continue;
+    parts.push({folder:info.folder,data:{sources:[{folder:info.folder,uid:info.uid,subject:info.subject,sent_at:info.sent_at,file:info.file||'邮件正文',sheet:'正文表格 '+(index+1),delivery_table:fields.some(mlDeliveryField)}],tables:{fields,rows}}});
+  }
+  return mlMergeCollections(parts);
+}
+async function mlCollectBodyTables(data,account,folder,onProgress){
+  if(data.table_scan_version>=1)return data;
+  const bodies=[],issues=[];let offset=0,bodyBytes=0;
+  while(true){if(account!==ML.active)throw Error('邮箱账号已切换，停止正文表格读取');
+    const response=await fetch(API_BASE+'/api/modules/mail/list?'+new URLSearchParams({folder,offset:String(offset),limit:'200',q:''}),{cache:'no-store'});
+    const page=await response.json();if(!page.success)throw Error(page.message||'正文表格邮件列表读取失败');
+    for(const m of page.data?.items||[]){onProgress('扫描正文表格：'+mlFolderLabel(folder)+' · '+(m.subject||'无主题'));
+      const r=await fetch(API_BASE+'/api/modules/mail/file-inventory?'+new URLSearchParams({account,folder,uid:String(m.uid),tables:'true'}),{cache:'no-store'});
+      if(r.status===404||r.status===405){issues.push({folder,file:'邮件正文表格',message:'当前旧服务不支持只读正文表格扫描；附件表格已处理，正文部分需运行更新后的后端。未调用read，不改变已读状态。'});return {...data,body_tables:bodies,issues:[...(data.issues||[]),...issues],issue_count:(data.issue_count||0)+issues.length};}
+      if(!r.ok){issues.push({folder,uid:m.uid,subject:m.subject,file:'邮件正文表格',message:'正文只读扫描失败（HTTP '+r.status+'）'});continue;}
+      const v=await r.json();if(!v.success){issues.push({folder,uid:m.uid,subject:m.subject,file:'邮件正文表格',message:v.message||'正文扫描失败'});continue;}if(v.data?.body_table_scan_version!==1){issues.push({folder,file:'邮件正文表格',message:'当前旧服务未提供正文表格只读扫描能力；已读取的附件表格正常归集，正文需运行更新后的后端，不调用read或修改已读状态。'});return {...data,body_tables:bodies,issues:[...(data.issues||[]),...issues],issue_count:(data.issue_count||0)+issues.length};}
+      for(const html of v.data.body_html||[]){bodyBytes+=new TextEncoder().encode(html).length;if(bodyBytes>24*1024*1024){issues.push({folder,uid:m.uid,subject:m.subject,file:'邮件正文表格',message:'正文表格累计超过24MiB安全范围，剩余正文未读取；已读取的附件和正文保留'});return {...data,body_tables:bodies,issues:[...(data.issues||[]),...issues],issue_count:(data.issue_count||0)+issues.length};}bodies.push({folder,uid:m.uid,subject:m.subject,sent_at:m.date||'',html});}
+    }
+    if(!page.data?.has_more)break;offset+=200;
+  }return {...data,body_tables:bodies,issues:[...(data.issues||[]),...issues],issue_count:(data.issue_count||0)+issues.length};
+}
+function mlLogisticsTable(data){
+  const table=mlAllExcelTable(data),bySource=new Map();
+  for(const row of table.rows){if(!bySource.has(row.source))bySource.set(row.source,[]);bySource.get(row.source).push(row);}
+  const matched=[],names=new Set();
+  for(const [source,rows] of bySource){const declared=data.sources?.[source]?.delivery_table;let yes=declared===true;
+    if(declared===undefined){const columns=table.fields.flatMap((field,i)=>mlDeliveryField(field)?[i]:[]);yes=columns.length>0&&rows.some(r=>r.cells.some(([i,value])=>columns.includes(i)&&String(value??'').trim()));}
+    if(yes){matched.push(...rows);for(const field of data.sources?.[source]?.fields||[])names.add(field);}
+  }
+  // Drop columns belonging solely to unmatched sheets, retaining blank columns on matched sheets via source metadata.
+  const present=new Set(matched.flatMap(r=>r.cells.map(([i])=>i)));table.fields.forEach((f,i)=>{if((mlDeliveryField(f)||names.has(f))&&matched.length)present.add(i);});
+  const indices=table.fields.map((f,i)=>[f,i]).filter(([,i])=>present.has(i)),mapping=new Map(indices.map(([,i],n)=>[i,n]));
+  return {fields:indices.map(([f])=>f),rows:matched.map(r=>({...r,cells:r.cells.filter(([i])=>mapping.has(i)).map(([i,v])=>[mapping.get(i),v])}))};
+}
+function mlLogisticsCollection(data){
+  const parts=[{folder:'',data:{sources:data.sources,tables:mlLogisticsTable(data)}}],problems=[];
+  for(const body of data.body_tables||[]){try{parts.push({folder:body.folder,data:mlHtmlTableData(body.html,body,true)});}catch(e){problems.push({folder:body.folder,uid:body.uid,subject:body.subject,file:body.file||'邮件正文',message:e.message});}}
+  const merged=mlMergeCollections(parts),table=merged.tables;
+  // Show shipping identity/contact fields first, retaining every extra column.
+  const core=['DN','套号','IDC','送货单号','地址','联系人','电话','物流单号','箱数'];
+  const order=[...core.flatMap(label=>table.fields.flatMap((f,i)=>f===label?[i]:[])),...table.fields.flatMap((f,i)=>core.includes(f)?[]:[i])];
+  const remap=new Map(order.map((old,i)=>[old,i]));
+  const logistics={fields:order.map(i=>table.fields[i]),rows:table.rows.map(row=>({...row,cells:row.cells.map(([i,v])=>[remap.get(i),v])}))};
+  return {...data,sources:merged.sources,logistics,issues:[...(data.issues||[]),...problems],issue_count:(data.issue_count||0)+problems.length};
+}
+async function mlCollectSubtree(account,root,onProgress=()=>{},logistics=false) {
   // Refresh the selected tree; failure is not interpreted as an empty subtree.
   await mlRefreshFolders();if(ML.folderError)throw Error(ML.folderError);
   if(account!==ML.active)throw Error('邮箱账号已切换，已停止收集');
-  const scope=mlCollectFolderScope(root);if(!scope.length)throw Error('所选目录不存在，请刷新目录后重试');
+  const roots=Array.isArray(root)?root:[root];if(!roots.length)throw Error('请至少选择一个文件夹');
+  const scope=mlCollectScopes(roots);
   const parts=[];const visited=new Set();
   for(const folder of scope){
     if(folder.selectable===false){parts.push({folder:folder.name,data:{scope:[{folder:folder.name,selectable:false,scanned_mail:0,status:'container'}]}});continue;}
@@ -1350,15 +1431,41 @@ async function mlCollectSubtree(account,root,onProgress=()=>{}) {
       const response=await fetch(API_BASE+'/api/modules/mail/collect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account,folder:folder.name,include_descendants:false}),cache:'no-store'});
       const r=await response.json();if(!r?.success||!r.data)throw Error(r?.message||'数据收集失败');
       if(account!==ML.active)throw Error('邮箱账号已切换');
-      parts.push({folder:folder.name,data:await mlRecoverExcelSizeErrors(r.data,account,folder.name,onProgress)});
+      // Attachment recovery and body-table reading are independent. A failed
+      // compatibility pass must not discard the server result or skip the body.
+      let collected=r.data;
+      try{collected=await mlRecoverExcelSizeErrors(collected,account,folder.name,onProgress,logistics);}catch(e){if(account!==ML.active)throw e;collected={...collected,issues:[...(collected.issues||[]),{folder:folder.name,file:'附件补扫',message:e.message}],issue_count:(collected.issue_count||0)+1};}
+      collected={...collected,tables:mlAllExcelTable(collected)};
+      if(logistics){try{collected=await mlCollectBodyTables(collected,account,folder.name,onProgress);}catch(e){if(account!==ML.active)throw e;collected={...collected,issues:[...(collected.issues||[]),{folder:folder.name,file:'邮件正文表格',message:e.message}],issue_count:(collected.issue_count||0)+1};}}
+      parts.push({folder:folder.name,data:collected});
     }catch(e){if(account!==ML.active)throw Error('邮箱账号已切换，已停止收集');parts.push({folder:folder.name,data:{issue_count:1,issues:[{folder:folder.name,message:e.message}],scope:[{folder:folder.name,selectable:true,scanned_mail:0,status:'failed'}]}});}
   }
-  return mlMergeCollections(parts);
+  const merged=mlMergeCollections(parts);return logistics?mlLogisticsCollection(merged):merged;
 }
 
+function mlCollectProjectTable(data,kind,scope){const table=data[kind]||{fields:[],rows:[]};const names=new Set(scope.map(f=>f.name));return {...table,rows:table.rows.filter(row=>names.has(data.sources?.[row.source]?.folder))};}
+async function mlCollectProjects(account,selection,onProgress){
+  const roots=[...new Set([...(selection.shipping_sn||[]),...(selection.logistics||[])])];
+  if(!roots.length)throw Error('请为发货&SN表汇总或跨越物流截图选择文件夹；凌云商务暂时占位');
+  const data=await mlCollectSubtree(account,roots,onProgress,!!selection.logistics?.length);
+  const shippingScope=selection.shipping_sn?.length?mlCollectScopes(selection.shipping_sn):[];
+  const logisticsScope=selection.logistics?.length?mlCollectScopes(selection.logistics):[];
+  return {...data,sn:mlCollectProjectTable(data,'sn',shippingScope),shipping:mlCollectProjectTable(data,'shipping',shippingScope),logistics:mlCollectProjectTable(data,'logistics',logisticsScope),lingyun:{fields:[],rows:[]}};
+}
+function mlBaseSnapshot(report,key,title,demo){
+  if(demo)throw Error('演示数据不能同步到真实多维表格');
+  if(key==='lingyun')throw Error('凌云商务暂时占位，没有可同步数据');
+  if(!report||report.issue_count)throw Error('请先完成当前任务归集并处理未完成项后同步');
+  const table=report[key];if(!table?.rows?.length||!table.fields?.length)throw Error('当前页签没有可同步数据，请先执行归集');
+  const used=new Set(),columns=table.fields.map((name,i)=>{let label=String(name||'未命名列 '+(i+1)).trim(),n=1,base=label;while(used.has(label))label=base+'（'+(++n)+'）';used.add(label);return {name:label,label,hana_type:'NVARCHAR'};});
+  let source='来源';while(used.has(source))source='邮件'+source;columns.unshift({name:source,label:source,hana_type:'NVARCHAR'});
+  return {columns,rows:table.rows.map(row=>{const s=report.sources?.[row.source]||{},values=new Map(row.cells);return [[s.folder?mlFolderLabel(s.folder):'',s.subject||'',s.sent_at||'',s.file||'',s.sheet||'',row.line?'第'+row.line+'行':''].filter(Boolean).join(' · '),...table.fields.map((_,i)=>values.get(i)??'')]}),simulation:false};
+}
+function mlBaseCacheKey(account,key){return 'mail-'+Array.from(new TextEncoder().encode(String(account))).map(b=>b.toString(16).padStart(2,'0')).join('')+'-'+key;}
 function mlCollectOpen() {
   const root = document.getElementById("ml-root");
-  if (!root || (!ML.demo && !ML.active) || root.querySelector(".ml-collect")) return;
+  if (!root || (!ML.demo && !ML.active)) return;
+  const existing=root.querySelector('.ml-collect');if(existing?.open)return;if(existing)existing.remove();
   const demo = ML.demo;
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
@@ -1368,19 +1475,17 @@ function mlCollectOpen() {
     <form class="ml-collect-form">
       <header class="ml-collect-head">
         <h2 id="ml-collect-title">数据收集</h2>
-        <button class="ml-btn" type="button" data-close>关闭</button>
+        <div class="ml-collect-head-actions"><button class="ml-btn ml-base-sync" type="button" data-base-sync><svg viewBox="0 0 28 28" width="20" height="20" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="6" fill="#7C5CFF"/><path d="M14 6.5 16.5 9 14 11.5 11.5 9zM14 16.5 16.5 19 14 21.5 11.5 19zM9 11.5 11.5 14 9 16.5 6.5 14zM19 11.5 21.5 14 19 16.5 16.5 14z" fill="#fff"/></svg><span>同步至多维表格</span></button><button class="ml-btn" type="button" data-close>关闭</button></div>
       </header>
-      <div class="ml-collect-controls">
-        <label for="ml-collect-folder">文件夹</label>
-        <select id="ml-collect-folder">
-          ${collectFolders.map(f => `<option value="${mlEsc(f.name)}" ${f.name === ML.folder ? "selected" : ""}>${f.name.toUpperCase() === 'INBOX' ? '收件箱' : mlEsc(mlFolderLabel(f.name))}</option>`).join("") || '<option value="">没有可显示的文件夹</option>'}
-        </select>
-        <button class="ml-btn primary" type="submit" autofocus>执行</button>
+      <div class="ml-collect-controls ml-collect-project-controls">
+        ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${collectFolders.map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${kind==='shipping_sn'&&f.name===ML.folder?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div>${kind==='lingyun'?'<p>凌云商务暂时占位，选择仅保留设置，不扫描邮件。</p>':''}</div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}" ${kind==='lingyun'?'disabled title="凌云商务暂时占位，尚未配置归集规则"':''}>执行</button></div></div>`).join('')}
       </div>
       <p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式，不受分页影响，不修改邮件状态。"}</p>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
         <button class="ml-btn" type="button" role="tab" id="ml-collect-sn" aria-selected="true" aria-controls="ml-collect-grid" data-key="sn">SN 汇总表</button>
         <button class="ml-btn" type="button" role="tab" id="ml-collect-shipping" aria-selected="false" aria-controls="ml-collect-grid" data-key="shipping" tabindex="-1">发货清单总表</button>
+        <button class="ml-btn" type="button" role="tab" id="ml-collect-lingyun" aria-selected="false" aria-controls="ml-collect-grid" data-key="lingyun" tabindex="-1">凌云商务</button>
+        <button class="ml-btn" type="button" role="tab" id="ml-collect-logistics" aria-selected="false" aria-controls="ml-collect-grid" data-key="logistics" tabindex="-1">跨越物流截图</button>
       </div>
       <div class="ml-collect-grid" id="ml-collect-grid" role="tabpanel" aria-labelledby="ml-collect-sn" tabindex="0"></div>
       <div class="ml-collect-pager" hidden>
@@ -1392,10 +1497,9 @@ function mlCollectOpen() {
       <details class="ml-collect-issues" hidden><summary></summary><ul></ul></details>
     </form>`;
   root.append(dialog);
-  const run = dialog.querySelector('[type="submit"]');
-  const folderSel = dialog.querySelector("select");
+  const runButtons=[...dialog.querySelectorAll('[data-project-run]')];
+  const projects=[...dialog.querySelectorAll('[data-collect-project]')];
   const status = dialog.querySelector("[role=status]");
-  run.disabled = !collectFolders.length;
   const grid = dialog.querySelector("[role=tabpanel]");
   const pager = dialog.querySelector(".ml-collect-pager");
   const issues = dialog.querySelector('.ml-collect-issues');
@@ -1403,23 +1507,47 @@ function mlCollectOpen() {
   const tabs = [...dialog.querySelectorAll("[role=tab]")];
   const account = ML.active;
   const size = 40;
-  const titles = { sn: "SN 汇总表", shipping: "发货清单总表" };
-  let key = "sn", data = null, busy = false;
-  const pages = { sn: 0, shipping: 0 };
+  const folderChoices=[...dialog.querySelectorAll('[data-collect-root]')];
+  const selections=()=>Object.fromEntries(projects.map(project=>[project.dataset.collectProject,[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>input.dataset.collectRoot)]));
+  const selectedOptions=()=>new Set(Object.entries(selections()).filter(([,roots])=>roots.length).map(([kind])=>kind));
+  const titles = { sn: "SN 汇总表", shipping: "发货清单总表",lingyun:'凌云商务',logistics:'跨越物流截图' };
+  let key = "sn", busy = false, runningProject = null;
+  const states = {};
+  const projectForKey=k=>k==='sn'||k==='shipping'?'shipping_sn':k;
+  const projectTitle=p=>p==='shipping_sn'?'发货&SN表汇总':p==='logistics'?'跨越物流截图':'凌云商务';
+  const pages = { sn: 0, shipping: 0,lingyun:0,logistics:0 };
+  const syncOptions=()=>{const selected=selectedOptions();for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||target==='lingyun'||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=target==='lingyun'?'凌云商务暂时占位，尚未配置归集规则':'仅执行'+projectTitle(target)+'选中的文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
+  function paintDiagnostics(){
+    const state=states[projectForKey(key)],report=state?.report;
+    status.textContent=state?.status||'当前任务：'+projectTitle(projectForKey(key))+'。扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式。仅更新当前任务，其他任务结果保留。';
+    status.classList.toggle('warn',!!state?.warn);
+    issues.hidden=scopeDetails.hidden=attachmentDetails.hidden=true;
+    if(!report)return;
+    scopeDetails.hidden=!report.scope?.length;scopeDetails.querySelector('summary').textContent=`查看扫描目录（${report.scope?.length||0}）`;
+    scopeDetails.querySelector('ul').innerHTML=(report.scope||[]).map(s=>`<li>${mlEsc(mlFolderLabel(s.folder||''))} · ${s.status==='failed'?'数量未知':(s.scanned_mail||0)+' 封'} · ${s.status==='failed'?'扫描失败（邮件数量未知）':s.status==='partial'?'部分未完成':s.selectable===false?'仅目录容器':'已扫描'}</li>`).join('');
+    attachmentDetails.hidden=!report.attachments?.length;attachmentDetails.querySelector('summary').textContent=`查看附件扫描明细（${report.attachments?.length||0}）`;
+    attachmentDetails.querySelector('ul').innerHTML=(report.attachments||[]).map(a=>`<li>${mlEsc([mlFolderLabel(a.folder||''),a.subject,a.file,a.message||a.status].filter(Boolean).join(' · '))}</li>`).join('');
+    if(report.issue_count){issues.hidden=false;issues.open=true;issues.querySelector('summary').textContent=`查看未完成项（${report.issues?.length||0}${report.issue_count>(report.issues?.length||0)?' / '+report.issue_count:''}）`;issues.querySelector('ul').innerHTML=(report.issues||[]).map(item=>`<li>${mlEsc([mlFolderLabel(item.folder||''),item.subject,item.file,item.message].filter(Boolean).join(' · '))}</li>`).join('');}
+  }
 
   function paint() {
+    const state=states[projectForKey(key)],data=state?.report;
+    const isRunning=busy&&runningProject===projectForKey(key);
     const table = data?.[key];
+    paintDiagnostics();syncOptions();
     tabs.forEach((tab) => {
       const selected = tab.dataset.key === key;
       tab.setAttribute("aria-selected", String(selected));
       tab.tabIndex = selected ? 0 : -1;
-      tab.textContent = titles[tab.dataset.key] + (data ? `（${data[tab.dataset.key].rows.length}）` : "");
+      const tabData=states[projectForKey(tab.dataset.key)]?.report;
+      tab.textContent = titles[tab.dataset.key] + (tabData ? `（${tabData[tab.dataset.key]?.rows?.length||0}）` : "");
     });
     grid.setAttribute("aria-labelledby", `ml-collect-${key}`);
-    grid.setAttribute("aria-busy", String(busy));
+    grid.setAttribute("aria-busy", String(isRunning));
     pager.hidden = true;
+    if(key==='lingyun'){grid.innerHTML='<p class="ml-collect-empty">凌云商务表暂时占位，尚未配置归集规则，不扫描或生成虚假商务数据。</p>';return;}
     if (!table?.fields?.length) {
-      grid.innerHTML = `<p class="ml-collect-empty">${busy ? "正在读取所选文件夹邮件和 Excel 附件…" : data ? "暂未收集到此类 Excel 数据。" : "选择文件夹后执行，汇总结果会显示在这里。"}</p>`;
+      grid.innerHTML = `<p class="ml-collect-empty">${isRunning ? "正在读取当前任务所选文件夹及全部子文件夹的邮件表格…" : state?.warn ? "扫描尚未完整完成，不能据此判断没有匹配的表格。请查看具体原因；上次成功数据会保留。" : data ? key==='logistics'?'暂未收集到符合物流表格结构的数据（有表头或无表头）。':'暂未收集到此类表格数据。' : "在各项目下选择文件夹后执行。跨越物流截图读取有表头或无表头物流表格，合并单元格展开，公用地址、联系人、电话逐行展示；凌云商务暂时占位。"}</p>`;
       return;
     }
     const start = pages[key] * size;
@@ -1442,6 +1570,7 @@ function mlCollectOpen() {
     pager.querySelector('[data-step="1"]').disabled = pages[key] + 1 >= count;
   }
 
+  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab=key;try{if(busy)throw Error('当前归集正在执行，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',source:titles[tab],cacheKey:mlBaseCacheKey(account,tab),snapshot:()=>mlBaseSnapshot(states[projectForKey(tab)]?.report,tab,titles[tab],demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
   dialog.addEventListener("close", () => dialog.remove(), { once: true });
   for (const tab of tabs) {
@@ -1449,7 +1578,8 @@ function mlCollectOpen() {
     tab.onkeydown = (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[1] : tabs.find((t) => t !== tab);
+      const visible=tabs.filter(t=>!t.hidden),at=visible.indexOf(tab);
+      const next=event.key==='Home'?visible[0]:event.key==='End'?visible[visible.length-1]:visible[(at+(event.key==='ArrowRight'?1:-1)+visible.length)%visible.length];
       next.click();
       next.focus();
     };
@@ -1457,60 +1587,52 @@ function mlCollectOpen() {
   pager.querySelectorAll("button").forEach((button) => {
     button.onclick = () => { pages[key] += Number(button.dataset.step); paint(); };
   });
-  folderSel.onchange = () => {
-    data = null;
-    pages.sn = pages.shipping = 0;
-    status.textContent = "点击「执行」收集所选目录及全部子目录的邮件附件。";
-    status.classList.remove("warn");
-    issues.hidden = scopeDetails.hidden = attachmentDetails.hidden = true;
-    paint();
-  };
-  dialog.querySelector("form").onsubmit = async (event) => {
-    event.preventDefault();
-    if (busy || !folderSel.value || account !== ML.active || demo !== ML.demo || !mlIsFolderVisible(folderSel.value)) return;
-    const folder = folderSel.value;
-    busy = true;
-    data = null;
-    pages.sn = pages.shipping = 0;
-    run.disabled = folderSel.disabled = true;
-    status.classList.remove("warn");
-    status.textContent = "正在收集，请稍候。邮件较多时可能需要几分钟。";
-    issues.hidden = scopeDetails.hidden = attachmentDetails.hidden = true;
+  const changed=event=>{if(busy)return;const project=event.target.dataset.project;const state=states[project]||{};states[project]={...state,status:projectTitle(project)+'的文件夹选择已改变，点击执行后仅更新该任务；已有结果保留。'};syncOptions();paint();};
+  for(const input of folderChoices)input.onchange=function(event){changed(event||{target:this});};
+  for(const project of projects)project.addEventListener('toggle',()=>{if(project.open)for(const other of projects)if(other!==project)other.open=false;});
+  dialog.addEventListener('click',e=>{if(!e.target.closest('[data-collect-project]'))for(const project of projects)project.open=false;});
+  dialog.addEventListener('keydown',e=>{if(e.key==='Escape'&&projects.some(p=>p.open)){e.preventDefault();e.stopPropagation();for(const p of projects)p.open=false;}});
+  async function executeProject(target) {
+    if (busy || account !== ML.active || demo !== ML.demo) return;
+    const chosen=selections()[target]||[];
+    if(target==='lingyun'||!chosen.length||chosen.some(root=>!root||!mlIsFolderVisible(root)))return;
+    const logistics=target==='logistics';
+    const selection={shipping_sn:[],lingyun:[],logistics:[],[target]:chosen.slice()};
+    key=target==='shipping_sn'?(projectForKey(key)==='shipping_sn'?key:'sn'):target;
+    busy = true;runningProject=target;
+    const previous=states[target]||{};
+    states[target]={...previous,warn:false,status:'正在执行 '+projectTitle(target)+'，其他任务结果保持不变。'};
+    folderChoices.forEach(o=>o.disabled=true);projects.forEach(p=>p.open=false);
+    runButtons.forEach(button=>button.disabled=true);
     paint();
     try {
       let r;
       if (demo) {
         r = { success: true, data: mlDemoCollection(demo) };
       } else {
-        r = {success:true,data:await mlCollectSubtree(account,folder,text=>{status.textContent=text})};
+        r = {success:true,data:await mlCollectProjects(account,selection,text=>{states[target].status=text;if(projectForKey(key)===target)paintDiagnostics();})};
       }
       if (!r?.success || !r.data) throw new Error(r?.message || "数据收集失败");
       if (!dialog.open || !dialog.isConnected || account !== ML.active || demo !== ML.demo) return;
-      data = r.data;
-      status.textContent = `扫描 ${data.scope?.length||1} 个目录 · ${data.matching_mail} 封邮件 · ${data.attachment_count??data.excel_files} 个附件 · 找到 ${data.excel_files} 个 Excel · 成功读取 ${data.parsed_files} 个` +
-        (data.issue_count ? ` · 有 ${data.issue_count} 项未完成，详见下方` : "");
-      scopeDetails.hidden=!(data.scope?.length);scopeDetails.querySelector('summary').textContent=`查看扫描目录（${data.scope?.length||0}）`;
-      scopeDetails.querySelector('ul').innerHTML=(data.scope||[]).map(s=>`<li>${mlEsc(mlFolderLabel(s.folder||''))} · ${s.scanned_mail||0} 封 · ${s.status==='failed'?'扫描失败':s.selectable===false?'仅目录容器':'已扫描'}</li>`).join('');
-      attachmentDetails.hidden=!(data.attachments?.length);attachmentDetails.querySelector('summary').textContent=`查看附件扫描明细（${data.attachments?.length||0}）`;
-      attachmentDetails.querySelector('ul').innerHTML=(data.attachments||[]).map(a=>`<li>${mlEsc([mlFolderLabel(a.folder||''),a.subject,a.file,a.message||a.status].filter(Boolean).join(' · '))}</li>`).join('');
-      status.classList.toggle("warn", data.issue_count > 0);
-      if (data.issue_count > 0) {
-        issues.hidden = false;
-        issues.open = false;
-        issues.querySelector("summary").textContent = `查看未完成项（${data.issues.length}${data.issue_count > data.issues.length ? ` / ${data.issue_count}` : ""}）`;
-        issues.querySelector("ul").innerHTML = data.issues.map((item) =>
-          `<li>${mlEsc([mlFolderLabel(item.folder||''), item.subject, item.file, item.message].filter(Boolean).join(" · "))}</li>`).join("");
-      }
+      const data = demo&&logistics?mlLogisticsCollection(r.data):r.data;
+      states[target]={report:data,warn:data.issue_count>0,status:''};
+      for(const tabKey of target==='shipping_sn'?['sn','shipping']:['logistics'])pages[tabKey]=0;
+      const failedDirs=(data.scope||[]).filter(s=>s.status==='failed').length;
+      states[target].status = projectTitle(target)+' · '+`扫描 ${data.scope?.length||1} 个目录 · ${failedDirs?'已读取 ':''}${data.matching_mail} 封邮件${failedDirs?'（'+failedDirs+' 个目录读取失败，邮件总数未知）':''} · ${data.attachment_count??data.excel_files} 个附件 · 找到 ${data.excel_files} 个 Excel · 成功读取 ${data.parsed_files} 个` +
+        (logistics?` · 正文表格内容 ${data.body_tables?.length||0} 份 · 物流表格 ${data.logistics?.rows?.length||0} 行`:'')+
+        (data.issue_count ? ` · 有 ${data.issue_count} 项未完成：${data.issues?.[0]?.message||'请查看下方原因'}` : "");
+      if(projectForKey(key)===target)paintDiagnostics();
     } catch (e) {
-      status.classList.add("warn");
-      status.textContent = e instanceof SyntaxError || e instanceof TypeError ? "无法读取本机服务响应，请刷新页面后重试。" : e.message;
+      states[target]={...previous,warn:true,status:e instanceof SyntaxError||e instanceof TypeError?'无法读取本机服务响应；此任务上次结果及其他任务结果均已保留。':e.message};
     } finally {
-      busy = false;
-      run.disabled = folderSel.disabled = false;
+      busy = false;runningProject=null;
+      folderChoices.forEach(o=>o.disabled=false);syncOptions();
       if (dialog.open && dialog.isConnected) paint();
     }
-  };
-  paint();
+  }
+  for(const button of runButtons)button.onclick=()=>executeProject(button.dataset.projectRun);
+  dialog.querySelector('form').onsubmit=event=>event.preventDefault();
+  syncOptions();paint();
   dialog.showModal();
 }
 

@@ -104,7 +104,7 @@ async fn collect_request(
     })
     .await
     {
-        Ok(Ok(mut result)) => {result.file_scan_version=2;ApiResponse::ok(result)},
+        Ok(Ok(mut result)) => {result.file_scan_version=2;result.table_scan_version=1;result.table_match_version=1;ApiResponse::ok(result)},
         Ok(Err(error)) => ApiResponse::fail(error),
         Err(_) => ApiResponse::fail("数据收集线程异常，请重试"),
     }
@@ -126,10 +126,16 @@ pub struct Collection {
     sources: Vec<Source>,
     sn: Table,
     shipping: Table,
+    tables: Table,
+    body_tables: Vec<BodyTable>,
+    table_scan_version:u8,
+    table_match_version:u8,
     #[serde(skip)]
     budget: Budget,
 }
 
+#[derive(Serialize)]
+struct BodyTable{folder:String,uid:u32,subject:String,sent_at:String,html:String}
 #[derive(Serialize)]
 struct FolderScan { folder: String, selectable: bool, scanned_mail: usize, status: String }
 #[derive(Serialize)]
@@ -151,6 +157,8 @@ struct Source {
     sent_at: String,
     file: String,
     sheet: String,
+    delivery_table:bool,
+    fields:Vec<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -368,6 +376,7 @@ fn collect_message(
                 .to_string()
         })
         .unwrap_or_default();
+    for index in 0..mail.html_body().len(){if let Some(html)=mail.body_html(index){if html.to_ascii_lowercase().contains("<table"){if let Err(e)=result.budget.add(&html){result.issue(uid,subject,"正文表格",e);}else{result.body_tables.push(BodyTable{folder:result.current_folder.clone(),uid,subject:subject.into(),sent_at:sent_at.clone(),html:html.into_owned()});}}}}
     for (index, part) in super::mail_file_parts(&mail).into_iter().enumerate() {
         let name = part.attachment_name().unwrap_or("未命名附件");
         result.attachment_count += 1;
@@ -415,7 +424,11 @@ fn collect_message(
                         sent_at: sent_at.clone(),
                         file: name.into(),
                         sheet: sheet.name.clone(),
+                        delivery_table:sheet.delivery_header().is_some(),
+                        fields:sheet.rows.get(&sheet.delivery_header().unwrap_or(sheet.header)).map(|cells|cells.values().cloned().collect()).unwrap_or_default(),
                     });
+                    let mut all=sheet.clone();if let Some(header)=all.delivery_header(){all.header=header;all.rows.retain(|row,_|*row>=header);}
+                    result.tables.append(id,all);
                     table.append(id, sheet);
                 }
             }
@@ -433,6 +446,7 @@ fn collect_message(
 }
 
 type SheetRows = BTreeMap<u32, BTreeMap<u32, String>>;
+#[derive(Clone)]
 struct Sheet {
     name: String,
     rows: SheetRows,
@@ -635,6 +649,7 @@ fn is_sn_field(s: &str) -> bool {
 }
 
 impl Sheet {
+    fn delivery_header(&self)->Option<u32>{self.rows.iter().find(|(_,cells)|cells.values().any(|value|value.chars().filter(|c|!c.is_whitespace()).collect::<String>()=="送货单号")).map(|(r,_)|*r)}
     fn new(name: String, rows: SheetRows) -> Option<Self> {
         // Look for a populated SN column near the top (title/notes may precede it).
         // Preserve those preceding rows; only the identified header row becomes fields.
@@ -746,6 +761,19 @@ impl Table {
 mod tests {
     use super::*;
 
+    #[test]
+    fn delivery_header_is_exact_and_original_table_unchanged(){
+        let source=sheet(&[(0,0,"说明"),(25,0,"送货单号"),(25,1,"备注"),(26,0,"000001"),(26,1,"  原值  ")]);assert_eq!(source.delivery_header(),Some(25));let mut all=source.clone();let header=all.delivery_header().unwrap();all.header=header;all.rows.retain(|r,_|*r>=header);let mut table=Table::default();table.append(0,all);assert_eq!(table.fields[0],"送货单号");assert_eq!(table.rows.len(),1);assert_eq!(table.rows[0].cells[0].1,"000001");assert!(source.rows.contains_key(&0));let other=sheet(&[(0,0,"运单号"),(1,0,"000002")]);assert_eq!(other.delivery_header(),None);
+    }
+    #[test]
+    fn body_tables_retained_without_attachment_or_seen_changes(){
+        let raw=b"From: fixture@example.invalid\r\nContent-Type: text/html; charset=utf-8\r\nMIME-Version: 1.0\r\n\r\n<table><tr><th>Code</th></tr><tr><td>00001</td></tr></table>";
+        let mut result=Collection::default();result.current_folder="Root/Child".into();collect_message(&mut result,1,"table","",raw);assert_eq!(result.body_tables.len(),1);assert_eq!(result.body_tables[0].folder,"Root/Child");assert!(result.body_tables[0].html.contains("00001"));assert_eq!(result.attachment_count,0);
+    }
+    #[test]
+    fn all_tables_preserve_both_classifications_and_extra_fields(){
+        let sheet=sheet(&[(0,0,"SN码"),(0,1,"额外字段"),(1,0,"000001"),(1,1,"  原值  ")]);let mut aggregate=Table::default();let mut original=Table::default();aggregate.append(0,sheet.clone());original.append(0,sheet);assert_eq!(aggregate.fields,original.fields);assert_eq!(aggregate.rows[0].cells,original.rows[0].cells);assert_eq!(aggregate.rows[0].cells[1].1,"  原值  ");
+    }
     #[test]
     fn xltx_templates_are_detected_by_extension_and_mime_for_inline_and_attachment(){
         for disposition in ["inline","attachment"]{

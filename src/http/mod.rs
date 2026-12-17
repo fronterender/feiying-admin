@@ -31,6 +31,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/credentials/:id/reveal", get(crate::credentials::reveal))
         .route("/api/auth/tenant_token", post(oauth::tenant_token))
         .route("/api/auth/oauth/start", post(oauth::start))
+        .route("/api/auth/oauth/cancel", post(oauth::cancel))
         .route("/api/auth/oauth/callback", get(oauth::callback))
         .route("/api/auth/oauth/exchange", post(oauth::exchange))
         .route("/api/auth/oauth/result", get(oauth::result))
@@ -66,6 +67,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tools/hana/tables", post(crate::tools::hana_tables))
         .route("/api/tools/hana/columns", post(crate::tools::hana_columns))
         .route("/api/tools/hana/query", post(crate::tools::hana_query))
+        .route("/api/tools/hana/base/discover", post(crate::hana_base_sync::discover))
+        .route("/api/tools/hana/base/tables", post(crate::hana_base_sync::tables))
+        .route("/api/tools/hana/base/preview", post(crate::hana_base_sync::preview)
+            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
+        .route("/api/tools/hana/base/execute", post(crate::hana_base_sync::execute))
+        .route("/api/tools/hana/base/status", post(crate::hana_base_sync::check))
+        .route("/api/tools/hana/base/history", post(crate::hana_base_sync::history))
+        .route("/api/tools/hana/base/note", post(crate::hana_base_sync::note))
+        .route("/api/tools/hana/base/cache", post(crate::hana_base_sync::mail_cache)
+            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)))
         .route(
             "/api/tools/mcp/proxy",
             get(crate::mcp_proxy::get_cfg).post(crate::mcp_proxy::save_cfg),

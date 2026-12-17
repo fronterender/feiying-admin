@@ -665,7 +665,7 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
     }))
 }
 
-fn imap_file_inventory(acc:&Account,folder:&str,uid:u32)->Result<Value,String>{
+fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool)->Result<Value,String>{
     let mut session=imap_session(acc,&acc.password)?;
     session.examine(folder).map_err(imap_error)?;
     let fetched=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[]<0.50331649>)").map_err(imap_error)?;
@@ -673,15 +673,16 @@ fn imap_file_inventory(acc:&Account,folder:&str,uid:u32)->Result<Value,String>{
     if raw.len()>48*1024*1024{return Err("邮件超过48MiB，无法扫描文件".into());}
     let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件解析失败")?;
     let files:Vec<_>=mail_file_parts(&mail).iter().enumerate().map(|(index,p)|json!({"index":index,"name":p.attachment_name().unwrap_or("未命名文件"),"size":p.decoded_len(),"inline":p.is_inline(),"content_id":p.content_id()})).collect();
-    let _=session.logout();Ok(json!({"files":files,"file_scan_version":2}))
+    let bodies:Vec<_>=if tables{(0..mail.html_body().len()).filter_map(|i|mail.body_html(i)).filter(|v|v.to_ascii_lowercase().contains("<table")).map(|v|v.into_owned()).collect()}else{Vec::new()};
+    let _=session.logout();Ok(json!({"files":files,"file_scan_version":2,"body_html":bodies,"body_table_scan_version":if tables{1}else{0}}))
 }
 #[derive(Deserialize)]
-pub struct InventoryQ{account:String,folder:String,uid:u32}
+pub struct InventoryQ{account:String,folder:String,uid:u32,#[serde(default)]tables:bool}
 pub async fn file_inventory(Query(q):Query<InventoryQ>,headers:axum::http::HeaderMap)->Json<ApiResponse<Value>>{
     if headers.get("sec-fetch-site").is_some_and(|v|v!="same-origin"&&v!="none"){return ApiResponse::fail("请在邮箱页面扫描文件");}
     let Some(acc)=active_account().filter(|a|a.id==q.account&&!a.password.is_empty())else{return ApiResponse::fail("邮箱账号已切换");};
     if q.uid==0||q.folder.is_empty()||q.folder.contains(['\r','\n','\0']){return ApiResponse::fail("参数不合法");}
-    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
+    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid,q.tables)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
 }
 
 #[derive(Deserialize)]

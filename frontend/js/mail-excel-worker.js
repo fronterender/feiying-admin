@@ -1,5 +1,5 @@
 /* Local fallback for older servers' incorrect ZIP size-unknown rejection. */
-importScripts('../vendor/xlsx.full.min.js');
+importScripts('../vendor/xlsx.full.min.js','mail-logistics.js?v=1');
 const MAX_EXPANDED=96*1024*1024,MAX_CELLS=500000,MAX_TEXT=24*1024*1024;
 async function verifyZip(bytes){
  const view=new DataView(bytes),u8=new Uint8Array(bytes);if(view.byteLength<22||view.getUint32(0,true)!==0x04034b50)throw Error('文件不是有效的Excel压缩包');
@@ -20,6 +20,7 @@ async function verifyZip(bytes){
  }return total;
 }
 function snField(s){const key=String(s).normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');return /^(sn|sn码|sn号|sn编码|sn序列号|snno|sncode|snnumber|序列号|产品序列号|设备序列号|机器序列号|整机序列号|产品sn|设备sn|机器sn|整机sn|serial|serialno|serialnum|serialnumber|序列号sn|序列号serialnumber)$/.test(key);}
+function deliveryField(s){return String(s).replace(/\s/g,'')==='送货单号';}
 function sheetData(name,sheet,budget){const rows=new Map();
  for(const [ref,cell] of Object.entries(sheet)){if(ref[0]==='!'||!cell||cell.t==='z')continue;const pos=XLSX.utils.decode_cell(ref);const text=cell.w??(cell.v==null?(cell.f?'='+cell.f:''):String(cell.v));if(text==='')continue;
   budget.cells++;budget.text+=new TextEncoder().encode(text).length;if(budget.cells>MAX_CELLS||budget.text>MAX_TEXT)throw Error('Excel数据量超过单次安全范围');
@@ -29,15 +30,21 @@ function sheetData(name,sheet,budget){const rows=new Map();
  const hasSn=(r,cells)=>[...cells].some(([col,value])=>snField(value)&&sorted.some(([line,values])=>line>r&&values.has(col)&&values.get(col).trim()&&!snField(values.get(col))&&!/^(—|-|n\/a|na|无|不适用)$/i.test(values.get(col).trim())&&!/^[#=]/.test(values.get(col))));
  for(const [r,cells] of sorted.slice(0,20))if(hasSn(r,cells)){header=r;sn=true;break;}
  if(!sn&&sorted[0][1].size===1&&sorted[1]?.[1].size>1&&[...sorted[1][1].values()].every(v=>/\p{L}/u.test(v)&&!/[0-9]/.test(v)))header=sorted[1][0];
+ const deliveryRows=new Map([...rows].map(([r,c])=>[r,new Map(c)]));
+ for(const merge of sheet['!merges']||[]){const value=rows.get(merge.s.r)?.get(merge.s.c);if(value===undefined)continue;const cells=(merge.e.r-merge.s.r+1)*(merge.e.c-merge.s.c+1);if(!Number.isSafeInteger(cells)||cells<1||cells>MAX_CELLS||merge.e.r<merge.s.r||merge.e.c<merge.s.c)throw Error('Excel合并范围超过安全范围');for(let r=merge.s.r;r<=merge.e.r;r++){if(!deliveryRows.has(r))deliveryRows.set(r,new Map());for(let c=merge.s.c;c<=merge.e.c;c++){if(!deliveryRows.get(r).has(c)){deliveryRows.get(r).set(c,value);if(++budget.cells>MAX_CELLS||(budget.text+=new TextEncoder().encode(value).length)>MAX_TEXT)throw Error('Excel合并格展开超过安全范围');}}}}
+ const flat=MLLogistics.flatten(deliveryRows);
+ const deliveryHeader=sorted.find(([,cells])=>[...cells.values()].some(deliveryField))?.[0];
  const cols=[...new Set(sorted.flatMap(([,cells])=>[...cells.keys()]))].sort((a,b)=>a-b),fields=cols.map(col=>rows.get(header).get(col)||'未命名列 '+(col+1));
- return {name,sn,fields,rows:sorted.filter(([r])=>r!==header).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])}))};
+ const allHeader=deliveryHeader??header;
+ return {name,sn,fields,delivery_table:!!flat,all_fields:flat?flat.fields:cols.map(col=>rows.get(allHeader).get(col)||'未命名列 '+(col+1)),all_rows:flat?flat.rows:sorted.filter(([r])=>deliveryHeader!==undefined?r>allHeader:r!==allHeader).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])})),rows:sorted.filter(([r])=>r!==header).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])}))};
 }
 self.onmessage=async event=>{try{const {bytes,file,uid,folder,subject,sent_at}=event.data;
  if(bytes.byteLength>32*1024*1024)throw Error('附件超过32MiB');const raw=new Uint8Array(bytes);if(raw[0]===0x50&&raw[1]===0x4b)await verifyZip(bytes);
  const book=XLSX.read(bytes,{type:'array',dense:false,cellFormula:true,cellText:true});const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget)).filter(Boolean),sn=sheets.some(s=>s.sn);
- const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]}};
+ const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]},table_match_version:2};
  const table=data[sn?'sn':'shipping'],mapping=new Map();
  for(const sheet of sheets){const seen=new Map(),indices=sheet.fields.map(label=>{const n=(seen.get(label)||0)+1;seen.set(label,n);const key=JSON.stringify([label,n]);if(!mapping.has(key)){mapping.set(key,table.fields.length);table.fields.push(label);}return mapping.get(key);});
-  const source=data.sources.length;data.sources.push({file,folder,uid,subject,sent_at,sheet:sheet.name});table.rows.push(...sheet.rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[indices[col],value])})));
- }self.postMessage({success:true,data});
+  const source=data.sources.length;data.sources.push({file,folder,uid,subject,sent_at,sheet:sheet.name,delivery_table:sheet.delivery_table,fields:sheet.all_fields});table.rows.push(...sheet.rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[indices[col],value])})));
+  const all=data.tables,occurrences=new Map();if(!data.all_mapping)data.all_mapping=new Map();const allIndices=sheet.all_fields.map(label=>{const count=(occurrences.get(label)||0)+1;occurrences.set(label,count);const key=JSON.stringify([label,count]);if(!data.all_mapping.has(key)){data.all_mapping.set(key,all.fields.length);all.fields.push(label);}return data.all_mapping.get(key);});all.rows.push(...sheet.all_rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[allIndices[col],value])})));
+ }delete data.all_mapping;self.postMessage({success:true,data});
  }catch(e){self.postMessage({success:false,message:e.message});}};
