@@ -631,10 +631,14 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
         .unwrap_or_default();
     let attachments: Vec<Value> = msg
         .attachments()
-        .map(|a| {
+        .enumerate()
+        .map(|(index,a)| {
+            let mut url=reqwest::Url::parse("http://localhost/api/modules/mail/attachment").unwrap();
+            url.query_pairs_mut().append_pair("account",&acc.id).append_pair("folder",folder).append_pair("uid",&uid.to_string()).append_pair("index",&index.to_string());
             json!({
                 "name": a.attachment_name().unwrap_or("附件"),
                 "size": a.decoded_len(),
+                "url":format!("{}?{}",url.path(),url.query().unwrap_or("")),
             })
         })
         .collect();
@@ -649,6 +653,69 @@ fn imap_read(acc: &Account, pwd: &str, folder: &str, uid: u32) -> Result<Value, 
         "text": text,
         "attachments": attachments,
     }))
+}
+
+#[derive(Deserialize)]
+pub struct AttachmentQ { account:String, folder:String, uid:u32, index:usize }
+fn attachment_filename(name:&str) -> String {
+    let safe:String=name.rsplit(['/', '\\']).next().unwrap_or("附件").chars().filter(|c|!c.is_control()).take(180).collect();
+    if safe.trim().is_empty() {"附件".into()} else {safe}
+}
+fn extract_attachment(raw:&[u8], index:usize) -> Result<(String,Vec<u8>),String> {
+    let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件格式解析失败")?;
+    let part=mail.attachments().nth(index).ok_or("附件不存在或已被移除")?;
+    if part.decoded_len()>32*1024*1024 {return Err("附件超过 32 MiB，无法下载".into());}
+    let (bytes,problems)=part.decoded_checked();
+    if !problems.is_empty() {return Err("附件编码损坏，未下载".into());}
+    if bytes.len()>32*1024*1024 {return Err("附件超过 32 MiB，无法下载".into());}
+    Ok((attachment_filename(part.attachment_name().unwrap_or("附件")),bytes.into_owned()))
+}
+fn imap_attachment(acc:&Account,q:&AttachmentQ) -> Result<(String,Vec<u8>),String> {
+    const MAX_MAIL:usize=48*1024*1024;
+    let mut session=imap_session(acc,&acc.password)?;
+    session.examine(&q.folder).map_err(imap_error)?;
+    let fetched=session.uid_fetch(q.uid.to_string(),format!("(UID BODY.PEEK[]<0.{}>)",MAX_MAIL+1)).map_err(imap_error)?;
+    let raw=fetched.iter().find(|f|f.uid==Some(q.uid)).and_then(|f|f.body()).ok_or("服务器没有返回邮件内容")?;
+    if raw.len()>MAX_MAIL {return Err("邮件超过 48 MiB，无法下载附件".into());}
+    let result=extract_attachment(raw,q.index);
+    let _=session.logout();result
+}
+pub async fn attachment(Query(q):Query<AttachmentQ>,headers:axum::http::HeaderMap) -> axum::response::Response {
+    use axum::{http::{header,StatusCode},response::IntoResponse};
+    if headers.get("sec-fetch-site").is_some_and(|v|v!="same-origin"&&v!="none") {
+        return (StatusCode::FORBIDDEN,"请从邮箱页面下载附件").into_response();
+    }
+    let Some(acc)=active_account().filter(|a|a.id==q.account&&!a.password.is_empty()) else {return (StatusCode::UNAUTHORIZED,"账号已切换，请重新打开邮件").into_response();};
+    if q.uid==0||q.index>10000||q.folder.is_empty()||q.folder.contains(['\r','\n','\0']) {return (StatusCode::BAD_REQUEST,"附件参数不正确").into_response();}
+    let result=tokio::task::spawn_blocking(move||imap_attachment(&acc,&q)).await;
+    match result {
+        Ok(Ok((name,bytes)))=>{
+            let encoded:String=name.as_bytes().iter().map(|b|format!("%{b:02X}")).collect();
+            let mut res=(StatusCode::OK,bytes).into_response();
+            res.headers_mut().insert(header::CONTENT_TYPE,"application/octet-stream".parse().unwrap());
+            res.headers_mut().insert(header::CONTENT_DISPOSITION,format!("attachment; filename=\"attachment\"; filename*=UTF-8''{encoded}").parse().unwrap());
+            res.headers_mut().insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
+            res.headers_mut().insert("x-content-type-options","nosniff".parse().unwrap());
+            res
+        },
+        Ok(Err(e))=>(StatusCode::BAD_REQUEST,e).into_response(),
+        Err(_)=>(StatusCode::INTERNAL_SERVER_ERROR,"附件下载线程异常，请重试").into_response(),
+    }
+}
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    #[test]
+    fn decodes_original_bytes_and_selects_attachment_by_index() {
+        let raw=concat!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+        "--x\r\nContent-Type: text/plain\r\n\r\nmail\r\n",
+        "--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"first.xlsx\"\r\nContent-Transfer-Encoding: base64\r\n\r\nUEsDBA==\r\n",
+        "--x\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"second.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--x--\r\n");
+        assert_eq!(extract_attachment(raw.as_bytes(),0).unwrap(),("first.xlsx".into(),b"PK\x03\x04".to_vec()));
+        assert_eq!(extract_attachment(raw.as_bytes(),1).unwrap(),("second.pdf".into(),b"%PDF-".to_vec()));
+        assert!(extract_attachment(raw.as_bytes(),2).is_err());
+        assert_eq!(attachment_filename("../folder/发货明细.xlsx\r\n"),"发货明细.xlsx");
+    }
 }
 
 #[cfg(test)]

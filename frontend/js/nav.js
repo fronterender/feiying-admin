@@ -117,6 +117,10 @@ const NAV_PAGE_ALIAS = {
 
 /** 只改地址栏，不新增浏览历史；内嵌窗口不允许改地址时静默跳过。 */
 function navSetPath(key, extra) {
+  // Direct PDF entry is an integration URL: preserve its exact path, encoded
+  // parameters, ordering and fragment instead of reconstructing the address.
+  const currentParams = new URLSearchParams(location.search);
+  if(key==='pdf' && (currentParams.get('page')==='pdf'||currentParams.get('module')==='pdf'))return;
   try {
     if (!key) {
       history.replaceState(null, "", location.pathname);

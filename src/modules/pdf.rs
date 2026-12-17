@@ -25,6 +25,10 @@ use crate::error::ApiResponse;
 use crate::state::AppState;
 use super::{ModuleContext, ModuleError, ModuleMeta, WorkModule};
 
+#[path = "pdf_remote.rs"]
+mod remote;
+pub use remote::import_url;
+
 /// 单个 PDF 上限：200MB。够放标书、图纸，也避免误传把磁盘写满。
 const MAX_BYTES: usize = 200 * 1024 * 1024;
 /// 批注 JSON 上限：20MB。正常一份文档几百条批注也就几十 KB。

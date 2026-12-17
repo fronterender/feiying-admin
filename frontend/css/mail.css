@@ -794,7 +794,9 @@
   text-align: left;
 }
 .ml-att-item:hover { border-color: var(--primary); background: var(--primary-weak); }
-.ml-att-name { font-weight: 500; }
+.ml-att-name { font-weight: 500; color:var(--primary); text-decoration:underline; }
+a.ml-att-item { text-decoration:none; }
+a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
 .ml-att-meta { color: var(--sub); font-size: 11px; }
 
 /* 写信 */

@@ -24,6 +24,7 @@ const ML = {
   draft: null,
   demo: null,
   liveSource: null, liveAccount: "", livePending: false, liveStatus: "", liveStates: {},
+  readData: null,
   noticeSeen: new Set(), noticeAccount: '',
   autoBusy: false, autoEpoch: 0, autoDisabled: false,
   refreshing: false,
@@ -45,6 +46,7 @@ function mlDemoData() {
 
 function mlResetMailboxView() {
   mlStopAutoRefresh();
+  ML.readData=null;
   Object.assign(ML, { folder: "INBOX", folders: [], items: [], total: null,
     folderError: "", folderAccount: "", displayFolders: null, hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
   ++ML.folderSeq;
@@ -554,7 +556,6 @@ function mlShell() {
     <input class="ml-search" id="ml-q" placeholder="搜主题、发件人、正文（回车）" value="${mlEsc(ML.q)}"
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
-    <button type="button" class="ml-btn" onclick="mlEnableDesktopNotifications()">桌面通知</button>
     <button class="ml-btn" onclick="mlRefreshMailbox(this)">刷新</button>
     <button type="button" class="ml-btn" onclick="mlFolderSettings()">显示文件夹</button>
     <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
@@ -586,14 +587,7 @@ function mlViewEmpty() {
   ML.view = "none";
 }
 
-/* ---------------- 新邮件弹框与可选桌面通知 ---------------- */
-async function mlEnableDesktopNotifications() {
-  if (!('Notification' in window)) { toast('当前浏览器不支持桌面通知，仍会显示页面弹框'); return; }
-  try {
-    const permission = await Notification.requestPermission();
-    toast(permission === 'granted' ? '桌面通知已开启，新邮件也会在系统通知中提醒' : '未开启桌面通知，仍保留页面弹框提醒');
-  } catch { toast('无法开启桌面通知，仍保留页面弹框提醒'); }
-}
+/* ---------------- 新邮件页面内弹框（不申请浏览器通知权限） ---------------- */
 function mlNotifyNewMail(data) {
   if (!document.getElementById('ml-list') || !mlIsFolderVisible(data.folder)) return;
   if (ML.noticeAccount !== ML.active) { ML.noticeAccount = ML.active; ML.noticeSeen.clear(); }
@@ -626,12 +620,6 @@ function mlNotifyNewMail(data) {
     mlRepaintTabs();await mlLoad();await mlOpen(item.uid);card.remove();
   };
   open.onclick=show;close.onclick=()=>card.remove();actions.append(open,close);card.append(heading,text,actions);region.append(card);
-  if ('Notification' in window && Notification.permission === 'granted') {
-    try {
-      const notice=new Notification(title,{body,tag:JSON.stringify([account,data.folder,data.uid_validity,item.uid])});
-      notice.onclick=()=>{window.focus();show();notice.close();};
-    } catch { /* Page alert remains available if native notifications fail. */ }
-  }
 }
 
 /* ---------------- IMAP IDLE → SSE 事件同步（没有邮件轮询计时器） ---------------- */
@@ -942,6 +930,7 @@ function mlShortFrom(from) {
 async function mlOpen(uid) {
   if (!ML.folder || !mlIsFolderVisible(ML.folder)) return;
   const seq = ++ML.readSeq;
+  ML.readData=null;
   ML.uid = uid;
   ML.view = "read";
   mlSyncItemState();
@@ -972,7 +961,7 @@ async function mlOpen(uid) {
 }
 
 function mlDownloadAtt(uid, idx) {
-  const mail = ML.items.find((m) => m.uid === uid)
+  const mail = ML.readData?.uid === uid ? ML.readData : ML.items.find((m) => m.uid === uid)
     || (ML.demo && ML.demo.inbox.find((m) => m.uid === uid));
   const a = mail && mail.attachments && mail.attachments[idx];
   if (!a) return;
@@ -994,13 +983,18 @@ function mlDownloadAtt(uid, idx) {
 function mlRenderRead(d) {
   const v = document.getElementById("ml-view");
   if (!v) return;
+  ML.readData=d;
   const atts = (d.attachments || [])
     .map((a, i) => {
-      if (a.url || a.data || (a.fields && a.rows)) {
-        return `<button type="button" class="ml-att-item" onclick="mlDownloadAtt(${d.uid}, ${i})">
+      if(a.url) {
+        const href=a.url.startsWith('/api/')?(typeof API_BASE==='string'?API_BASE:'')+a.url:a.url;
+        if(/^(?:https?:\/\/|\/api\/)/i.test(href))return `<a class="ml-att-item" href="${mlEsc(href)}" download="${mlEsc(a.name)}" title="点击下载原始附件"><span class="ml-att-name">📎 ${mlEsc(a.name)}</span><span class="ml-att-meta">${mlSize(a.size)} · 下载</span></a>`;
+      }
+      if (a.data || (a.fields && a.rows)) {
+        return `<a href="#" class="ml-att-item" onclick="event.preventDefault();mlDownloadAtt(${d.uid}, ${i})" download="${mlEsc(a.name)}">
           <span class="ml-att-name">📎 ${mlEsc(a.name)}</span>
           <span class="ml-att-meta">${mlSize(a.size)} · 下载</span>
-        </button>`;
+        </a>`;
       }
       return `<span class="ml-att-plain">${mlEsc(a.name)} · ${mlSize(a.size)}</span>`;
     })

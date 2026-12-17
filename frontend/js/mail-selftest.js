@@ -175,15 +175,15 @@ async function runChecks() {
       try {const before=folderRequests;ML.liveSource.onmessage({data:JSON.stringify({type:'status',state:{folder:SHIP,status:'error',message:'服务器不支持 IMAP IDLE'}})});await nextTurn();return ML.liveStatus.includes('不支持')&&folderRequests===before?'错误可见，零邮件查询':'静默轮询或错误丢失';}
       finally {mlStopAutoRefresh();ML.autoDisabled=true;window.EventSource=Original;}
     });
-    await check('新邮件弹框包含发件人主题目录且重复事件不重复提示','弹框正确，重复忽略',async()=>{
+    await check('新邮件仅页面弹框，已授权也不发送系统通知，重复事件去重','弹框正确，重复忽略',async()=>{
       const Original=window.Notification;let native=0;class Fake {static permission='granted';constructor(title,options){native++;this.title=title;this.options=options;}close(){}}window.Notification=Fake;
       try {const event={folder:ACK,uid_validity:7,count:1,items:[{uid:100,from:'测试发件人 <test@example.invalid>',subject:'新附件通知'}]};
         mlNotifyNewMail(event);mlNotifyNewMail(event);
-        const card=document.querySelector('.ml-mail-notice');const ok=document.querySelectorAll('.ml-mail-notice').length===1&&card.textContent.includes('测试发件人')&&card.textContent.includes('新附件通知')&&card.textContent.includes('回执')&&native===1;
+        const card=document.querySelector('.ml-mail-notice');const ok=document.querySelectorAll('.ml-mail-notice').length===1&&card.textContent.includes('测试发件人')&&card.textContent.includes('新附件通知')&&card.textContent.includes('回执')&&native===0;
         card?.querySelectorAll('button')[1].click();return ok&&!document.querySelector('.ml-mail-notice')?'弹框正确，重复忽略':'弹框或去重错误';
       } finally {window.Notification=Original;document.getElementById('ml-mail-notices')?.remove();}
     });
-    await check('未授权桌面通知也保留页面弹框，正文不执行HTML','安全页面弹框可见',async()=>{
+    await check('无需桌面权限也保留页面弹框，正文不执行HTML','安全页面弹框可见',async()=>{
       const Original=window.Notification;class Fake {static permission='denied';constructor(){throw Error('不允许原生通知')}}window.Notification=Fake;
       try {mlNotifyNewMail({folder:ACK,uid_validity:7,items:[{uid:101,from:'测试员',subject:'<img src=x onerror=alert(1)>'}]});const card=document.querySelector('.ml-mail-notice');return card?.textContent.includes('<img')&&!card.querySelector('img')?'安全页面弹框可见':'未弹框或HTML被执行';}
       finally {window.Notification=Original;document.getElementById('ml-mail-notices')?.remove();}
@@ -194,6 +194,12 @@ async function runChecks() {
       mlNotifyNewMail({folder:ACK,uid_validity:7,items:[box.get(ACK)[0]]});await document.querySelector('.ml-mail-notice button').onclick();
       const ok=ML.folder===ACK&&ML.uid===103&&el('ml-read-body')?.textContent.includes('通知邮件正文');document.getElementById('ml-mail-notices')?.remove();return ok?'切到回执并打开新信':'未定位邮件';
     });
+    await check('工具栏无桌面通知入口，事件SSE保留','无系统通知入口',()=>!document.querySelector('[onclick="mlEnableDesktopNotifications()"]')?'无系统通知入口':'遗留入口');
+    await check('真实附件使用可下载链接，保留文件名和各附件索引','两个独立下载链接',()=>{
+      mlRenderRead({uid:99,text:'附件邮件',attachments:[{name:'发货明细.xlsx',size:20,url:'/api/modules/mail/attachment?uid=99&index=0'},{name:'汇总表.xlsx',size:30,url:'/api/modules/mail/attachment?uid=99&index=1'}]});
+      const links=[...document.querySelectorAll('.ml-att a[download]')];return links.length===2&&links[0].getAttribute('download')==='发货明细.xlsx'&&links[1].href.includes('index=1')&&!document.querySelector('.ml-att-plain')?'两个独立下载链接':'附件不可下载';
+    });
+    await check('非法附件地址不生成执行链接','危险地址被忽略',()=>{mlRenderRead({uid:99,text:'附件邮件',attachments:[{name:'异常附件',url:'javascript:alert(1)'}]});return !document.querySelector('.ml-att a')?'危险地址被忽略':'危险链接';});
     await pick(SHIP);
     el('summary').textContent=`${pass} / ${total} 项通过`;
   } catch(e) {el('summary').textContent='自测未完成：'+e.message;}
