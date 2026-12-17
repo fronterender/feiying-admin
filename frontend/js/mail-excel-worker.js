@@ -1,5 +1,5 @@
 /* Local fallback for older servers' incorrect ZIP size-unknown rejection. */
-importScripts('../vendor/xlsx.full.min.js','mail-logistics.js?v=5','mail-lingyun.js?v=1');
+importScripts('../vendor/xlsx.full.min.js','mail-logistics.js?v=5','mail-lingyun.js?v=6');
 const MAX_EXPANDED=96*1024*1024,MAX_CELLS=500000,MAX_TEXT=24*1024*1024;
 async function verifyZip(bytes){
  const view=new DataView(bytes),u8=new Uint8Array(bytes);if(view.byteLength<22||view.getUint32(0,true)!==0x04034b50)throw Error('文件不是有效的Excel压缩包');
@@ -39,13 +39,13 @@ function sheetData(name,sheet,budget,business=false){const rows=new Map();
  const allHeader=deliveryHeader??header;
  return {original_fields:flat?flat.original_fields:cols.map(col=>rows.get(allHeader).get(col)||'未命名列 '+(col+1)),name,sn,fields,delivery_table:!!flat,all_fields:flat?flat.fields:cols.map(col=>rows.get(allHeader).get(col)||'未命名列 '+(col+1)),all_rows:flat?flat.rows:sorted.filter(([r])=>deliveryHeader!==undefined?r>allHeader:r!==allHeader).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])})),rows:sorted.filter(([r])=>r!==header).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])}))};
 }
-self.onmessage=async event=>{try{const {bytes,file,uid,folder,subject,sent_at,business,cc,cc_addresses}=event.data;
+self.onmessage=async event=>{try{const {bytes,file,uid,folder,subject,sent_at,business,cc,cc_addresses,cc_known}=event.data;
  if(bytes.byteLength>32*1024*1024)throw Error('附件超过32MiB');const raw=new Uint8Array(bytes);if(raw[0]===0x50&&raw[1]===0x4b)await verifyZip(bytes);
  const book=XLSX.read(bytes,{type:'array',dense:false,cellFormula:true,cellText:true});const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget,business)).filter(Boolean),sn=sheets.some(s=>s.sn);
  const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]},table_match_version:6};
  const table=data[sn?'sn':'shipping'],mapping=new Map();
  for(const sheet of sheets){const seen=new Map(),indices=sheet.fields.map(label=>{const n=(seen.get(label)||0)+1;seen.set(label,n);const key=JSON.stringify([label,n]);if(!mapping.has(key)){mapping.set(key,table.fields.length);table.fields.push(label);}return mapping.get(key);});
-  const source=data.sources.length;data.sources.push({file,folder,uid,subject,sent_at,cc,cc_addresses,sheet:sheet.name,delivery_table:sheet.delivery_table,fields:sheet.all_fields,original_fields:sheet.original_fields});table.rows.push(...sheet.rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[indices[col],value])})));
+  const source=data.sources.length;data.sources.push({file,folder,uid,subject,sent_at,cc,cc_addresses,cc_known,sheet:sheet.name,delivery_table:sheet.delivery_table,fields:sheet.all_fields,original_fields:sheet.original_fields});table.rows.push(...sheet.rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[indices[col],value])})));
   const all=data.tables,occurrences=new Map();if(!data.all_mapping)data.all_mapping=new Map();const allIndices=sheet.all_fields.map(label=>{const count=(occurrences.get(label)||0)+1;occurrences.set(label,count);const key=JSON.stringify([label,count]);if(!data.all_mapping.has(key)){data.all_mapping.set(key,all.fields.length);all.fields.push(label);}return data.all_mapping.get(key);});all.rows.push(...sheet.all_rows.map(r=>({...r,source,cells:r.cells.map(([col,value])=>[allIndices[col],value])})));
  }delete data.all_mapping;self.postMessage({success:true,data});
  }catch(e){self.postMessage({success:false,message:e.message});}};
