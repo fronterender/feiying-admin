@@ -44,20 +44,12 @@ function renderPdf() {
   content.classList.add("pdf-mode");
   content.innerHTML = `
   <div class="pd-root">
-    <div class="pd-home" id="pd-home">
-      <div class="pd-home-hd">
-        <b>项目</b><span class="pd-home-n" id="pd-home-n"></span>
-      </div>
-      <div class="pd-home-list" id="pd-home-list"></div>
-      <input type="file" id="pd-first-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnFirstFile(this)">
-    </div>
-    <div class="pd-work" id="pd-work" style="display:none">
+    <input type="file" id="pd-first-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnFirstFile(this)">
+    <div class="pd-work" id="pd-work">
     <div class="pd-bar">
-      <button class="pd-tool" onclick="pdBackHome()" title="返回项目列表">
-        <svg viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></svg>
-        项目
-      </button>
-      <button class="pd-tool" onclick="pdPickVersion()" title="把这份文档的新版本文档传上来，比对后保存为下一版">
+      <button type="button" class="pd-tool" onclick="pdUploadFirst(null)" title="打开一份 PDF 或 Word 文档">打开文档</button>
+      <select class="pd-doc-switch" id="pd-doc-switch" aria-label="切换文档" onchange="pdOpenProject(this.value)"><option value="">未打开文档</option></select>
+      <button class="pd-tool" id="pd-upload-version" onclick="pdPickVersion()" title="上传当前文档的新版本">
         <svg viewBox="0 0 24 24"><path d="M12 16.4V4.6"/><path d="M8 8.6l4-4 4 4"/><path d="M4.6 19.4h14.8"/></svg>
         上传新版本
       </button>
@@ -118,9 +110,9 @@ function renderPdf() {
       <div class="pd-stage" id="pd-stage" onscroll="pdOnScroll()">
         <div class="pd-empty" id="pd-empty">
           <div class="ic">PDF</div>
-          <b>这个项目还没有 PDF</b>
-          <div class="sub">传一份 PDF 进来，之后每次换版都可以比对</div>
-          <button class="pd-tool primary" onclick="pdUploadFirst(PDFV.cur && PDFV.cur.id)">上传 PDF</button>
+          <b>打开文档开始审阅</b>
+          <div class="sub">支持 PDF 和 Word（.docx），上传后可批注并管理版本。</div>
+          <button class="pd-tool primary" onclick="pdUploadFirst(null)">打开文档</button>
         </div>
         <div class="pd-doc" id="pd-doc" style="display:none"></div>
       </div>
@@ -155,7 +147,9 @@ function renderPdf() {
   </div>`;
   pdInitLib();
   PDFV.cur = null;
-  pdShowHome();
+  pdShowWork();
+  pdShowEmpty();
+  pdSyncWho();
   pdLoadFiles().then(pdAfterLoad);
 }
 
@@ -169,12 +163,7 @@ function pdInitLib() {
 
 /* ---------------- 项目列表（第一层：项目 → 一份 PDF → 多个版本） ---------------- */
 
-function pdShowHome() {
-  const home = document.getElementById("pd-home");
-  const work = document.getElementById("pd-work");
-  if (home) home.style.display = "";
-  if (work) work.style.display = "none";
-}
+function pdShowHome() { pdShowWork(); pdShowEmpty(); }
 
 function pdShowWork() {
   const home = document.getElementById("pd-home");
@@ -196,79 +185,35 @@ function pdBackHome() {
   pdLoadFiles().then(pdRenderHome);
 }
 
-/** 首次进入：只有一个已有文档的项目时，直接打开内部审阅页；否则留在项目列表。 */
+/** 首次进入始终显示工具栏：优先打开上次文档，否则打开最近的已有文档。 */
 function pdAfterLoad() {
-  const files = PDFV.files || [];
-  const openable = files.filter((f) => (f.versions || []).length > 0 || f.pending);
-  if (files.length === 1 && openable.length === 1) {
-    pdOpenProject(files[0].id);
-    return;
-  }
   pdRenderHome();
-}
-
-async function pdRenderHome() {
-  const list = document.getElementById("pd-home-list");
-  const cnt = document.getElementById("pd-home-n");
-  if (!list) return;
   const files = PDFV.files || [];
-  if (cnt) cnt.textContent = files.length ? files.length + " 个" : "";
-  if (!files.length) {
-    list.innerHTML = `<div class="pd-home-empty">
-      <b>还没有项目</b>
-      <div>一个项目一份 PDF、一条版本线。</div>
-    </div>`;
-    return;
-  }
-  list.innerHTML = files.map((f) => {
-    const has = (f.versions || []).length > 0;
-    const kb = Math.round((f.size || 0) / 1024);
-    const fresh = !has && !!f.pending; // 刚上传、还没点「保存」
-    const sub = has || fresh
-      ? `${escapeHtml(f.pdf_name || "未命名.pdf")} · ${kb} KB · ${pdShortTime(f.updated)} · 批注 ${f.annots || 0} 条`
-      : `还没上传 PDF · 创建于 ${pdShortTime(f.updated)}`;
-    return `<div class="pd-proj" onclick="pdOpenProject('${f.id}')">
-      <div class="pd-proj-hd">
-        <b class="pd-proj-name">${escapeHtml(f.name || "未命名项目")}</b>
-        ${has ? `<span class="pd-ver">v${f.current || 1}</span>` : (fresh ? `<span class="pd-proj-tag warn">待保存</span>` : `<span class="pd-proj-tag">待上传</span>`)}
-        ${has && f.pending ? `<span class="pd-proj-tag warn">待确认 v${f.pending.v}</span>` : ""}
-        <div class="pd-spacer"></div>
-        <button class="pd-proj-act" onclick="event.stopPropagation();pdRenameProject('${f.id}')">改名</button>
-        <button class="pd-proj-act danger" onclick="event.stopPropagation();pdDelProject('${f.id}')">删除</button>
-      </div>
-      <div class="pd-proj-sub">${f.kind === "docx" ? "Word · " : ""}${sub}</div>
-    </div>`;
-  }).join("");
+  const openable = files.filter(f => (f.versions || []).length > 0 || f.pending);
+  const last = localStorage.getItem('pd-last');
+  const selected = openable.find(f => f.id === last) || openable[0];
+  if (selected) return pdOpenProject(selected.id);
+  pdShowWork(); pdShowEmpty();
+}
+function pdRenderHome() {
+  const select = document.getElementById('pd-doc-switch');
+  if (!select) return;
+  const files = (PDFV.files || []).filter(f => (f.versions || []).length || f.pending);
+  select.innerHTML = '<option value="">切换文档</option>' + files.map(f => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.pdf_name || f.name || '未命名文档')}</option>`).join('');
+  select.value = PDFV.cur?.id || '';
+  select.style.display = files.length ? '' : 'none';
 }
 
-async function pdNewProject() {
-  const raw = prompt("项目名（一个项目放一份 PDF）");
-  if (raw === null) return;
-  const name = raw.trim();
-  if (!name) { pdToast("项目名不能为空"); return; }
-  try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/project", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name }),
-    });
-    const j = await r.json();
-    if (!j.success) { pdToast(j.message || "创建失败"); return; }
-    await pdLoadFiles();
-    pdRenderHome();
-    pdToast("建好了，点卡片上传 PDF");
-  } catch (e) {
-    pdToast("创建失败：" + e.message);
-  }
-}
+// Legacy call compatibility: document upload no longer asks for a project name.
+function pdNewProject() { pdUploadFirst(null); }
 
 function pdOpenProject(id) {
   const f = (PDFV.files || []).find((x) => x.id === id);
-  if (!f) { pdToast("项目不见了，回列表刷新一下"); return; }
+  if (!f) { pdToast("文档不存在，请刷新后重试"); return; }
   // 有 pending 说明文件已经传上来了（只是还没点保存），直接打开预览
   if (!(f.versions || []).length && !f.pending) { pdUploadFirst(id); return; }
   pdShowWork();
-  pdOpenDoc(id, f.name, false);
+  return pdOpenDoc(id, f.name, false);
 }
 
 /** 项目还没有 PDF：选一个文件，作为这个项目的 v1。 */
@@ -287,24 +232,27 @@ function pdAcceptable(f) {
 
 async function pdOnFirstFile(input) {
   const f = input && input.files && input.files[0];
-  const id = PDFV.firstFor;
+  let id = PDFV.firstFor;
   PDFV.firstFor = null;
   if (input) input.value = "";
-  if (!f || !id) return;
+  if (!f) return;
   if (!pdAcceptable(f)) { pdToast("只支持 PDF 和 Word（.docx）；老的 .doc 请先在 Word 里另存为 .docx"); return; }
   if (f.size > 200 * 1024 * 1024) { pdToast("文件超过 200MB"); return; }
   pdToast("上传中…");
   try {
     const r = await fetch(
-      API_BASE + "/api/modules/pdf/doc/" + id + "/file?name=" + encodeURIComponent(f.name),
+      API_BASE + (id ? "/api/modules/pdf/doc/" + id + "/file" : "/api/modules/pdf/upload") + "?name=" + encodeURIComponent(f.name),
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: f },
     );
     const j = await r.json();
     if (!j.success) { pdToast(j.message || "上传失败"); return; }
+    id = id || j.data?.id;
+    if (!id) { pdToast("上传结果缺少文档信息，请刷新后查看"); return; }
     await pdLoadFiles();
+    pdRenderHome();
     const meta = (PDFV.files || []).find((x) => x.id === id);
     pdShowWork();
-    pdOpenDoc(id, meta ? meta.name : "项目", false);
+    pdOpenDoc(id, meta ? meta.name : f.name, false);
     pdToast("已上传：" + f.name);
   } catch (e) {
     pdToast("上传失败：" + e.message);
@@ -313,10 +261,10 @@ async function pdOnFirstFile(input) {
 
 async function pdRenameProject(id) {
   const f = (PDFV.files || []).find((x) => x.id === id);
-  const raw = prompt("新的项目名", f ? f.name : "");
+  const raw = prompt("新的文档名称", f ? f.name : "");
   if (raw === null) return;
   const name = raw.trim();
-  if (!name) { pdToast("项目名不能为空"); return; }
+  if (!name) { pdToast("文档名称不能为空"); return; }
   try {
     const r = await fetch(API_BASE + "/api/modules/pdf/project/" + id, {
       method: "PUT",
@@ -335,7 +283,7 @@ async function pdRenameProject(id) {
 
 async function pdDelProject(id) {
   const f = (PDFV.files || []).find((x) => x.id === id);
-  if (!confirm("删除项目「" + ((f && f.name) || "") + "」？PDF 和历史版本都会被删掉，不能恢复。")) return;
+  if (!confirm("删除文档「" + ((f && f.name) || "") + "」？PDF 和历史版本都会被删掉，不能恢复。")) return;
   try {
     const r = await fetch(API_BASE + "/api/modules/pdf/file/" + id, { method: "DELETE" });
     const j = await r.json();
@@ -406,6 +354,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   localStorage.setItem("pd-last", id);
   const nm = document.getElementById("pd-name");
   if (nm) { nm.textContent = name; nm.title = name; }
+  pdRenderHome();
   const fn = document.getElementById("pd-fname");
   if (fn) {
     fn.textContent = pdfName;
@@ -1284,7 +1233,7 @@ function pdShortTime(iso) {
 /* ---------------- 上传新版本 / 提交 / 放弃 ---------------- */
 
 function pdPickVersion() {
-  if (!PDFV.cur) { pdToast("先打开一份文档"); return; }
+  if (!PDFV.cur) { pdUploadFirst(null); return; }
   const el = document.getElementById("pd-ver-file");
   if (el) el.click();
 }

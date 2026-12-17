@@ -147,7 +147,15 @@ function openTools(tab) {
               <div id="hana-tables" class="hana-tables"><div class="log-empty">测试连接通过后会自动加载模式和表</div></div>
             </div>
             <div class="hana-main">
-              <div class="hana-tbl-head" id="hana-tbl-head">点左侧的表查看字段和数据</div>
+              <div class="hana-tbl-head" id="hana-tbl-head">选择表后查看字段，点击查询读取数据</div>
+              <div class="hana-query-actions">
+                <label for="hana-row-limit">查询条数</label>
+                <input id="hana-row-limit" type="number" min="1" max="1000" step="1" value="100" list="hana-row-presets" aria-label="查询条数">
+                <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"></datalist>
+                <button type="button" class="btn btn-primary" id="hana-table-query" disabled onclick="hanaQueryTable()">查询</button>
+                <button type="button" class="btn btn-light" id="hana-field-map" disabled onclick="hanaFieldMapping()">字段映射</button>
+                <span>只读查询 · 最多 1000 条 · 别名只影响显示</span>
+              </div>
               <div id="hana-result" class="hana-result"></div>
               <div class="hana-sql">
                 <div class="hana-sql-h">
@@ -831,6 +839,57 @@ let HANA_TABLES = [];
 let HANA_TABLE_VIEW = [];
 let HANA_SCHEMA = "";
 let HANA_TABLE = "";
+let HANA_COLUMNS = [], HANA_LAST_DATA = null, HANA_RESULT_TABLE = '';
+let HANA_BROWSE_SEQ = 0, HANA_QUERY_BUSY = false;
+const HANA_ZBSEGAI_ALIASES = Object.freeze(Object.assign({
+  AWKEY:'参考键值', AWTYP:'参考过程', BELNR:'会计凭证编号', BUKRS:'公司代码', BUZEI:'会计凭证行项目编号',
+  GJAHR:'会计年度', HKONT:'总账科目', HWAER:'本位币', LIFNR:'供应商账户号', MANDT:'客户端', MONAT:'会计期间', NAME1:'供应商名称',
+  PSWSL:'总账更新货币', SGTXT:'项目文本', SHKZG:'借/贷标识', ZUONR:'过账日期'
+}, Object.fromEntries(Array.from({length:50},(_,i)=>{const name='PO_'+String(i+1).padStart(2,'0');return [name,name]}))));
+function hanaAliasKey(table=HANA_TABLE) {
+  const c=hanaCred();return JSON.stringify(['hana-field-alias-v1',c.id||[c.host,c.port,c.user],HANA_SCHEMA,table]);
+}
+function hanaAliases(table=HANA_TABLE) {
+  let saved={};try {saved=JSON.parse(localStorage.getItem(hanaAliasKey(table))||'{}');}catch {}
+  if (!saved || typeof saved!=='object' || Array.isArray(saved)) saved={};
+  return {...(String(table).toUpperCase()==='ZBSEGAI'?HANA_ZBSEGAI_ALIASES:{}),...saved};
+}
+function hanaColumnLabel(name,table=HANA_TABLE) { return hanaAliases(table)[String(name).toUpperCase()] || String(name); }
+function hanaQueryLimit() {
+  const raw=hanaField('hana-row-limit').trim();const n=Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isInteger(n) || n<1 || n>1000) throw new Error('查询条数必须是 1–1000 的整数');
+  return n;
+}
+function hanaUpdateActions() {
+  const query=document.getElementById('hana-table-query'),map=document.getElementById('hana-field-map');
+  if(query){query.disabled=!HANA_SCHEMA||!HANA_TABLE||HANA_QUERY_BUSY;if(!HANA_QUERY_BUSY)query.textContent='查询';}
+  if(map)map.disabled=!HANA_SCHEMA||!HANA_TABLE;
+}
+function hanaColumnsHtml() {
+  if (!HANA_COLUMNS.length) return '';
+  return `<div class="hana-cols"><span class="hana-cols-title">字段 ${HANA_COLUMNS.length} 个</span>` + HANA_COLUMNS.map(col=>{
+    const len=col.length==null?'':`(${col.length})`;
+    return `<span class="hana-col" title="${escapeHtml(String(col.name)+' '+(col.type||'')+len)}">${escapeHtml(hanaColumnLabel(col.name))} <em>${escapeHtml(String(col.type||'')+len)}</em></span>`;
+  }).join('')+'</div>';
+}
+function hanaPaintTableResult() {
+  hanaShowResult(hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">选择查询条数后点击「查询」读取数据。</div>'));
+}
+function hanaFieldMapping() {
+  if (!HANA_TABLE) return toast('请先选择表');
+  if(document.querySelector('.hana-alias-dialog'))return;
+  const key=hanaAliasKey(), table=HANA_TABLE, schema=HANA_SCHEMA;
+  const names=[...new Set([...HANA_COLUMNS.map(c=>String(c.name)),...(HANA_LAST_DATA?.columns||[]).map(String),...(table.toUpperCase()==='ZBSEGAI'?Object.keys(HANA_ZBSEGAI_ALIASES):[])])];
+  if(!names.length)return toast('尚未读取到字段，请先查询或重选表');
+  const aliases=hanaAliases();const dialog=document.createElement('dialog');dialog.className='hana-alias-dialog';
+  dialog.innerHTML=`<form><h3>字段映射 · ${escapeHtml(table)}</h3><p>只设置显示别名，不修改数据库字段或 SQL；留空使用原字段名。设置保存在当前浏览器，按连接、模式、表隔离。</p><div class="hana-alias-fields">${names.map((name,i)=>`<label><span>${escapeHtml(name)}</span><input data-name="${escapeHtml(name.toUpperCase())}" maxlength="100" value="${escapeHtml(aliases[name.toUpperCase()]||'')}" aria-label="${escapeHtml(name)}别名"></label>`).join('')}</div><div class="hana-alias-actions"><button type="button" class="btn btn-light" data-reset>恢复默认映射</button><button type="button" class="btn btn-light" data-cancel>取消</button><button type="submit" class="btn btn-primary">保存</button></div><p data-error role="status"></p></form>`;
+  document.getElementById('tool-panel-hana').append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+  dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
+  dialog.querySelector('[data-reset]').onclick=()=>{for(const input of dialog.querySelectorAll('input[data-name]'))input.value=table.toUpperCase()==='ZBSEGAI'?(HANA_ZBSEGAI_ALIASES[input.dataset.name]||''):'';};
+  dialog.querySelector('form').onsubmit=e=>{e.preventDefault();const map=Object.fromEntries([...dialog.querySelectorAll('input[data-name]')].map(input=>[input.dataset.name,input.value.trim()]));
+    try {localStorage.setItem(key,JSON.stringify(map));if(table===HANA_TABLE&&schema===HANA_SCHEMA)hanaPaintTableResult();dialog.close();toast('字段显示映射已保存');}catch{dialog.querySelector('[data-error]').textContent='无法保存浏览器设置，请检查存储权限';}};
+  dialog.showModal();
+}
 
 function hanaField(id) {
   return ((document.getElementById(id) || {}).value || "");
@@ -907,6 +966,7 @@ function hanaFillForm(c) {
 }
 
 function hanaResetBrowse() {
+  ++HANA_BROWSE_SEQ;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;
   HANA_SCHEMAS = [];
   HANA_TABLES = [];
   HANA_TABLE_VIEW = [];
@@ -926,6 +986,7 @@ function hanaResetBrowse() {
   if (res) res.innerHTML = "";
   const sql = document.getElementById("hana-sql-text");
   if (sql) sql.value = "";
+  hanaUpdateActions();
 }
 
 function hanaConnReset() {
@@ -1007,6 +1068,7 @@ async function hanaConnTest() {
   const box = document.getElementById("hana-test-result");
   const btn = document.getElementById("hana-test-btn");
   if (!c) return;
+  hanaResetBrowse();
   if (box) box.innerHTML = `<span class="miao-test-run">正在连接…</span>`;
   if (btn) { btn.disabled = true; btn.innerText = "连接中…"; }
   let res;
@@ -1048,6 +1110,7 @@ async function hanaConnTest() {
   const st = document.getElementById("hana-status");
   if (st) { st.className = "hana-status"; st.innerText = `已连接 ${c.host}:${c.port}`; }
   HANA_TABLE = "";
+  HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;++HANA_BROWSE_SEQ;hanaUpdateActions();
   const head = document.getElementById("hana-tbl-head");
   if (head) head.innerText = "点左侧的表查看字段和数据";
   const out = document.getElementById("hana-result");
@@ -1067,9 +1130,12 @@ async function hanaLoadTables() {
   const st = document.getElementById("hana-status");
   const box = document.getElementById("hana-tables");
   HANA_SCHEMA = schema;
+  const seq=++HANA_BROWSE_SEQ;
+  HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;
   HANA_TABLES = [];
   HANA_TABLE_VIEW = [];
   HANA_TABLE = "";
+  hanaUpdateActions();
   const cnt = document.getElementById("hana-tbl-count");
   if (cnt) cnt.innerText = "";
   const head = document.getElementById("hana-tbl-head");
@@ -1090,6 +1156,7 @@ async function hanaLoadTables() {
   } catch (e) {
     res = { success: false, error: String((e && e.message) || e) };
   }
+  if(seq!==HANA_BROWSE_SEQ||schema!==HANA_SCHEMA)return;
   if (!res || res.success === false) {
     const msg = (res && (res.error || res.message)) || "本地服务未响应";
     if (st) { st.className = "hana-status bad"; st.innerText = msg; }
@@ -1142,14 +1209,14 @@ function hanaSqlIdent(s) {
   return '"' + String(s || "").replace(/"/g, '""') + '"';
 }
 
-function hanaGridHtml(d) {
+function hanaGridHtml(d, table='') {
   const cols = d.columns || [];
   const rows = d.rows || [];
   if (!cols.length) return `<div class="log-empty">查询没有返回列</div>`;
-  const head = cols.map((c) => `<th>${escapeHtml(String(c))}</th>`).join("");
+  const head = cols.map((c) => `<th title="${escapeHtml(String(c))}">${escapeHtml(hanaColumnLabel(c,table))}</th>`).join("");
   const body = rows.map((r) => `<tr>${r.map((v) => `<td>${v === null || v === undefined ? '<span class="hana-null">NULL</span>' : escapeHtml(String(v))}</td>`).join("")}</tr>`).join("");
   const meta = [];
-  if (d.rowCount !== undefined) meta.push(`共 ${d.rowCount} 行`);
+  if (d.rowCount !== undefined) meta.push(`本次返回 ${d.rowCount} 行`);
   if (d.truncated) meta.push(`结果太大，只显示前 ${d.limit || rows.length} 行`);
   if (d.ms !== undefined) meta.push(`${d.ms} ms`);
   return `<div class="hana-grid-meta">${escapeHtml(meta.join(" · "))}</div>` +
@@ -1164,51 +1231,41 @@ function hanaShowResult(html) {
 }
 
 async function hanaOpenTable(i) {
-  const t = HANA_TABLE_VIEW[i];
-  if (!t) return;
-  if (!HANA_SCHEMA) return toast("请先选择模式");
-  HANA_TABLE = t.name;
-  hanaRenderTables();
-  const head = document.getElementById("hana-tbl-head");
-  const isView = String(t.type || "").toUpperCase() === "VIEW";
-  if (head) head.innerHTML = `<span class="hana-tbl-full">${escapeHtml(HANA_SCHEMA)}.${escapeHtml(t.name)}</span><span class="miao-kind">${isView ? "视图" : "表"}</span>`;
-  hanaShowResult(`<div class="log-empty">正在读取字段和数据…</div>`);
-  const c = hanaCheckForm();
-  if (!c) return;
-  const sql = `SELECT TOP 100 * FROM ${hanaSqlIdent(HANA_SCHEMA)}.${hanaSqlIdent(t.name)}`;
-  const colsReq = apiSend("POST", "/api/tools/hana/columns", Object.assign({}, c, { schema: HANA_SCHEMA, table: t.name }));
-  const dataReq = apiSend("POST", "/api/tools/hana/query", Object.assign({}, c, { sql, limit: 100 }));
-  let colRes, dataRes;
+  const t=HANA_TABLE_VIEW[i];if(!t)return;
+  if(!HANA_SCHEMA)return toast('请先选择模式');
+  const schema=HANA_SCHEMA,table=t.name,seq=++HANA_BROWSE_SEQ;
+  HANA_TABLE=table;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE=table;HANA_QUERY_BUSY=false;
+  hanaUpdateActions();hanaRenderTables();
+  const head=document.getElementById('hana-tbl-head');
+  if(head)head.innerHTML=`<span class="hana-tbl-full">${escapeHtml(schema)}.${escapeHtml(table)}</span><span class="miao-kind">${String(t.type).toUpperCase()==='VIEW'?'视图':'表'}</span>`;
+  hanaShowResult('<div class="log-empty">正在读取字段…</div>');
+  const c=hanaCheckForm();if(!c)return;
   try {
-    [colRes, dataRes] = await Promise.all([colsReq, dataReq]);
-  } catch (e) {
-    hanaShowResult(`<div class="hana-err">${escapeHtml(String((e && e.message) || e))}</div>`);
-    return;
-  }
-  if (HANA_TABLE !== t.name) return;
-  if (!dataRes || dataRes.success === false) {
-    hanaShowResult(`<div class="hana-err">读取数据失败：${escapeHtml((dataRes && (dataRes.error || dataRes.message)) || "本地服务未响应")}</div>`);
-    return;
-  }
-  const dd = dataRes.data || {};
-  if (!dd.ok) {
-    hanaShowResult(`<div class="hana-err">读取数据失败：${escapeHtml(dd.error || "未知错误")}</div>`);
-    return;
-  }
-  let cols = [];
-  if (colRes && colRes.success !== false && colRes.data && colRes.data.ok) {
-    cols = colRes.data.columns || [];
-  }
-  let colHtml = "";
-  if (cols.length) {
-    colHtml = `<div class="hana-cols"><span class="hana-cols-title">字段 ${cols.length} 个</span>` +
-      cols.map((col) => {
-        const len = col.length !== null && col.length !== undefined ? `(${col.length})` : "";
-        const nn = String(col.nullable || "").toLowerCase() === "false" ? " NOT NULL" : "";
-        return `<span class="hana-col" title="${escapeHtml(`${col.name} ${col.type || ""}${len}${nn}`)}">${escapeHtml(String(col.name || ""))} <em>${escapeHtml(String(col.type || ""))}${escapeHtml(len)}</em></span>`;
-      }).join("") + `</div>`;
-  }
-  hanaShowResult(colHtml + hanaGridHtml(dd));
+    const res=await apiSend('POST','/api/tools/hana/columns',{...c,schema,table});
+    if(seq!==HANA_BROWSE_SEQ||schema!==HANA_SCHEMA||table!==HANA_TABLE)return;
+    if(!res?.success||!res.data?.ok)throw Error(res?.data?.error||res?.message||'字段读取失败');
+    HANA_COLUMNS=res.data.columns||[];hanaPaintTableResult();
+  } catch(e){if(seq===HANA_BROWSE_SEQ)hanaShowResult(`<div class="hana-err">${escapeHtml(e.message)}</div>`);}
+}
+async function hanaQueryTable() {
+  if(HANA_QUERY_BUSY)return;
+  if(!HANA_SCHEMA||!HANA_TABLE)return toast('请先选择模式和表');
+  let limit;try{limit=hanaQueryLimit()}catch(e){return toast(e.message)}
+  const c=hanaCheckForm();if(!c)return;
+  const schema=HANA_SCHEMA,table=HANA_TABLE,seq=++HANA_BROWSE_SEQ;
+  const head=document.getElementById('hana-tbl-head');if(head)head.textContent=schema+'.'+table;
+  const sql=`SELECT TOP ${limit} * FROM ${hanaSqlIdent(schema)}.${hanaSqlIdent(table)}`;
+  HANA_QUERY_BUSY=true;hanaUpdateActions();
+  const button=document.getElementById('hana-table-query');if(button)button.textContent='查询中…';
+  const text=document.getElementById('hana-sql-text');if(text)text.value=sql;
+  hanaShowResult(hanaColumnsHtml()+'<div class="log-empty">正在查询所选表…</div>');
+  try {
+    const res=await apiSend('POST','/api/tools/hana/query',{...c,sql,limit});
+    if(seq!==HANA_BROWSE_SEQ||schema!==HANA_SCHEMA||table!==HANA_TABLE)return;
+    if(!res?.success||!res.data?.ok)throw Error(res?.data?.error||res?.message||'查询失败');
+    HANA_LAST_DATA=res.data;HANA_RESULT_TABLE=table;hanaPaintTableResult();
+  }catch(e){if(seq===HANA_BROWSE_SEQ)hanaShowResult(hanaColumnsHtml()+`<div class="hana-err">${escapeHtml(e.message)}</div>`);}
+  finally {if(seq===HANA_BROWSE_SEQ){HANA_QUERY_BUSY=false;hanaUpdateActions();if(button)button.textContent='查询';}}
 }
 
 async function hanaRunSql() {
@@ -1216,6 +1273,9 @@ async function hanaRunSql() {
   if (!sql) return toast("请输入 SQL 查询语句");
   const c = hanaCheckForm();
   if (!c) return;
+  let limit;try{limit=hanaQueryLimit()}catch(e){return toast(e.message)}
+  const seq=++HANA_BROWSE_SEQ;
+  HANA_LAST_DATA=null;HANA_RESULT_TABLE='';
   const btn = document.getElementById("hana-sql-btn");
   const head = document.getElementById("hana-tbl-head");
   if (btn) { btn.disabled = true; btn.innerText = "执行中…"; }
@@ -1223,12 +1283,13 @@ async function hanaRunSql() {
   hanaShowResult(`<div class="log-empty">正在执行…</div>`);
   let res;
   try {
-    res = await apiSend("POST", "/api/tools/hana/query", Object.assign({}, c, { sql, limit: 200 }));
+    res = await apiSend("POST", "/api/tools/hana/query", Object.assign({}, c, { sql, limit }));
   } catch (e) {
     res = { success: false, error: String((e && e.message) || e) };
   } finally {
     if (btn) { btn.disabled = false; btn.innerText = "执行"; }
   }
+  if(seq!==HANA_BROWSE_SEQ)return;
   if (!res || res.success === false) {
     hanaShowResult(`<div class="hana-err">执行失败：${escapeHtml((res && (res.error || res.message)) || "本地服务未响应")}</div>`);
     return;
@@ -1238,5 +1299,8 @@ async function hanaRunSql() {
     hanaShowResult(`<div class="hana-err">执行失败：${escapeHtml(d.error || "未知错误")}</div>`);
     return;
   }
-  hanaShowResult(hanaGridHtml(d));
+  HANA_LAST_DATA=d;
+  const simple = sql.trim().replace(/;\s*$/,'').match(/^SELECT\s+(?:TOP\s+\d+\s+)?\*\s+FROM\s+"((?:[^"]|"")+)"\."((?:[^"]|"")+)"\s*$/i);
+  HANA_RESULT_TABLE=simple&&simple[1].replace(/""/g,'"')===HANA_SCHEMA?simple[2].replace(/""/g,'"'):'';
+  hanaShowResult(hanaGridHtml(d,HANA_RESULT_TABLE));
 }
