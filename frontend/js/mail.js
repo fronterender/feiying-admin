@@ -416,7 +416,7 @@ async function mlFolderSettings() {
   dialog.innerHTML = `
     <form>
       <h2 id="ml-folder-settings-title">显示文件夹</h2>
-      <p>手工输入根文件夹名称，一行一个。将显示根目录、全部层级的子文件夹及各目录邮件；服务器目录带 INBOX 前缀时自动补齐。未指定时不显示内容，不会移动或删除邮件。</p>
+      <p>手工输入根文件夹名称，一行一个。将显示根目录、全部层级的子文件夹及各目录邮件；服务器目录带 INBOX 前缀时自动补齐。未指定时仅显示选择文件夹提示，不加载目录或邮件，不会移动或删除邮件。</p>
       ${ML.folderError ? `<p class="ml-hint" role="status">${mlEsc(ML.folderError)}</p>` : ""}
       <label class="ml-folder-settings-input" for="ml-folder-names"><span>要显示的文件夹</span>
         <textarea id="ml-folder-names" rows="7" placeholder="邮件同步测试&#10;111/邮件同步测试&#10;收件箱">${mlEsc(current)}</textarea></label>
@@ -433,7 +433,7 @@ async function mlFolderSettings() {
   const preview = () => {
     const result = mlResolveFolderNames(input.value);
     out.textContent = result.errors.length ? result.errors.join(' ') :
-      result.names.length ? '保存时仅验证：' + result.names.map(mlFolderLabel).join('；') : '未指定文件夹，保存后不显示内容。';
+      result.names.length ? '保存时仅验证：' + result.names.map(mlFolderLabel).join('；') : '未指定文件夹，保存后将显示“请选择文件夹”提示。';
     return result;
   };
   input.oninput = preview;
@@ -534,6 +534,19 @@ function mlFoldersHtml() {
   return items ? `<div class="ml-folder-section">${notice}${items}</div>` : notice;
 }
 
+function mlPaintFolderEmpty() {
+  const unconfigured=!ML.displayFolders?.length;
+  const main=document.querySelector('#ml-root .ml-main'),view=document.getElementById('ml-view');
+  main?.classList.toggle('ml-no-folders',unconfigured);
+  if(!view)return;
+  if(unconfigured&&ML.view!=='compose'){
+    if(!view.querySelector('.ml-folder-empty')){
+      ++ML.readSeq;ML.uid=0;ML.readData=null;ML.view='none';
+      view.innerHTML='<div class="ml-view-empty ml-folder-empty" role="status"><strong>请选择文件夹</strong><p>尚未设置要显示的文件夹，请先选择文件夹后查看邮件。</p><button type="button" class="ml-btn primary" data-open-folder-settings>选择文件夹</button></div>';
+      view.querySelector('[data-open-folder-settings]').onclick=()=>mlFolderSettings();
+    }
+  }else if(!unconfigured&&view.querySelector('.ml-folder-empty'))view.replaceChildren();
+}
 function mlRepaintFolders() {
   const el = document.getElementById("ml-folder-tree");
   if (!el) return;
@@ -542,6 +555,7 @@ function mlRepaintFolders() {
   el.style.display = html ? "" : "none";
   const nav = el.closest('.ml-inbox-nav');
   if (nav) nav.style.display = mlVisibleFolders().length ? "" : "none";
+  mlPaintFolderEmpty();
 }
 
 function mlRepaintTabs() {
@@ -594,6 +608,7 @@ function mlViewEmpty() {
   if (!v) return;
   v.innerHTML = ML.folder ? `<div class="ml-view-empty">左边选一封信看正文，<br>或者点右上角「写信」。</div>` : "";
   ML.view = "none";
+  mlPaintFolderEmpty();
 }
 
 /* ---------------- 新邮件页面内弹框（不申请浏览器通知权限） ---------------- */
@@ -1279,7 +1294,7 @@ function mlMergeCollections(parts) {
 }
 function mlParseExcelInWorker(bytes,info) {
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('js/mail-excel-worker.js?v=4',location.href));
+    const worker=new Worker(new URL('js/mail-excel-worker.js?v=7',location.href));
     const timer=setTimeout(()=>{worker.terminate();reject(Error('Excel解析超时，已停止该附件，未影响其他文件'));},45000);
     const done=()=>{clearTimeout(timer);worker.terminate();};
     worker.onmessage=e=>{done();if(e.data.success)resolve(e.data.data);else reject(Error(e.data.message||'Excel解析失败'));};
@@ -1289,7 +1304,7 @@ function mlParseExcelInWorker(bytes,info) {
 }
 function mlIsExcelFile(name) {return /\.(xls|xlsx|xlsm|xlsb|xltx|xltm)$/i.test(String(name||'').trim());}
 async function mlRecoverExcelSizeErrors(data,account,folder,onProgress,logistics=false) {
-  const rematch=logistics&&!(data.table_match_version>=2);
+  const rematch=logistics&&!(data.table_match_version>=5);
   if(data.file_scan_version>=2&&!rematch)return data; // Updated backend has already scanned all MIME files.
   const problems=(data.issues||[]).filter(i=>i.file&&i.uid&&i.message==='Excel 解压后的内容过大，未收集');
   const replacements=[],recovered=new Set(),diagnostics=[],dates=new Map(),mails=[];
@@ -1333,7 +1348,7 @@ async function mlRecoverExcelSizeErrors(data,account,folder,onProgress,logistics
     }
   }
   const extraIssues=diagnostics.filter(a=>a.status==='failed').map(a=>({folder,uid:a.uid,file:a.file,subject:a.subject,message:a.message}));
-  const base={...data,...(rematch?{tables:{fields:[],rows:[]},table_match_version:2,sources:(data.sources||[]).map(s=>({...s,delivery_table:false}))}:{}),excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
+  const base={...data,...(rematch?{tables:{fields:[],rows:[]},table_match_version:5,sources:(data.sources||[]).map(s=>({...s,delivery_table:false}))}:{}),excel_files:(data.excel_files||0)+newExcel,attachment_count:Math.max(scanned,data.attachment_count||data.excel_files||0),issues:[...(data.issues||[]).filter(i=>!recovered.has(i)),...extraIssues],issue_count:Math.max(0,(data.issue_count||0)-recovered.size)+extraIssues.length};
   const merged=mlMergeCollections([{folder,data:base},...replacements]);
   merged.scope=data.scope||[];merged.attachments=[...(data.attachments||[]).filter(a=>!diagnostics.some(d=>d.uid===a.uid&&d.file===a.file)),...diagnostics];
   return merged;
@@ -1362,7 +1377,7 @@ function mlHtmlTableData(html,info,deliveryOnly=false){
         c+=cols;
       }
     }
-    if(deliveryOnly){const flat=MLLogistics.flatten(matrix);if(!flat)continue;parts.push({folder:info.folder,data:{sources:[{...info,file:info.file||'邮件正文',sheet:'正文表格 '+(index+1),delivery_table:true,fields:flat.fields,headerless:flat.headerless}],tables:{fields:flat.fields,rows:flat.rows}}});continue;}
+    if(deliveryOnly){const flat=MLLogistics.flatten(matrix);if(!flat)continue;parts.push({folder:info.folder,data:{sources:[{...info,file:info.file||'邮件正文',sheet:'正文表格 '+(index+1),delivery_table:true,fields:flat.fields,original_fields:flat.original_fields,headerless:flat.headerless}],tables:{fields:flat.fields,rows:flat.rows}}});continue;}
     const populated=[...matrix].filter(([,cells])=>[...cells.values()].some(v=>v.trim()));if(!populated.length)continue;
     let header=populated[0][0];const named=populated.find(([r])=>[...trs[r]?.children||[]].some(n=>n.tagName==='TH'));if(named)header=named[0];
     else if(populated[0][1].size===1&&populated[1]?.[1].size>1&&[...populated[1][1].values()].every(v=>/\p{L}/u.test(v)&&!/[0-9]/.test(v)))header=populated[1][0];
@@ -1407,10 +1422,14 @@ function mlLogisticsTable(data){
 function mlLogisticsCollection(data){
   const parts=[{folder:'',data:{sources:data.sources,tables:mlLogisticsTable(data)}}],problems=[];
   for(const body of data.body_tables||[]){try{parts.push({folder:body.folder,data:mlHtmlTableData(body.html,body,true)});}catch(e){problems.push({folder:body.folder,uid:body.uid,subject:body.subject,file:body.file||'邮件正文',message:e.message});}}
-  const merged=mlMergeCollections(parts),table=merged.tables;
-  // Show shipping identity/contact fields first, retaining every extra column.
-  const core=['DN','套号','IDC','送货单号','地址','联系人','电话','物流单号','箱数'];
-  const order=[...core.flatMap(label=>table.fields.flatMap((f,i)=>f===label?[i]:[])),...table.fields.flatMap((f,i)=>core.includes(f)?[]:[i])];
+  const merged=mlMergeCollections(parts);
+  const usedSources=new Set(merged.tables.rows.map(row=>row.source));
+  const originalFields=[...usedSources].flatMap(i=>merged.sources[i]?.original_fields||merged.sources[i]?.fields||[]);
+  const table=MLLogistics.prepareTable(merged.tables,originalFields.length?originalFields:merged.tables.fields);
+  // Show shipping identity/contact fields first without changing any original header.
+  const core=['DN','套号','IDC','送货单号','地址','姓名','电话','运单号','箱数'];
+  const kind=f=>MLLogistics.fieldKind(f)||f;
+  const order=[...core.flatMap(label=>table.fields.flatMap((f,i)=>kind(f)===label?[i]:[])),...table.fields.flatMap((f,i)=>core.includes(kind(f))?[]:[i])];
   const remap=new Map(order.map((old,i)=>[old,i]));
   const logistics={fields:order.map(i=>table.fields[i]),rows:table.rows.map(row=>({...row,cells:row.cells.map(([i,v])=>[remap.get(i),v])}))};
   return {...data,sources:merged.sources,logistics,issues:[...(data.issues||[]),...problems],issue_count:(data.issue_count||0)+problems.length};
@@ -1588,7 +1607,7 @@ function mlCollectOpen() {
       <tbody>${rows.map((r) => {
         const s = data.sources[r.source];
         const source = `${s.folder?mlFolderLabel(s.folder)+' · ':''}${s.subject?.trim() || "（无主题）"} - ${s.sent_at || "发件时间未知"}`;
-        const detail = `${s.file} / ${s.sheet} · 第 ${r.line} 行`;
+        const detail = `${s.file} / ${s.sheet} · 第 ${r.line} 行`+(r.address_original?.length?' · 原地址内容：'+r.address_original.map(a=>a.value).join('；'):'');
         const values = new Map(r.cells);
         return `<tr><td class="ml-collect-source" title="${mlEsc(detail)}">${mlEsc(source)}</td>${table.fields.map((_, i) => `<td>${mlEsc(values.get(i))}</td>`).join("")}</tr>`;
       }).join("")}</tbody></table>`;

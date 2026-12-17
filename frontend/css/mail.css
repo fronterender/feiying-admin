@@ -694,6 +694,10 @@
   background: #fbfbfc;
 }
 
+.ml-no-folders .ml-list-wrap { display:none; }
+.ml-folder-empty { max-width:420px; padding:24px; }
+.ml-folder-empty strong { display:block; color:var(--text); font-size:18px; font-weight:600; }
+.ml-folder-empty p { margin:10px 0 18px; line-height:1.7; }
 .ml-view-empty {
   margin: auto;
   color: var(--muted);
