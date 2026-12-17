@@ -5,6 +5,7 @@
    ========================================================= */
 
 const PDFV = {
+  requestedId: null, requestedIdError: '', openSeq: 0, filesError: '',
   lib: null,          // pdfjsLib
   doc: null,          // PDFDocumentProxy
   cur: null,          // 当前文档 {id, name, size}
@@ -40,6 +41,10 @@ const PDFV = {
 /* ---------------- 页面骨架 ---------------- */
 
 function renderPdf() {
+  const params = new URLSearchParams(location.search);
+  PDFV.requestedId = params.has('id') ? params.get('id') : null;
+  PDFV.requestedIdError = PDFV.requestedId !== null && !/^[A-Za-z0-9_-]{1,64}$/.test(PDFV.requestedId) ? '文档 ID 必须为 1–64 位字母、数字、下划线或连字符' : '';
+  ++PDFV.openSeq;
   const content = document.getElementById("content");
   content.classList.add("pdf-mode");
   content.innerHTML = `
@@ -146,11 +151,10 @@ function renderPdf() {
     </div>
   </div>`;
   pdInitLib();
-  PDFV.cur = null;
-  pdShowWork();
-  pdShowEmpty();
+  pdBlankDocument();
   pdSyncWho();
-  pdLoadFiles().then(pdAfterLoad);
+  const seq = PDFV.openSeq;
+  pdLoadFiles().then(() => { if (seq === PDFV.openSeq && document.getElementById('pd-work')) return pdAfterLoad(); });
 }
 
 /* ---------------- pdf.js ---------------- */
@@ -185,19 +189,37 @@ function pdBackHome() {
   pdLoadFiles().then(pdRenderHome);
 }
 
-/** 首次进入始终显示工具栏：优先打开上次文档，否则打开最近的已有文档。 */
+function pdBlankDocument() {
+  Object.assign(PDFV,{cur:null,doc:null,kind:'pdf',annots:[],fileAnnots:[],pages:{},pending:null,viewVer:null,readonly:false,unsaved:false,ver:0,docxModel:null,docxEdits:{},docxIns:{},docxComments:[],docxCaret:null,activeId:'',diff:[]});
+  pdShowWork();pdShowEmpty();
+  const doc=document.getElementById('pd-doc');if(doc)doc.innerHTML='';
+  for(const id of ['pd-ver','pd-verbar','pd-vermenu','pd-side','pd-doc-switch']) { const el=document.getElementById(id);if(el)el.style.display='none'; }
+  const bar=document.querySelector('.pd-bar');if(bar)bar.classList.remove('dx-mode','readonly');
+  for(const id of ['pd-name','pd-fname','pd-list','pd-side-draft']) {const el=document.getElementById(id);if(el){el.textContent='';el.title='';}}
+  const count=document.getElementById('pd-count');if(count)count.textContent='0';
+  const button=document.getElementById('pd-upload-version');if(button){button.textContent='上传文档';button.title='上传该 ID 的第一份文档';}
+  const empty=document.getElementById('pd-empty');
+  if(empty && PDFV.requestedId !== null)empty.innerHTML=`<b>尚未上传文档</b><div class="sub">${escapeHtml(PDFV.requestedIdError || (PDFV.requestedId ? '此 ID 没有版本数据，请上传 PDF 或 Word 文档。' : '请提供有效文档 ID。'))}</div><button type="button" class="pd-tool primary" onclick="pdUploadFirst(null)">上传文档</button>`;
+}
+/** 有 id 时严格定向加载，不回退到上次文档或第一份文档。 */
 function pdAfterLoad() {
   pdRenderHome();
-  const files = PDFV.files || [];
-  const openable = files.filter(f => (f.versions || []).length > 0 || f.pending);
-  const last = localStorage.getItem('pd-last');
-  const selected = openable.find(f => f.id === last) || openable[0];
-  if (selected) return pdOpenProject(selected.id);
-  pdShowWork(); pdShowEmpty();
+  if(PDFV.requestedId !== null) {
+    if(PDFV.requestedIdError || PDFV.filesError) {pdBlankDocument();if(PDFV.filesError)pdToast(PDFV.filesError);return;}
+    const requested=(PDFV.files||[]).find(f=>f.id===PDFV.requestedId);
+    if(requested && ((requested.versions||[]).length || requested.pending))return pdOpenProject(requested.id);
+    pdBlankDocument();return;
+  }
+  const openable=(PDFV.files||[]).filter(f=>(f.versions||[]).length || f.pending);
+  const last=localStorage.getItem('pd-last');
+  const selected=openable.find(f=>f.id===last)||openable[0];
+  if(selected)return pdOpenProject(selected.id);
+  pdBlankDocument();
 }
 function pdRenderHome() {
   const select = document.getElementById('pd-doc-switch');
   if (!select) return;
+  if(PDFV.requestedId !== null) { select.style.display='none';select.innerHTML='';return; }
   const files = (PDFV.files || []).filter(f => (f.versions || []).length || f.pending);
   select.innerHTML = '<option value="">切换文档</option>' + files.map(f => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.pdf_name || f.name || '未命名文档')}</option>`).join('');
   select.value = PDFV.cur?.id || '';
@@ -208,6 +230,7 @@ function pdRenderHome() {
 function pdNewProject() { pdUploadFirst(null); }
 
 function pdOpenProject(id) {
+  if(PDFV.requestedId!==null && id!==PDFV.requestedId)return;
   const f = (PDFV.files || []).find((x) => x.id === id);
   if (!f) { pdToast("文档不存在，请刷新后重试"); return; }
   // 有 pending 说明文件已经传上来了（只是还没点保存），直接打开预览
@@ -218,6 +241,12 @@ function pdOpenProject(id) {
 
 /** 项目还没有 PDF：选一个文件，作为这个项目的 v1。 */
 function pdUploadFirst(id) {
+  if(PDFV.requestedIdError)return pdToast(PDFV.requestedIdError);
+  if(PDFV.filesError)return pdToast('文档信息尚未读取成功，请刷新后再上传');
+  if(PDFV.requestedId !== null) {
+    if(PDFV.cur) {pdPickVersion();return;}
+    id=PDFV.requestedId;
+  }
   PDFV.firstFor = id;
   const el = document.getElementById("pd-first-file");
   if (el) { el.value = ""; el.click(); }
@@ -241,7 +270,7 @@ async function pdOnFirstFile(input) {
   pdToast("上传中…");
   try {
     const r = await fetch(
-      API_BASE + (id ? "/api/modules/pdf/doc/" + id + "/file" : "/api/modules/pdf/upload") + "?name=" + encodeURIComponent(f.name),
+      API_BASE + (id && (PDFV.files||[]).some(d=>d.id===id) ? "/api/modules/pdf/doc/" + encodeURIComponent(id) + "/file" : "/api/modules/pdf/upload") + "?name=" + encodeURIComponent(f.name) + (id ? '&id='+encodeURIComponent(id) : ''),
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: f },
     );
     const j = await r.json();
@@ -299,11 +328,14 @@ async function pdDelProject(id) {
 /* ---------------- 项目列表 / 打开文档 ---------------- */
 
 async function pdLoadFiles() {
+  PDFV.filesError='';
   try {
-    const res = await fetch(API_BASE + "/api/modules/pdf/files");
-    const j = await res.json();
-    if (j.success) PDFV.files = j.data.files || [];
-  } catch (e) { /* 服务未起时忽略 */ }
+    const scoped=PDFV.requestedId!==null?'?id='+encodeURIComponent(PDFV.requestedId):'';
+    const res=await fetch(API_BASE+'/api/modules/pdf/files'+scoped,{cache:'no-store'});
+    const j=await res.json();
+    if(!j.success)throw Error(j.message||'文档信息读取失败');
+    PDFV.files=j.data.files||[];
+  } catch(e) {PDFV.files=[];PDFV.filesError='文档信息读取失败：'+e.message;}
 }
 
 function pdShowEmpty() {
@@ -314,8 +346,11 @@ function pdShowEmpty() {
 }
 
 async function pdOpenDoc(id, name, fresh, viewVer) {
+  if(PDFV.requestedId!==null && id!==PDFV.requestedId)return;
+  const seq=++PDFV.openSeq;
   // 上一个文档还没落盘的批注先按它自己的 id 写回去，再切换，免得串到新文档上
   await pdFlushDocxEdits();
+  if(seq!==PDFV.openSeq)return;
   pdCloseCompare(true);
   const empty = document.getElementById("pd-empty");
   const docEl = document.getElementById("pd-doc");
@@ -352,6 +387,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   PDFV.pageNo = 1;
   PDFV.demoPlaced = false;
   localStorage.setItem("pd-last", id);
+  const upload=document.getElementById('pd-upload-version');if(upload){upload.textContent='上传新版本';upload.title='上传当前文档的新版本';}
   const nm = document.getElementById("pd-name");
   if (nm) { nm.textContent = name; nm.title = name; }
   pdRenderHome();

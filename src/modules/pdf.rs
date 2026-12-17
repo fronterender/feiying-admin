@@ -236,7 +236,35 @@ fn kind_label(kind: &str) -> &'static str {
 }
 
 fn id_ok(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 40 && id.chars().all(|c| c.is_ascii_hexdigit())
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c=='_' || c=='-')
+}
+static UPLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn upload_id(requested: Option<&str>, list: &[PdfDoc]) -> Result<String,String> {
+    if let Some(id)=requested {
+        if !id_ok(id) {return Err("文档 ID 必须为 1–64 位字母、数字、下划线或连字符".into());}
+        if list.iter().any(|d|d.id==id) {return Err("此 ID 已有文档，请刷新并使用上传新版本，不能覆盖旧版本".into());}
+        return Ok(id.into());
+    }
+    Ok(new_id())
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+    #[test]
+    fn accepts_safe_business_ids_and_rejects_traversal() {
+        for id in ["123","customer_123","doc-2026","1a27e165aafe998"] {assert!(id_ok(id),"{id}");}
+        for id in ["","../123","a/b","a\\b","a.b","a\n", " 文档 "] {assert!(!id_ok(id),"{id}");}
+        assert!(!id_ok(&"a".repeat(65)));
+    }
+    #[test]
+    fn new_id_is_exact_and_existing_id_cannot_be_overwritten() {
+        let list=vec![PdfDoc{id:"existing".into(),..Default::default()}];
+        assert_eq!(upload_id(Some("123"),&list).unwrap(),"123");
+        assert!(upload_id(Some("existing"),&list).is_err());
+        assert!(upload_id(Some("../bad"),&list).is_err());
+        assert!(id_ok(&upload_id(None,&list).unwrap()));
+    }
 }
 
 // ---------------- HTTP ----------------
@@ -258,8 +286,11 @@ pub async fn upload(
             MAX_BYTES / 1024 / 1024
         ));
     }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut list=load_index();
     let name = clean_name(q.get("name").map(|s| s.as_str()).unwrap_or("未命名.pdf"));
-    let id = new_id();
+    let id = match upload_id(q.get("id").map(String::as_str),&list) {Ok(id)=>id,Err(e)=>return ApiResponse::fail(e)};
+    if file_path(&id).exists() || pending_path(&id).exists() {return ApiResponse::fail("此 ID 已存在文件，未覆盖，请刷新后重试");}
     if let Err(e) = std::fs::write(file_path(&id), &body) {
         return ApiResponse::fail(format!("保存文件失败：{e}"));
     }
@@ -282,7 +313,6 @@ pub async fn upload(
         current: 1,
         pending: None,
     };
-    let mut list = load_index();
     list.insert(0, doc);
     if let Err(e) = save_index(&list) {
         return ApiResponse::fail(e);
@@ -418,8 +448,10 @@ pub async fn upload_into(
 }
 
 /// 文档列表（最近打开的在前）。
-pub async fn files(State(_state): State<AppState>) -> Json<ApiResponse<Value>> {
+pub async fn files(State(_state): State<AppState>, Query(q): Query<HashMap<String,String>>) -> Json<ApiResponse<Value>> {
+    if q.get("id").is_some_and(|id|!id_ok(id)) {return ApiResponse::fail("文档 ID 格式不正确");}
     let mut list = load_index();
+    if let Some(id)=q.get("id") {list.retain(|d|d.id==*id);}
     // 索引里有、磁盘上没有的（手工删过文件）直接剔掉；还没上传文件的新项目要留着
     list.retain(|d| d.versions.is_empty() || version_path(&d.id, d.current.max(1)).exists());
     list.sort_by(|a, b| b.updated.cmp(&a.updated));
