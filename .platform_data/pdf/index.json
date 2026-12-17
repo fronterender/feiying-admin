@@ -1,29 +1,22 @@
 [
   {
-    "id": "1a27e165aafe998",
-    "name": "测试",
-    "pdf_name": "我的测试文档.docx",
-    "kind": "docx",
-    "size": 12488,
-    "updated": "2026-12-16T17:04:29+08:00",
+    "id": "1a283be6a419f29",
+    "name": "差旅报销指引",
+    "pdf_name": "差旅报销指引.pdf",
+    "kind": "pdf",
+    "size": 1000604,
+    "updated": "2026-12-17T19:24:01+08:00",
     "annots": 0,
     "versions": [
       {
         "v": 1,
-        "file": "1a27e165aafe998.pdf",
-        "size": 10287,
-        "at": "2026-12-16T17:03:01+08:00",
+        "file": "1a283be6a419f29.pdf",
+        "size": 1000604,
+        "at": "2026-12-17T19:23:44+08:00",
         "label": "初始版本"
-      },
-      {
-        "v": 2,
-        "file": "1a27e165aafe998.v2.pdf",
-        "size": 12488,
-        "at": "2026-12-16T17:04:29+08:00",
-        "label": ""
       }
     ],
-    "current": 2,
+    "current": 1,
     "pending": null
   }
 ]
