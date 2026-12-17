@@ -1539,6 +1539,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
+  dialog.dataset.collectVersion='6.20';
+  dialog.title='邮件数据收集 6.20 · 凌云商务已启用';
   const collectFolders = mlVisibleFolders();
   dialog.innerHTML = `
     <form class="ml-collect-form">
@@ -1586,7 +1588,7 @@ function mlCollectOpen() {
   const projectForKey=k=>k==='sn'||k==='shipping'?'shipping_sn':k;
   const projectTitle=p=>p==='shipping_sn'?'发货&SN表汇总':p==='logistics'?'跨越物流截图':'凌云商务';
   const pages = { sn: 0, shipping: 0,lingyun:0,logistics:0 };
-  const syncOptions=()=>{const selected=selectedOptions();for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title='仅执行'+projectTitle(target)+'选中的文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
+  const syncOptions=()=>{const selected=selectedOptions();for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
   function paintDiagnostics(){
     const state=states[projectForKey(key)],report=state?.report;
     status.textContent=state?.status||'当前任务：'+projectTitle(projectForKey(key))+'。扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式。仅更新当前任务，其他任务结果保留。';
@@ -1683,14 +1685,15 @@ function mlCollectOpen() {
     button.onclick = () => { pages[key] += Number(button.dataset.step); paint(); };
   });
   const changed=event=>{if(busy)return;const project=event.target.dataset.project;const state=states[project]||{};states[project]={...state,status:projectTitle(project)+'的文件夹选择已改变，点击执行后仅更新该任务；已有结果保留。'};syncOptions();paint();};
-  for(const input of folderChoices)input.onchange=function(event){changed(event||{target:this});};
+  for(const input of folderChoices){input.onchange=function(event){changed(event||{target:this});};input.oninput=input.onchange;}
   for(const project of projects)project.addEventListener('toggle',()=>{if(project.open)for(const other of projects)if(other!==project)other.open=false;});
   dialog.addEventListener('click',e=>{if(!e.target.closest('[data-collect-project]'))for(const project of projects)project.open=false;});
   dialog.addEventListener('keydown',e=>{if(e.key==='Escape'&&projects.some(p=>p.open)){e.preventDefault();e.stopPropagation();for(const p of projects)p.open=false;}});
   async function executeProject(target) {
-    if (busy || account !== ML.active || demo !== ML.demo) return;
+    if(busy)return;
+    const blocked=account!==ML.active||demo!==ML.demo?'邮箱账号已变化，请关闭数据收集后重新打开':!(selections()[target]||[]).length?'请先选择'+projectTitle(target)+'的文件夹':(selections()[target]||[]).some(root=>!root||!mlIsFolderVisible(root))?'所选文件夹已不在显示名单中，请重新设置文件夹':target==='lingyun'&&typeof MLLingyun==='undefined'?'凌云商务解析组件未加载，请更新完整前端并刷新页面（需要 mail-lingyun.js）':'';
+    if(blocked){key=target==='shipping_sn'?'sn':target;states[target]={...states[target],warn:true,status:blocked};paint();return;}
     const chosen=selections()[target]||[];
-    if(!chosen.length||chosen.some(root=>!root||!mlIsFolderVisible(root)))return;
     const logistics=target==='logistics';
     const selection={shipping_sn:[],lingyun:[],logistics:[],[target]:chosen.slice()};
     key=target==='shipping_sn'?(projectForKey(key)==='shipping_sn'?key:'sn'):target;

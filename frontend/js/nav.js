@@ -186,5 +186,5 @@ function openModule(key) {
   else if (key === "mail") renderMail(m);
   else if (key === "qcc") renderQcc();
   else renderWork(m);
-  navSetPath(key, key==='pdf' && typeof PDFV!=='undefined' && PDFV.requestedId!==null ? {id:PDFV.requestedId} : null);
+  navSetPath(key, null);
 }

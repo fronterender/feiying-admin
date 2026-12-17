@@ -91,6 +91,9 @@ pub struct PdfVersion {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct PdfDoc {
     pub id: String,
+    /// SHA-256 of the exact decoded remote URL; no signed URL is persisted here.
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub source_key:String,
     /// 项目名
     pub name: String,
     /// 当前 PDF 的文件名（空 = 项目还没上传文件）
@@ -295,6 +298,7 @@ pub async fn upload(
     let stem = strip_ext(&name);
     let doc = PdfDoc {
         id: id.clone(),
+        source_key:String::new(),
         name: stem,
         pdf_name: name.clone(),
         kind: kind.to_string(),
@@ -339,6 +343,7 @@ pub async fn create_project(Json(body): Json<ProjectBody>) -> Json<ApiResponse<V
     let id = new_id();
     let doc = PdfDoc {
         id: id.clone(),
+        source_key:String::new(),
         name: name.clone(),
         pdf_name: String::new(),
         kind: String::new(),

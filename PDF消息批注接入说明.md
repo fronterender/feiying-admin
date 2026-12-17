@@ -2,16 +2,18 @@
 
 ## 能力
 
-当前PDF页面可接收父页面或打开它的窗口发送的消息，新增指定页面/区域的批注，保留已有批注，并返回页面处理结果（saved:false、draft:true）。新增消息只修改当前页面，不覆盖已保存版本；用户点击“保存新版本”才持久化。消息不会自动切换文档、读取任意URL或执行脚本。坐标是页面左上角为原点的0–1归一化比例，不受缩放影响。
+当前PDF页面可接收父页面或打开它的窗口发送的消息，新增或修改当前打开文档的批注。外部容器无需传docId或documentVersion；系统在收到每条消息时绑定当前文档和内部版本，处理期间切换、重新加载或保存变更则拒绝，绝不自动寻找或打开另一份文档。仍支持旧调用方显式传内部docId/version，此时必须与当前文档一致。保留已有批注，并返回页面处理结果（saved:false、draft:true）。新增/修改消息只修改当前页面，不覆盖已保存版本；用户点击“保存新版本”才持久化。消息不会自动切换文档、读取任意URL或执行脚本。坐标是页面左上角为原点的0–1归一化比例，不受缩放影响。
 
 - `channel`：固定 `platform.pdf`
 - `version`：固定 `1`（通信协议版本）
-- `type`：`getStatus` 或 `addAnnotation`
+- `type`：`getStatus`、`addAnnotation` 或 `updateAnnotation`
 - `requestId`：每个请求唯一的字母/数字/下划线/连字符，长度1–96。重试同一消息必须沿用原requestId，不重复追加。
 
 ## 1. 打开页面并设置可信来源
 
-系统地址示例：`http://127.0.0.1:8899/?page=pdf&mode=content&id=123456`。
+系统地址示例：`http://127.0.0.1:8899/?page=pdf&mode=content`。外部地址中的`id`、`ID`均忽略，不选文档、不过滤本地列表、不用作上传标识；地址原样保留但不参与业务。内部docId仍用于隔离批注与版本，从getStatus获取。
+
+提供`url`时由后端按完整解码一次的PDF来源地址生成内部标识并导入v1；相同完整地址再次打开恢复该来源已保存的最新版本，不重新下载/覆盖。签名参数变化属于新来源，不猜测合并，不使用文件名或其他文档作为回退。没有url时按原模块方式恢复上次打开的文档或手工上传，外部ID没有作用。
 
 同源父页面无需额外参数。跨源调用时必须显式添加`postMessageOrigin`，值是发送页面的精确origin（协议+主机+端口，无路径），例如：
 
@@ -20,9 +22,9 @@ const systemOrigin = 'http://127.0.0.1:8899';
 const url = new URL('/', systemOrigin);
 url.searchParams.set('page', 'pdf');
 url.searchParams.set('mode', 'content');
-url.searchParams.set('id', '123456');
+// 不设置外部id；文档标识由PDF模块管理。
 url.searchParams.set('postMessageOrigin', window.location.origin);
-// 可选：新文档自动加载在线PDF，URLSearchParams会执行一次正确编码。
+// 可选：自动加载在线PDF，URLSearchParams会执行一次正确编码。
 // url.searchParams.set('url', 'https://example.com/contract.pdf');
 
 const viewer = window.open(url.href, 'platformPdfViewer');
@@ -72,12 +74,12 @@ function pdfRequest(type, payload, requestId = crypto.randomUUID()) {
 }
 ```
 
-iframe的load或打开窗口后不等于PDF加载完成。先调用getStatus，确认`ready === true`且docId是你希望批注的文档；`NOT_READY`时等待用户完成打开/加载后再请求。
+iframe的load或打开窗口后不等于PDF加载完成。可先调用getStatus确认`ready === true`，只需确认当前打开文件正确，无需取得ID再发送。`NOT_READY`时等待用户完成打开/加载后再请求，别自动切换文档。
 
 ```javascript
 const state = await pdfRequest('getStatus');
 console.log(state);
-// { ready:true, docId:'123456', documentVersion:1, pages:3,
+// { ready:true, docId:'系统返回的内部标识', documentVersion:1, pages:3,
 //   readonly:false, rendering:false, annotationCount:2 }
 ```
 
@@ -85,11 +87,10 @@ console.log(state);
 
 ```javascript
 const state = await pdfRequest('getStatus');
-if (!state.ready || state.docId !== '123456') throw new Error('目标PDF尚未就绪');
+if (!state.ready) throw new Error('当前PDF尚未就绪');
 const requestId = crypto.randomUUID(); // 如需重试，保存并复用此值和完全相同payload。
 const payload = {
-  docId: state.docId,
-  documentVersion: state.documentVersion, // 文档版本，不是协议version
+  // 不传docId/documentVersion，接收时自动绑定当前打开的PDF。
   page: 1,                              // 页码从1开始
   rects: [{ x: 0.10, y: 0.20, w: 0.25, h: 0.04 }],
   text: '联系人',                       // 可选引用原文；按纯文本展示
@@ -98,17 +99,37 @@ const payload = {
 };
 const result = await pdfRequest('addAnnotation', payload, requestId);
 console.log(result);
-// { annotationId:'pm-...', docId:'123456', documentVersion:1, page:1, saved:false, draft:true }
+// { annotationId:'pm-...', docId:'系统返回的内部标识', documentVersion:1, page:1, saved:false, draft:true }
 ```
 
 `x/y/w/h`都必须是有限数字，x/y不小于0，w/h大于0，x+w和y+h不大于1。每条批注1–200个矩形，支持多行区域；不会从请求引用文字重新搜索并扩选无关内容。`text`最多10000字符，可不提供；author不提供时使用页面当前审阅人。
 
 成功回执表示批注已显示在当前页面，不表示已持久化。纯文本note不会执行HTML/JavaScript。用户点击“保存新版本”才保存当前完整批注快照；未保存刷新或重开恢复上次保存版本。导出可包含当前页面已确认修改，但不会覆盖已保存文件/批注。
 
+### 修改当前文档已有批注
+
+新增成功的回执会返回annotationId；保存该值用于修改同一条批注。这里不是docId，不能用note/text去猜另一条批注。缺失或已删除、原PDF文件自带只读批注、重复标识均明确失败，不自动新增。修改不带位置时保留当前页和矩形，可选page/rects/text/author仅覆盖提供的字段。note必填。
+
+```javascript
+const created = await pdfRequest('addAnnotation', {
+  page: 1, rects: [{x:0.10,y:0.20,w:0.25,h:0.04}],
+  note: '请补充联系人'
+});
+const updated = await pdfRequest('updateAnnotation', {
+  annotationId: created.annotationId,
+  note: '请补充联系人和联系电话'
+});
+// { annotationId, docId:系统内部标识, documentVersion, page,
+//   updated:true, saved:false, draft:true }
+```
+
+外部文件用iframe现有url加载后，以上消息都只处理当前打开的这一份PDF，不另建文档。可选docId/documentVersion仅用于需要严格预先绑定的旧集成：传时必须匹配，不传完全可用。更新可在页面撤销，明确保存新版本才持久化，父网页接收完整PDF保存协议不变。
+
 ## 4. 失败与重试
 
 - `NOT_READY`：未打开PDF/正在加载/未保存新文档/历史版本只读/对比视图。不会自动换文档。
-- `DOCUMENT_MISMATCH`、`DOCUMENT_CHANGED`：文档ID或版本不匹配/已切换。
+- `ANNOTATION_NOT_FOUND`：当前文档中未找到唯一可修改批注，不自动新建。
+- `DOCUMENT_MISMATCH`、`DOCUMENT_CHANGED`：显式内部文档ID或版本不匹配，或消息接收后文档已切换/重载。
 - `INVALID_PAGE`、`INVALID_RECTS`、`INVALID_NOTE`等：字段不合法，未添加。
 - `REQUEST_ID_CONFLICT`：同一requestId携带了不同内容，拒绝重复请求。
 - 新增消息不触发服务器保存，故不返回旧版SAVE_FAILED/SAVE_UNKNOWN；页面成功与版本保存是两个独立步骤。
@@ -124,9 +145,13 @@ requestId去重只在当前页面生命周期有效，刷新或重新打开后�
 
 未确认草稿、未保存新文档、只读历史版本、比对、加载中和非PDF文档不创建此类新版本；批注未读取成功时阻止保存，避免把读取失败当空批注覆盖。父网页必须注册接收器并配置真实持久保存方法，不是只把文件存在JS变量中。
 
+### 部署与兼容说明
+
+此版本前后端必须一起更新。已构建但不会自动重启正在运行的服务；旧后端仍要求id，单刷新前端不够。原文档及内部ID/版本保留；旧索引没有来源映射时不猜测合并到某个已有文档，新来源首次导入为独立文档。11项URL前端、19项版本、12项导出、17项消息及27项PDF后端测试通过，1项原公开网络测试跳过，测试未写真实用户文档。
+
 ### 妙搭侧接入（不需要手工传docId）
 
-把同目录交付的`妙搭PDF批注接入.js`加载在直接包含iframe的妙搭前端页面。使用实际iframe地址，初始化一次；脚本只添加可信`postMessageOrigin`，保留原路径、id和url参数，不使用123456默认值。可选新增批注时自动getStatus获取当前实际ID与版本。
+历史独立helper文件当前工程中未找到，以下createMiaodaPdfBridge示例仅适用于已经在妙搭侧保存并加载过该helper的项目，不表示当前目录有可加载脚本。新接入请直接采用本说明第2/3节和下方原生消息协议。无论哪种方式，直接包含iframe的父页面都只需添加可信`postMessageOrigin`，保留原路径和url参数，外部id不参与文档业务；新增批注前自动getStatus取得实际ID与版本。
 
 ```javascript
 const iframe = document.querySelector('#pdf-viewer'); // 换成实际iframe；React用ref.current

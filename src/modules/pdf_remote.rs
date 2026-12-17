@@ -5,7 +5,32 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 #[derive(Deserialize)]
-pub struct RemoteInput { id: String, url: String }
+pub struct RemoteInput { url: String }
+fn source_key(url:&str)->String{use sha2::{Digest,Sha256};format!("{:x}",Sha256::digest(url.as_bytes()))}
+fn existing_source<'a>(list:&'a[PdfDoc],key:&str)->Result<Option<&'a PdfDoc>,String>{
+    let mut matches=list.iter().filter(|d|d.source_key==key);let first=matches.next();if matches.next().is_some(){return Err("同一在线来源关联多个文档，请核对，不猜测打开版本".into());}Ok(first)
+}
+fn persist_remote_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,key:&str,name:&str,bytes:&[u8])->Result<Value,String>{
+    if let Some(doc)=existing_source(list,key)?{return Ok(json!({"id":doc.id,"existing":true,"current":doc.current}));}
+    if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit())||bytes.len()>MAX_BYTES||detect_kind(bytes)!=Some("pdf")||lopdf::Document::load_mem(bytes).is_err(){return Err("在线PDF内容或内部来源键无效，未导入".into());}
+    // An internal source-scoped ID is stable across reloads, independent of every external ID.
+    let id=format!("url-{}",&key[..60]);if list.iter().any(|d|d.id==id){return Err("内部文档标识冲突，未覆盖已有文档".into());}
+    let file=format!("{id}.pdf");let path=dir.join(&file);use std::io::Write;
+    let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|"来源文件路径已存在或不可写，导入状态需核对，未覆盖文件")?;
+    f.write_all(bytes).and_then(|_|f.sync_all()).map_err(|_|"在线PDF写入未确认，请核对导入状态")?;
+    let at=now_iso();let doc=PdfDoc{id:id.clone(),source_key:key.into(),name:strip_ext(name),pdf_name:clean_name(name),kind:"pdf".into(),size:bytes.len() as u64,updated:at.clone(),versions:vec![PdfVersion{v:1,file,size:bytes.len() as u64,at,label:"初始版本".into()}],current:1,..Default::default()};
+    let mut updated=list.clone();updated.insert(0,doc);let temp=dir.join(format!("index-import-{id}.tmp"));
+    let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|_|"导入索引不可写，状态需核对")?;
+    f.write_all(serde_json::to_string_pretty(&updated).map_err(|e|e.to_string())?.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"导入索引写入未确认，请核对")?;
+    std::fs::rename(&temp,dir.join("index.json")).map_err(|_|"导入索引提交未确认，请核对")?;*list=updated;
+    #[cfg(unix)]
+    std::fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|_|"导入持久化未确认，请核对后重试相同来源")?;
+    Ok(json!({"id":id,"existing":false,"current":1}))
+}
+fn strict_remote_index()->Result<Vec<PdfDoc>,String>{match std::fs::read(index_path()){
+    Ok(raw)=>{serde_json::from_slice::<Vec<PdfDoc>>(&raw).map_err(|_|"文档索引无法解析，未覆盖历史文档")?;Ok(load_index())},
+    Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(vec![]),Err(_)=>Err("文档索引不可读取，未覆盖历史文档".into())
+}}
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
@@ -73,26 +98,33 @@ async fn fetch_pdf(raw:&str) -> Result<(String,Vec<u8>),String> {
     }
     Err("在线 PDF 下载未完成".into())
 }
-pub async fn import_url(State(state):State<AppState>,Json(input):Json<RemoteInput>) -> Json<ApiResponse<Value>> {
-    if !id_ok(&input.id){return ApiResponse::fail("自动加载在线 PDF 需要有效的 id 参数");}
-    let existing=load_index().into_iter().find(|d|d.id==input.id);
-    if existing.as_ref().is_some_and(|d|!d.versions.is_empty()||d.pending.is_some()) {
-        return ApiResponse::ok(json!({"id":input.id,"existing":true}));
-    }
+pub async fn import_url(State(_state):State<AppState>,Json(input):Json<RemoteInput>) -> Json<ApiResponse<Value>> {
+    // id/ID fields are intentionally unknown/ignored, never validated or used.
+    if let Err(e)=remote_address(&input.url){return ApiResponse::fail(e);}
+    let key=source_key(&input.url);
+    let list=match strict_remote_index(){Ok(v)=>v,Err(e)=>return ApiResponse::fail(e)};
+    match existing_source(&list,&key){Ok(Some(doc))=>return ApiResponse::ok(json!({"id":doc.id,"existing":true,"current":doc.current})),Ok(None)=>{},Err(e)=>return ApiResponse::fail(e)}
     let (name,bytes)=match tokio::time::timeout(Duration::from_secs(60),fetch_pdf(&input.url)).await {
         Ok(Ok(file))=>file,Ok(Err(e))=>return ApiResponse::fail(e),Err(_)=>return ApiResponse::fail("在线 PDF 下载超时，未导入"),
     };
-    // Recheck after downloading so another upload cannot be overwritten.
-    if load_index().iter().any(|d|d.id==input.id && (!d.versions.is_empty()||d.pending.is_some())) {
-        return ApiResponse::ok(json!({"id":input.id,"existing":true}));
-    }
-    let mut q=HashMap::new();q.insert("name".into(),name);q.insert("id".into(),input.id.clone());
-    if existing.is_some() { upload_into(Path(input.id),Query(q),Bytes::from(bytes)).await }
-    else { upload(State(state),Query(q),Bytes::from(bytes)).await }
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut list=match strict_remote_index(){Ok(v)=>v,Err(e)=>return ApiResponse::fail(e)};
+    match persist_remote_in(&data_dir(),&mut list,&key,&name,&bytes){Ok(v)=>ApiResponse::ok(v),Err(e)=>ApiResponse::fail(e)}
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture()->(std::path::PathBuf,Vec<u8>){
+        use lopdf::{dictionary,Document,Object};
+        let dir=std::env::temp_dir().join(format!("pdf-import-test-{}-{:?}",new_id(),std::thread::current().id()));std::fs::create_dir(&dir).unwrap();
+        let mut doc=Document::with_version("1.7");let pages=doc.new_object_id();let page=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()]});doc.objects.insert(pages,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}));let cat=doc.add_object(dictionary!{"Type"=>"Catalog","Pages"=>pages});doc.trailer.set("Root",cat);let mut bytes=vec![];doc.save_to(&mut bytes).unwrap();(dir,bytes)
+    }
+    #[test]fn ignores_all_external_id_values(){for extra in [json!({}),json!({"id":"../../other","ID":"old"}),json!({"id":123,"ID":null}),json!({"id":{"x":1}})]{let mut v=extra;v["url"]=json!("https://example.com/a.pdf");let p:RemoteInput=serde_json::from_value(v).unwrap();assert_eq!(p.url,"https://example.com/a.pdf");}}
+    #[test]fn source_keys_preserve_signed_urls_and_isolate_sources(){let a="https://example.com/a.pdf?token=a%2Fb%25";let key=source_key(a);assert_eq!(key.len(),64);assert_eq!(key,source_key(a));assert_ne!(key,source_key("https://example.com/a.pdf?token=a/b%"));assert_ne!(key,source_key("https://example.com/b.pdf?token=a%2Fb%25"));}
+    #[test]fn import_reload_keeps_latest_version_without_overwriting(){let(dir,raw)=fixture();let mut list=vec![];let key=source_key("https://example.com/a.pdf");let first=persist_remote_in(&dir,&mut list,&key,"a.pdf",&raw).unwrap();assert_ne!(first["id"],"123456");assert_eq!(list[0].current,1);list[0].current=3;list[0].versions.push(PdfVersion{v:3,file:"saved.pdf".into(),..Default::default()});std::fs::write(dir.join("index.json"),serde_json::to_vec(&list).unwrap()).unwrap();let mut reloaded:Vec<PdfDoc>=serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();let before=std::fs::read(dir.join("index.json")).unwrap();let again=persist_remote_in(&dir,&mut reloaded,&key,"changed.pdf",b"not a pdf").unwrap();assert_eq!(again["id"],first["id"]);assert_eq!(again["current"],3);assert_eq!(again["existing"],true);assert_eq!(std::fs::read(dir.join("index.json")).unwrap(),before);assert_eq!(std::fs::read(dir.join(format!("{}.pdf",first["id"].as_str().unwrap()))).unwrap(),raw);}
+    #[test]fn different_sources_and_legacy_documents_are_independent(){let(dir,raw)=fixture();let mut list=vec![PdfDoc{id:"123456".into(),current:4,..Default::default()}];let first=persist_remote_in(&dir,&mut list,&source_key("https://example.com/a.pdf"),"a.pdf",&raw).unwrap();let second=persist_remote_in(&dir,&mut list,&source_key("https://example.com/b.pdf"),"b.pdf",&raw).unwrap();assert_ne!(first["id"],second["id"]);assert_eq!(list.len(),3);assert_eq!(list[2].current,4);}
+    #[test]fn interrupted_files_and_id_collisions_are_never_overwritten(){let(dir,raw)=fixture();let key=source_key("https://example.com/a.pdf");let id=format!("url-{}",&key[..60]);let mut list=vec![PdfDoc{id:id.clone(),..Default::default()}];assert!(persist_remote_in(&dir,&mut list,&key,"a.pdf",&raw).is_err());list.clear();let path=dir.join(format!("{id}.pdf"));std::fs::write(&path,b"partial").unwrap();assert!(persist_remote_in(&dir,&mut list,&key,"a.pdf",&raw).is_err());assert_eq!(std::fs::read(path).unwrap(),b"partial");assert!(!dir.join("index.json").exists());}
+    #[test]fn ambiguous_sources_and_invalid_pdf_fail_closed(){let key=source_key("https://example.com/a.pdf");let list=vec![PdfDoc{id:"a".into(),source_key:key.clone(),..Default::default()},PdfDoc{id:"b".into(),source_key:key.clone(),..Default::default()}];assert!(existing_source(&list,&key).is_err());let(dir,_)=fixture();let mut list=vec![];assert!(persist_remote_in(&dir,&mut list,&key,"a.pdf",b"%PDF-invalid").is_err());assert!(!dir.join("index.json").exists());}
     #[tokio::test]
     #[ignore = "requires public network; fetch only, never saves user documents"]
     async fn public_pdf_download_is_parseable_without_browser_cors() {

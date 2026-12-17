@@ -44,12 +44,12 @@ const PDFV = {
 
 function renderPdf() {
   const params = new URLSearchParams(location.search);
-  PDFV.requestedId = params.has('id') ? params.get('id') : null;
+  // External query IDs are ignored. Only a backend-issued ID may scope a document.
+  PDFV.requestedId=null;PDFV.requestedIdError='';
   // URLSearchParams already decodes encodeURIComponent once. Do not decode again:
   // signed source links may themselves contain % escapes.
   PDFV.remoteUrl = params.has('url') ? params.get('url') : null;
   PDFV.remoteError = ''; PDFV.remoteLoading = false;
-  PDFV.requestedIdError = PDFV.requestedId !== null && !/^[A-Za-z0-9_-]{1,64}$/.test(PDFV.requestedId) ? '文档 ID 必须为 1–64 位字母、数字、下划线或连字符' : '';
   ++PDFV.openSeq;
   const content = document.getElementById("content");
   content.classList.add("pdf-mode");
@@ -209,22 +209,16 @@ function pdBlankDocument() {
   const bar=document.querySelector('.pd-bar');if(bar)bar.classList.remove('dx-mode','readonly');
   for(const id of ['pd-name','pd-fname','pd-list','pd-side-draft']) {const el=document.getElementById(id);if(el){el.textContent='';el.title='';}}
   const count=document.getElementById('pd-count');if(count)count.textContent='0';
-  const button=document.getElementById('pd-upload-version');if(button){button.textContent='上传文档';button.title='上传该 ID 的第一份文档';}
+  const button=document.getElementById('pd-upload-version');if(button){button.textContent='上传文档';button.title='上传第一份文档';}
   const empty=document.getElementById('pd-empty');
   if(empty && PDFV.remoteError)empty.innerHTML=`<b>在线 PDF 加载失败</b><div class="sub">${escapeHtml(PDFV.remoteError)}</div><button type="button" class="pd-tool primary" onclick="pdLoadRemotePdf()">重新加载</button><button type="button" class="pd-tool" onclick="pdUploadFirst(null)">上传文档</button>`;
-  else if(empty && PDFV.requestedId !== null)empty.innerHTML=`<b>尚未上传文档</b><div class="sub">${escapeHtml(PDFV.requestedIdError || (PDFV.requestedId ? '此 ID 没有版本数据，请上传 PDF 或 Word 文档。' : '请提供有效文档 ID。'))}</div><button type="button" class="pd-tool primary" onclick="pdUploadFirst(null)">上传文档</button>`;
+  else if(empty && PDFV.requestedId !== null)empty.innerHTML='<b>尚未上传文档</b><div class="sub">请上传 PDF 或 Word 文档。</div><button type="button" class="pd-tool primary" onclick="pdUploadFirst(null)">上传文档</button>';
 }
-/** 有 id 时严格定向加载，不回退到上次文档或第一份文档。 */
+/** Remote URL is authoritative; external query IDs never select local documents. */
 async function pdAfterLoad() {
   pdRenderHome();
-  if(PDFV.requestedId !== null) {
-    if(PDFV.requestedIdError || PDFV.filesError) {pdBlankDocument();if(PDFV.filesError)pdToast(PDFV.filesError);return;}
-    const requested=(PDFV.files||[]).find(f=>f.id===PDFV.requestedId);
-    if(requested && ((requested.versions||[]).length || requested.pending))return pdOpenProject(requested.id);
-    if(PDFV.remoteUrl!==null)return pdLoadRemotePdf();
-    pdBlankDocument();return;
-  }
-  if(PDFV.remoteUrl!==null) {PDFV.remoteError='自动加载在线 PDF 需要同时指定 id 参数';pdBlankDocument();return;}
+  if(PDFV.remoteUrl!==null)return pdLoadRemotePdf();
+  if(PDFV.filesError){pdBlankDocument();pdToast(PDFV.filesError);return;}
   const openable=(PDFV.files||[]).filter(f=>(f.versions||[]).length || f.pending);
   const last=localStorage.getItem('pd-last');
   const selected=openable.find(f=>f.id===last)||openable[0];
@@ -233,7 +227,7 @@ async function pdAfterLoad() {
 }
 async function pdLoadRemotePdf() {
   if(PDFV.remoteLoading)return;
-  const id=PDFV.requestedId,source=PDFV.remoteUrl,seq=PDFV.openSeq;
+  const source=PDFV.remoteUrl,seq=PDFV.openSeq;
   try {
     const address=new URL(source);
     if(!['http:','https:'].includes(address.protocol)||address.username||address.password)throw Error('在线 PDF 地址必须是 HTTP(S) 文件链接');
@@ -241,20 +235,22 @@ async function pdLoadRemotePdf() {
   PDFV.remoteLoading=true;
   const empty=document.getElementById('pd-empty');if(empty)empty.innerHTML='<b>正在加载在线 PDF…</b><div class="sub">文件加载完成后自动显示，不会跳转页面。</div>';
   try {
-    const response=await fetch(API_BASE+'/api/modules/pdf/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,url:source})});
+    const response=await fetch(API_BASE+'/api/modules/pdf/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:source}),cache:'no-store'});
     const result=await response.json();
-    if(seq!==PDFV.openSeq||id!==PDFV.requestedId||!document.getElementById('pd-work'))return;
-    if(!result.success)throw Error(result.message||'在线 PDF 加载失败');
+    if(seq!==PDFV.openSeq||source!==PDFV.remoteUrl||!document.getElementById('pd-work'))return;
+    if(!response.ok||!result.success)throw Error(/missing field.*id|有效的 id 参数/i.test(result.message||'')?'当前后端仍要求外部ID，请手动运行新版程序后重试':result.message||'在线 PDF 加载失败');
+    const id=result.data?.id;if(typeof id!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(id))throw Error('未收到系统生成的文档标识，未打开其他文档');
+    PDFV.requestedId=id;
     await pdLoadFiles();
-    if(seq!==PDFV.openSeq||id!==PDFV.requestedId)return;
+    if(seq!==PDFV.openSeq||source!==PDFV.remoteUrl||id!==PDFV.requestedId)return;
     if(PDFV.filesError)throw Error(PDFV.filesError);
     const doc=(PDFV.files||[]).find(d=>d.id===id);
     if(!doc)throw Error('在线 PDF 已请求导入，但未读取到文档，请重新加载');
     PDFV.remoteLoading=false;
     return pdOpenProject(id);
   } catch(e) {
-    if(seq===PDFV.openSeq && id===PDFV.requestedId){PDFV.remoteError=e.message;pdBlankDocument();pdToast('在线 PDF 加载失败：'+e.message);}
-  } finally {if(seq===PDFV.openSeq && id===PDFV.requestedId)PDFV.remoteLoading=false;}
+    if(seq===PDFV.openSeq && source===PDFV.remoteUrl){PDFV.remoteError=e.message;pdBlankDocument();pdToast('在线 PDF 加载失败：'+e.message);}
+  } finally {if(seq===PDFV.openSeq && source===PDFV.remoteUrl)PDFV.remoteLoading=false;}
 }
 function pdRenderHome() {
   const select = document.getElementById('pd-doc-switch');
@@ -1997,6 +1993,10 @@ function pdUndo() {
     PDFV.annots = PDFV.annots.filter((x) => x.id !== op.a.id);
     if (PDFV.activeId === op.a.id) PDFV.activeId = "";
     pdToast("已撤销这次标注");
+  } else if (op.type === "update") {
+    const idx=PDFV.annots.findIndex(a=>a.id===op.a.id);
+    if(idx>=0)PDFV.annots[idx]=op.a;
+    PDFV.activeId=op.a.id;pdToast("已撤销批注修改");
   } else {
     const arr = PDFV.annots.slice();
     arr.splice(Math.min(op.idx, arr.length), 0, op.a);
