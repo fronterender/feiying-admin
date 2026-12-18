@@ -137,6 +137,7 @@ function openTools(tab) {
               <select id="hana-schema" onchange="hanaLoadTables()"><option value="">先测试连接</option></select>
             </label>
             <button class="btn btn-light" onclick="hanaReloadSchemas()">刷新</button>
+            <button class="btn btn-light" id="hana-demo-toggle" type="button" onclick="hanaToggleDemo()">加载测试数据</button>
             <button class="btn btn-light" id="hana-base-sync" onclick="hanaBaseOpen()">同步多维表格</button>
             <span class="hana-status" id="hana-status"></span>
           </div>
@@ -891,7 +892,7 @@ function hanaColumnsHtml() {
 }
 function hanaPaintTableResult() {
   hanaPaintFilterSummary();
-  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">模拟数据 · 仅在当前页面内存中预览，不连接或写入真实数据库</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">选择月份和查询条数后点击「查询」读取数据。</div>'));
+  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">测试数据 · 仅在当前页面内存中，不连接真实SAP。同步到多维表格需在弹窗明确勾选允许写入测试数据</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">选择月份和查询条数后点击「查询」读取数据。</div>'));
 }
 function hanaFieldMapping() {
   if (!HANA_TABLE) return toast('请先选择表');
@@ -986,10 +987,13 @@ function hanaDemoRows() {
     ['2026','12','100004','晨光设备（模拟）','十二月设备验收','S'],
     ['2026','12','100005','海川供应（模拟）','十二月发货结算','H'],
     ['2026','12','100006','星辰技术（模拟）','十二月维护服务','S'],
-    ['2027','01','100007','晨光设备（模拟）','次年一月采购','S'],
-    ['2027','01','100008','海川供应（模拟）','次年一月结算','H']
+    ['2026','12','100007','晨光设备（模拟）','测试数据-设备采购','S'],
+    ['2026','12','100008','海川供应（模拟）','测试数据-发货结算','H'],
+    ['2026','12','100009','星辰技术（模拟）','测试数据-维护服务','S'],
+    ['2026','12','100010','远航物流（模拟）','测试数据-物流结算','H'],
+    ['2026','12','100011','华辰服务（模拟）','测试数据-技术服务','S']
   ].map(([year,month,number,name,text,side],i)=>Object.assign(Object.fromEntries(Object.keys(HANA_ZBSEGAI_ALIASES).map(k=>[k,''])),{
-    AWKEY:number+year,AWTYP:'BKPF',BELNR:number.padStart(10,'0'),BUKRS:'1000',BUZEI:'001',GJAHR:year,HKONT:'0066010000',HWAER:'CNY',LIFNR:String(800001+i).padStart(10,'0'),MANDT:'100',MONAT:month,NAME1:name,PSWSL:'CNY',SGTXT:text,SHKZG:side,ZUONR:year+month+'15',PO_01:'PO-DEMO-'+(i+1),PO_02:'示例订单'
+    AWKEY:number+year,AWTYP:'BKPF',BELNR:number.padStart(10,'0'),BUKRS:'1000',BUZEI:'001',GJAHR:year,HKONT:'0066010000',HWAER:'CNY',LIFNR:String(800001+i).padStart(10,'0'),MANDT:'100',MONAT:month,NAME1:name,PSWSL:'CNY',SGTXT:'[测试数据] '+text,SHKZG:side,ZUONR:year+month+'15',PO_01:'PO-DEMO-'+(i+1),PO_02:'示例订单'
   }));
 }
 function hanaDemoQuery(month,limit) {
@@ -1005,9 +1009,9 @@ function hanaStartDemo() {
   HANA_VISIBLE_FIELDS.set(hanaAliasKey(),new Set(selected));
   const schema=document.getElementById('hana-schema');if(schema)schema.innerHTML='<option value="DEMO_SAP">DEMO_SAP（模拟）</option>';
   const month=document.getElementById('hana-month');if(month)month.value='2026-12';
-  const status=document.getElementById('hana-status');if(status){status.className='hana-status';status.textContent='模拟预览 · 8 条样例 · 不连接真实数据库';}
+  const status=document.getElementById('hana-status');if(status){status.className='hana-status';status.textContent='测试数据 · 11 条样例（2026-12为8条）· 不连接真实SAP；同步需明确确认';}
   const head=document.getElementById('hana-tbl-head');if(head)head.textContent='DEMO_SAP.ZBSEGAI（模拟）';
-  const button=document.getElementById('hana-demo-toggle');if(button)button.textContent='退出模拟预览';
+  const button=document.getElementById('hana-demo-toggle');if(button)button.textContent='清空测试数据';
   hanaRenderTables();hanaUpdateActions();return hanaQueryTable();
 }
 function hanaToggleDemo() {
@@ -1092,7 +1096,7 @@ function hanaFillForm(c) {
 function hanaResetBrowse() {
   ++HANA_BROWSE_SEQ;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;HANA_RESULT_MONTH='';
   HANA_DEMO=false;
-  const demoButton=document.getElementById('hana-demo-toggle');if(demoButton)demoButton.textContent='模拟数据预览';
+  const demoButton=document.getElementById('hana-demo-toggle');if(demoButton)demoButton.textContent='加载测试数据';
   const month=document.getElementById('hana-month');if(month)month.value='';
   HANA_SCHEMAS = [];
   HANA_TABLES = [];

@@ -954,6 +954,9 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-lingyun-mail-table td:nth-child(3) { min-width:240px; }
 .ml-collect-empty { text-align: center; padding: 32px 12px; color: var(--muted); }
 .ml-lingyun-export { display:flex; flex:none; justify-content:flex-end; }
+.ml-collect-status-row { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+.ml-collect-status-row .ml-collect-status { flex:1; min-width:180px; }
+.ml-cache-option { display:flex; align-items:center; gap:6px; flex-shrink:0; color:var(--sub); font-size:12px; cursor:pointer; white-space:nowrap; }
 .ml-lingyun-export[hidden],.ml-lingyun-jump[hidden] { display:none; }
 .ml-lingyun-jump { display:flex; align-items:center; gap:6px; font-size:12px; }
 .ml-lingyun-jump input { width:72px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:#fff; }

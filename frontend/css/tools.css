@@ -1,4 +1,6 @@
 /* ---------- 工具页（MCP 连接测试 / 妙搭数据库） ---------- */
+.hb-test-consent { display:flex; align-items:center; gap:8px; padding:12px; background:#fff8e8; color:#8a5414; border-radius:8px; margin:12px 0; }
+.hb-test-consent[hidden] { display:none; }
 .tools-page { display: flex; flex-direction: column; gap: 12px; }
 .tools-tabs { display: flex; gap: 8px; }
 .tools-card { padding: 18px 20px; }

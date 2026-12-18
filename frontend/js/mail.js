@@ -1168,6 +1168,72 @@ function mlBuildXlsx(headers, rows) {
   ]);
 }
 
+const ML_COLLECT_CACHE_DB='platform-mail-collect-cache',ML_COLLECT_CACHE_STORE='reports',ML_COLLECT_CACHE_VERSION='v1';
+function mlCollectCacheKey(account,project){return JSON.stringify([ML_COLLECT_CACHE_VERSION,String(account||''),project]);}
+function mlCollectCacheRoots(roots){return [...new Set((roots||[]).map(String))].sort();}
+function mlCollectCacheValid(project,data){
+  if(!data||typeof data!=='object'||data.issue_count>0||!Array.isArray(data.sources))return false;
+  if(project==='lingyun')return Array.isArray(data.lingyun?.fields)&&Array.isArray(data.lingyun?.rows);
+  if(project==='shipping_sn')return ['sn','shipping'].every(k=>Array.isArray(data[k]?.fields)&&Array.isArray(data[k]?.rows));
+  return Array.isArray(data.logistics?.fields)&&Array.isArray(data.logistics?.rows);
+}
+function mlCollectCacheOpen(){
+  return new Promise((resolve,reject)=>{
+    if(typeof indexedDB==='undefined')return reject(Error('当前浏览器不支持本地缓存'));
+    let req;
+    try{req=indexedDB.open(ML_COLLECT_CACHE_DB,1);}catch(e){return reject(e);}
+    req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(ML_COLLECT_CACHE_STORE))db.createObjectStore(ML_COLLECT_CACHE_STORE);};
+    req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error||Error('无法打开本地缓存'));
+  });
+}
+async function mlCollectCacheGet(key){
+  const db=await mlCollectCacheOpen();
+  try{return await new Promise((resolve,reject)=>{
+    const tx=db.transaction(ML_COLLECT_CACHE_STORE,'readonly'),req=tx.objectStore(ML_COLLECT_CACHE_STORE).get(key);
+    req.onsuccess=()=>resolve(req.result??null);req.onerror=()=>reject(req.error||Error('读取本地缓存失败'));
+  });}finally{db.close();}
+}
+async function mlCollectCachePut(key,value){
+  const db=await mlCollectCacheOpen();
+  try{await new Promise((resolve,reject)=>{
+    const tx=db.transaction(ML_COLLECT_CACHE_STORE,'readwrite'),req=tx.objectStore(ML_COLLECT_CACHE_STORE).put(value,key);
+    req.onerror=()=>reject(req.error||Error('写入本地缓存失败'));tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error||Error('写入本地缓存失败'));tx.onabort=()=>reject(tx.error||Error('写入本地缓存被中止'));
+  });}finally{db.close();}
+}
+async function mlCollectCacheDelete(key){
+  const db=await mlCollectCacheOpen();
+  try{await new Promise((resolve,reject)=>{
+    const tx=db.transaction(ML_COLLECT_CACHE_STORE,'readwrite'),req=tx.objectStore(ML_COLLECT_CACHE_STORE).delete(key);
+    req.onerror=()=>reject(req.error||Error('清除本地缓存失败'));tx.oncomplete=()=>resolve();tx.onerror=()=>reject(tx.error||Error('清除本地缓存失败'));
+  });}finally{db.close();}
+}
+
+function mlPanelExcelData(report,key){
+  const table=report?.[key];
+  if(!table?.fields?.length||!table.rows?.length)throw Error('当前面板没有可导出的数据，请先执行归集');
+  const used=new Set(),columns=table.fields.map((name,i)=>{let label=String(name||'未命名列 '+(i+1)).trim(),n=1,base=label;while(used.has(label))label=base+'（'+(++n)+'）';used.add(label);return label;});
+  const headers=['来源',...columns];
+  const rows=table.rows.map(row=>{const s=report.sources?.[row.source]||{},values=new Map(row.cells);return [[s.folder?mlFolderLabel(s.folder):'',s.subject||'',s.sent_at||'',s.file||'',s.sheet||'',row.line?'第'+row.line+'行':''].filter(Boolean).join(' · '),...table.fields.map((_,i)=>String(values.get(i)??''))];});
+  if(headers.length>16384||rows.length>1048575)throw Error('当前面板超过Excel单个Sheet容量，未截断导出');
+  for(const row of [headers,...rows])for(const value of row){if(value.length>32767)throw Error('字段超过Excel单元格长度，未截断导出');if(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/.test(value))throw Error('字段含Excel不支持的控制字符，未导出');}
+  return {headers,rows};
+}
+function mlPanelWorkbook(report,key){
+  if(key==='lingyun')return mlLingyunWorkbook(report);
+  if(!['sn','shipping','logistics'].includes(key))throw Error('未知导出面板');
+  const {headers,rows}=mlPanelExcelData(report,key);return mlBuildXlsx(headers,rows);
+}
+function mlDownloadPanelExcel(report,key,demo=false,retained=false){
+  const titles={sn:'SN汇总表',shipping:'发货清单总表',logistics:'跨越物流截图',lingyun:'凌云商务'},title=titles[key];
+  if(!title)throw Error('未知导出面板');
+  const bytes=mlPanelWorkbook(report,key),name=(demo?'模拟_':'')+title+(retained?'_保留的上次结果':report.issue_count?'_部分数据':'')+(key==='lingyun'&&report.metadata_missing?'_收件抄送信息不完整':'')+'.xlsx';
+  const url=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+  const link=document.createElement('a');link.href=url;link.download=name;link.style.display='none';document.body.append(link);
+  try{link.click();}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
+  return name;
+}
+function mlDownloadLingyunExcel(report,demo=false,retained=false){return mlDownloadPanelExcel(report,'lingyun',demo,retained);}
+
 function mlLingyunWorkbook(report) {
   const table=report?.lingyun;
   if(!table?.rows?.length)throw Error('没有可导出的凌云商务数据，请先执行归集');
@@ -1183,14 +1249,6 @@ function mlLingyunWorkbook(report) {
   const bookRels=xml+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'+sheets.map((_,i)=>'<Relationship Id="rId'+(i+1)+'" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet'+(i+1)+'.xml"/>').join('')+'</Relationships>';
   return mlZipStore([{name:'[Content_Types].xml',data:mlUtf8(types)},{name:'_rels/.rels',data:mlUtf8(rels)},{name:'xl/workbook.xml',data:mlUtf8(book)},{name:'xl/_rels/workbook.xml.rels',data:mlUtf8(bookRels)},...sheets.map((s,i)=>({name:'xl/worksheets/sheet'+(i+1)+'.xml',data:mlUtf8(mlSheetXml(fields,s.rows))}))]);
 }
-function mlDownloadLingyunExcel(report,demo=false,retained=false){
-  const bytes=mlLingyunWorkbook(report),name=(demo?'模拟_':'')+'凌云商务'+(retained?'_保留的上次结果':report.issue_count?'_部分数据':'')+(report.metadata_missing?'_收件抄送信息不完整':'')+'.xlsx';
-  const url=URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
-  const link=document.createElement('a');link.href=url;link.download=name;link.style.display='none';document.body.append(link);
-  try{link.click();}finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}
-  return name;
-}
-
 function mlSize(n) {
   const v = Number(n) || 0;
   if (v < 1024) return v + " B";
@@ -1562,8 +1620,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.31';
-  dialog.title='邮件数据收集 6.31 · 凌云商务分类跳页与双Sheet全量Excel导出';
+  dialog.dataset.collectVersion='6.32';
+  dialog.title='邮件数据收集 6.32 · 各面板Excel导出与查询模块本地缓存';
   const collectFolders = mlVisibleFolders();
   dialog.innerHTML = `
     <form class="ml-collect-form">
@@ -1574,7 +1632,7 @@ function mlCollectOpen() {
       <div class="ml-collect-controls ml-collect-project-controls">
         ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${collectFolders.map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${kind==='shipping_sn'&&f.name===ML.folder?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div></div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}">执行</button></div></div>`).join('')}
       </div>
-      <p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式，不受分页影响，不修改邮件状态。"}</p>
+      <div class="ml-collect-status-row"><p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式，不受分页影响，不修改邮件状态。"}</p><label class="ml-cache-option" title="相同模块再次执行相同文件夹时优先读取本机IndexedDB缓存；取消勾选后执行会重新扫描并更新缓存"><input type="checkbox" data-cache-priority checked>优先使用本地缓存</label></div>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
         <button class="ml-btn" type="button" role="tab" id="ml-collect-sn" aria-selected="true" aria-controls="ml-collect-grid" data-key="sn">SN 汇总表</button>
         <button class="ml-btn" type="button" role="tab" id="ml-collect-shipping" aria-selected="false" aria-controls="ml-collect-grid" data-key="shipping" tabindex="-1">发货清单总表</button>
@@ -1585,7 +1643,7 @@ function mlCollectOpen() {
         <button class="ml-btn" type="button" role="tab" id="ml-lingyun-contains" data-lingyun-filter="contains" aria-selected="true" aria-controls="ml-collect-grid">包含 amyliang@tencent.com（0）</button>
         <button class="ml-btn" type="button" role="tab" id="ml-lingyun-other" data-lingyun-filter="other" aria-selected="false" aria-controls="ml-collect-grid" tabindex="-1">不包含 amyliang@tencent.com（0）</button>
       </div>
-      <div class="ml-lingyun-export" hidden><button class="ml-btn" type="button" data-lingyun-export disabled>导出 Excel（两个 Sheet）</button></div>
+      <div class="ml-lingyun-export"><button class="ml-btn" type="button" data-lingyun-export disabled>导出当前面板 Excel</button></div>
       <div class="ml-collect-grid" id="ml-collect-grid" role="tabpanel" aria-labelledby="ml-collect-sn" tabindex="0"></div>
       <div class="ml-collect-pager" hidden>
         <button type="button" class="ml-btn" data-step="-1">上一页</button>
@@ -1605,6 +1663,7 @@ function mlCollectOpen() {
   const pager = dialog.querySelector(".ml-collect-pager");
   const jump=dialog.querySelector('.ml-lingyun-jump'),jumpInput=dialog.querySelector('[data-lingyun-page]'),jumpButton=dialog.querySelector('[data-lingyun-jump]');
   const exportArea=dialog.querySelector('.ml-lingyun-export'),exportButton=dialog.querySelector('[data-lingyun-export]');
+  const cachePriority=dialog.querySelector('[data-cache-priority]');
   const issues = dialog.querySelector('.ml-collect-issues');
   const scopeDetails=dialog.querySelector('.ml-collect-scope'),attachmentDetails=dialog.querySelector('.ml-collect-attachments');
   const tabs = [...dialog.querySelectorAll(".ml-collect-tabs:not(.ml-lingyun-tabs) [role=tab]")];
@@ -1621,7 +1680,7 @@ function mlCollectOpen() {
   const projectForKey=k=>k==='sn'||k==='shipping'?'shipping_sn':k;
   const projectTitle=p=>p==='shipping_sn'?'发货&SN表汇总':p==='logistics'?'跨越物流截图':'凌云商务';
   const pages = { sn: 0, shipping: 0,lingyun:0,logistics:0 };
-  const syncOptions=()=>{const selected=selectedOptions();for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
+  const syncOptions=()=>{const selected=selectedOptions();cachePriority.disabled=busy;for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
   function paintDiagnostics(){
     const state=states[projectForKey(key)],report=state?.report;
     status.textContent=state?.status||'当前任务：'+projectTitle(projectForKey(key))+'。扫描所选文件夹及全部子文件夹的普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式。仅更新当前任务，其他任务结果保留。';
@@ -1667,7 +1726,7 @@ function mlCollectOpen() {
       const tabData=states[projectForKey(tab.dataset.key)]?.report;
       tab.textContent = titles[tab.dataset.key] + (tabData ? `（${tabData[tab.dataset.key]?.record_count??tabData[tab.dataset.key]?.rows?.length??0}）` : "");
     });
-    exportArea.hidden=key!=='lingyun';exportButton.disabled=busy||!(states.lingyun?.report?.lingyun?.rows?.length);exportButton.title=busy?'请等待归集完成':states.lingyun?.warn?'导出已取得的两类全部数据；本次扫描未完成或保留上次结果':'导出两类全部归集记录，不限当前页';
+    exportArea.hidden=false;exportButton.disabled=busy||!table?.rows?.length;exportButton.textContent=key==='lingyun'?'导出当前面板 Excel（两个 Sheet）':'导出当前面板 Excel';exportButton.title=busy?'请等待归集完成':!table?.rows?.length?'当前面板没有可导出的数据':key==='lingyun'?'导出凌云商务两类全部记录（两个 Sheet），不限当前分类或页码':'导出当前面板的全部记录，不限当前分页'+(state?.warn?'；本次扫描未完成或保留上次结果':'');
     jump.hidden=key!=='lingyun';jumpInput.disabled=jumpButton.disabled=busy;jumpInput.setCustomValidity('');
     lingyunTablist.hidden=key!=='lingyun';
     for(const tab of lingyunTabs){const selected=tab.dataset.lingyunFilter===lingyunFilter;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;const count=(states.lingyun?.report?.lingyun?.rows||[]).filter(row=>row.group===tab.dataset.lingyunFilter).length;tab.textContent=(tab.dataset.lingyunFilter==='contains'?'包含 ':'不包含 ')+'amyliang@tencent.com（'+count+'）';}
@@ -1727,7 +1786,7 @@ function mlCollectOpen() {
   for(const tab of lingyunTabs){tab.onclick=()=>{lingyunFilter=tab.dataset.lingyunFilter;paint();};tab.onkeydown=event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?lingyunTabs[0]:event.key==='End'?lingyunTabs[1]:lingyunTabs[1-lingyunTabs.indexOf(tab)];next.click();next.focus();};}
   function jumpToPage(){if(key!=='lingyun'||busy)return;const count=Math.ceil((states.lingyun?.report?.lingyun?.rows||[]).filter(row=>row.group===lingyunFilter).length/size),raw=jumpInput.value.trim(),page=Number(raw);if(!/^\d+$/.test(raw)||!Number.isSafeInteger(page)||page<1||page>count){jumpInput.setCustomValidity('请输入1到'+count+'之间的整数页码');jumpInput.reportValidity();return;}jumpInput.setCustomValidity('');lingyunPages[lingyunFilter]=page-1;paint();}
   jumpButton.onclick=jumpToPage;jumpInput.oninput=()=>jumpInput.setCustomValidity('');jumpInput.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();jumpToPage();}};
-  exportButton.onclick=()=>{if(key!=='lingyun'||busy)return;try{const state=states.lingyun,report=state?.report;if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开数据收集');const name=mlDownloadLingyunExcel(report,!!demo,!!state.warn&&!report?.issue_count);status.textContent='已发起下载：'+name+' · 两个Sheet共 '+report.lingyun.rows.length+' 条'+(state.warn?' · 仅已取得的数据或保留的上次结果，扫描未完整':'')+(report.metadata_missing?' · 收件/抄送元数据未完整':'');status.classList.toggle('warn',!!state.warn||!!report.metadata_missing);}catch(e){status.textContent='导出失败：'+e.message;status.classList.add('warn');}};
+  exportButton.onclick=()=>{if(busy)return;try{const tab=key,state=states[projectForKey(tab)],report=state?.report;if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开数据收集');const retained=!!state.warn&&!report?.issue_count;const name=tab==='lingyun'?mlDownloadLingyunExcel(report,!!demo,retained):mlDownloadPanelExcel(report,tab,!!demo,retained);const rows=report[tab]?.rows?.length||0;status.textContent='已发起下载：'+name+' · '+(tab==='lingyun'?'两个Sheet共 '+rows+' 条':'共 '+rows+' 行')+(state.warn?' · 仅已取得的数据或保留的上次结果，扫描未完整':'')+(tab==='lingyun'&&report.metadata_missing?' · 收件/抄送元数据未完整':'');status.classList.toggle('warn',!!state.warn||(tab==='lingyun'&&!!report.metadata_missing));}catch(e){status.textContent='导出失败：'+e.message;status.classList.add('warn');}};
   pager.querySelectorAll("[data-step]").forEach((button) => {
     button.onclick = () => {if(key==='lingyun')lingyunPages[lingyunFilter]+=Number(button.dataset.step);else pages[key]+=Number(button.dataset.step);paint();};
   });
@@ -1751,7 +1810,21 @@ function mlCollectOpen() {
     runButtons.forEach(button=>button.disabled=true);
     paint();
     try {
-      let r;
+      let r,cacheNote='';
+      if(!demo&&cachePriority.checked){
+        try{
+          const cached=await mlCollectCacheGet(mlCollectCacheKey(account,target));
+          const same=!!cached&&Array.isArray(cached.roots)&&mlCollectCacheRoots(cached.roots).join('\n')===mlCollectCacheRoots(chosen).join('\n');
+          if(same&&Number.isFinite(cached.savedAt)&&mlCollectCacheValid(target,cached.data)){
+            if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
+            states[target]={report:cached.data,warn:false,cached:true,status:projectTitle(target)+' · 已读取本地缓存 · 保存于 '+new Date(cached.savedAt).toLocaleString('zh-CN',{hour12:false})+' · 本次未重新扫描；取消勾选“优先使用本地缓存”后执行可刷新'};
+            for(const tabKey of target==='shipping_sn'?['sn','shipping']:[target])pages[tabKey]=0;
+            if(target==='lingyun'){lingyunPages.contains=lingyunPages.other=0;}
+            return;
+          }
+          if(cached)cacheNote=' · 本地缓存对应其他文件夹，已重新扫描并更新';
+        }catch(e){cacheNote=' · 本地缓存读取不可用，已重新扫描（'+e.message+'）';}
+      }
       if (demo) {
         r = { success: true, data: mlDemoCollection(demo) };
       } else {
@@ -1763,11 +1836,18 @@ function mlCollectOpen() {
       states[target]={report:data,warn:data.issue_count>0,status:''};
       for(const tabKey of target==='shipping_sn'?['sn','shipping']:[target])pages[tabKey]=0;
       if(target==='lingyun'){lingyunPages.contains=lingyunPages.other=0;}
+      let cacheOut='';
+      if(!demo){
+        if(!data.issue_count){
+          try{await mlCollectCachePut(mlCollectCacheKey(account,target),{roots:mlCollectCacheRoots(chosen),savedAt:Date.now(),data});cacheOut=' · 已保存到本地缓存';}
+          catch(e){cacheOut=' · 本地缓存保存失败：'+e.message;}
+        }else cacheOut=' · 本次未完整完成，未覆盖本地缓存';
+      }
       const failedDirs=(data.scope||[]).filter(s=>s.status==='failed').length;
       states[target].status = projectTitle(target)+' · '+`扫描 ${data.scope?.length||1} 个目录 · ${failedDirs?'已读取 ':''}${data.matching_mail} 封邮件${failedDirs?'（'+failedDirs+' 个目录读取失败，邮件总数未知）':''} · ${data.attachment_count??data.excel_files} 个附件 · 找到 ${data.excel_files} 个 Excel · 成功读取 ${data.parsed_files} 个` +
         (logistics?` · 正文表格内容 ${data.body_tables?.length||0} 份 · 物流表格 ${data.logistics?.rows?.length||0} 行`:'')+
         (target==='lingyun'?` · 标题匹配 ${data.matched_mail||0} 封 · 含指定抄送 ${data.lingyun?.groups?.[0]?.count||0} 条 · 无抄送或不含 ${data.lingyun?.groups?.[1]?.count||0} 条 · 每封邮件一条记录${data.metadata_missing?' · '+data.metadata_missing+' 封邮件未返回完整收件/抄送元数据，只显示已取得的邮箱；空抄送不代表确认没有抄送人，需运行新版后端补全':''}`:'')+
-        (data.issue_count ? ` · 有 ${data.issue_count} 项未完成：${data.issues?.[0]?.message||'请查看下方原因'}` : "");
+        (data.issue_count ? ` · 有 ${data.issue_count} 项未完成：${data.issues?.[0]?.message||'请查看下方原因'}` : "")+cacheOut+cacheNote;
       if(projectForKey(key)===target)paintDiagnostics();
     } catch (e) {
       states[target]={...previous,warn:true,status:e instanceof SyntaxError||e instanceof TypeError?'无法读取本机服务响应；此任务上次结果及其他任务结果均已保留。':e.message};
