@@ -64,7 +64,7 @@
     const docId=PDFV.cur?.id,documentVersion=PDFV.ver||1;
     if(savePacket&&(savePacket.docId!==docId||savePacket.documentVersion!==documentVersion))throw error('SAVE_UNKNOWN','上次文件保存结果未确认，请先在父网页核对，不能发送另一份文档');
     if(!savePacket){
-      const prepare=async()=>{if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw error('DOCUMENT_CHANGED','文档已切换，取消保存');return pdCurrentPdfFile(snapshot);};
+      const prepare=async()=>{if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw error('DOCUMENT_CHANGED','文档已切换，取消保存');const word=PDFV.kind==='docx';return word?pdCurrentWordFile(snapshot):pdCurrentPdfFile(snapshot);};
       savePreparing=true;let file;
       try{const queued=serial.then(prepare,prepare);serial=queued.then(()=>{},()=>{});file=await queued;}finally{savePreparing=false;}
       if(savePacket||saveWait)throw error('SAVE_PENDING','已有保存请求，请勿重复发送');
@@ -103,8 +103,8 @@
     const params=new URLSearchParams(location.search),origins=params.getAll('postMessageOrigin').filter(allowedOrigin);
     return event.origin===location.origin||origins.includes(event.origin);
   }
-  function ready(){return !!(document.querySelector('.pd-root')&&PDFV.kind!=='docx'&&PDFV.cur?.id&&PDFV.doc&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
-  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,annotationCount:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{addAiAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:true,aiBatchSave:true,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
+  function ready(){return !!(document.querySelector('.pd-root')&&PDFV.cur?.id&&(PDFV.kind==='docx'?PDFV.docxModel:PDFV.doc)&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
+  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.kind==='docx'?(PDFV.docxModel?1:0):PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,documentType:PDFV.kind||'pdf',annotationCount:PDFV.kind==='docx'?(PDFV.docxComments||[]).length:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{addAiAnnotations:true,wordAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:true,aiBatchSave:true,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
     if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
@@ -116,6 +116,12 @@
     if(p.docId!==undefined&&(typeof p.docId!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(p.docId)))throw error('INVALID_DOCUMENT','提供docId时必须为有效内部文档标识');
     if(p.documentVersion!==undefined&&(!Number.isSafeInteger(p.documentVersion)||p.documentVersion<1))throw error('INVALID_DOCUMENT_VERSION','提供documentVersion时必须为正整数');
     if(data.type==='updateAnnotation'&&(typeof p.annotationId!=='string'||!p.annotationId||p.annotationId.length>160||/[\x00-\x1f]/.test(p.annotationId)))throw error('INVALID_ANNOTATION','修改批注必须提供annotationId');
+    if(PDFV.kind==='docx'){
+      if(data.type==='addAnnotation'){const a=validatedAiAnnotations({...data,type:'addAiAnnotations',payload:{...p,annotations:[p]}}).annotations[0];return {...a,docId:p.docId,documentVersion:p.documentVersion};}
+      if(typeof p.note!=='string'||!p.note.trim()||p.note.length>10000)throw error('INVALID_NOTE','批注内容不能为空且不超过10000字符');
+      if(p.author!==undefined&&(typeof p.author!=='string'||!p.author.trim()||p.author.length>100))throw error('INVALID_AUTHOR','作者信息无效');
+      return {docId:p.docId,documentVersion:p.documentVersion,annotationId:p.annotationId,note:p.note,author:p.author};
+    }
     if((data.type==='addAnnotation'||p.page!==undefined)&&(!Number.isSafeInteger(p.page)||p.page<1))throw error('INVALID_PAGE','page从1开始');
     if(typeof p.note!=='string'||!p.note.trim()||p.note.length>10000)throw error('INVALID_NOTE','批注内容非空，长度不超过10000字符');
     if(p.text!==undefined&&(typeof p.text!=='string'||p.text.length>10000))throw error('INVALID_TEXT','引用原文长度不超过10000字符');
@@ -138,6 +144,7 @@
   }
   async function update(p){
     checkCurrent(p);
+    if(PDFV.kind==='docx'){const a=PDFV.docxComments.find(c=>c.id===p.annotationId);if(!a)throw error('ANNOTATION_NOT_FOUND','未找到当前Word批注');a.text=p.note;a.at=pdNow();if(p.author)a.author=p.author;pdRenderDocxAgain();pdSaveDocxEdits();return {annotationId:a.id,docId:p.docId,documentVersion:p.documentVersion,updated:true,saved:false,documentType:'docx'};}
     const matches=PDFV.annots.filter(a=>a.id===p.annotationId&&!a.draft);
     if(matches.length!==1)throw error('ANNOTATION_NOT_FOUND','当前文档未找到唯一的可修改批注，不按文本猜测或新增');
     const a=matches[0],before=JSON.parse(JSON.stringify(a));
@@ -150,6 +157,7 @@
   }
   async function add(p){
     checkCurrent(p);
+    if(PDFV.kind==='docx'){const result=await pdApplyAiWordAnnotations([p],{requestId:'pm-'+crypto.randomUUID()});pdSaveDocxEdits();return {...result,annotationId:result.annotations[0].annotationId,documentVersion:p.documentVersion};}
     if(p.page>PDFV.doc.numPages||!PDFV.pages[p.page])throw error('INVALID_PAGE','指定页尚未加载或不存在');
     const docId=PDFV.cur.id,ver=PDFV.ver||1;
     const id='pm-'+(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+'-'+Math.random().toString(36).slice(2));
@@ -233,10 +241,16 @@
     const defaultAuthor=(p.author&&p.author.trim())||'AI 助手',annotations=[];
     for(const it of p.annotations){
       if(!it||typeof it!=='object'||Array.isArray(it))throw error('INVALID_ANNOTATION','每条AI批注必须为对象');
-      if(!Number.isSafeInteger(it.page)||it.page<1)throw error('INVALID_PAGE','page从1开始');
+      const word=PDFV.kind==='docx';
+      if(!word&&(!Number.isSafeInteger(it.page)||it.page<1))throw error('INVALID_PAGE','page从1开始');
       if(typeof it.note!=='string'||!it.note.trim()||it.note.length>10000)throw error('INVALID_NOTE','AI批注内容非空，长度不超过10000字符');
       if(it.text!==undefined&&(typeof it.text!=='string'||it.text.length>10000))throw error('INVALID_TEXT','引用原文长度不超过10000字符');
       if(it.author!==undefined&&(typeof it.author!=='string'||!it.author.trim()||it.author.length>100))throw error('INVALID_AUTHOR','作者名称长度为1–100字符');
+      if(word){
+        if(it.rid===undefined&&(!it.text||!it.text.trim()))throw error('INVALID_WORD_ANCHOR','Word批注需提供text或rid/start/end');
+        if(it.rid!==undefined&&(!Number.isSafeInteger(it.rid)||it.rid<1||!Number.isSafeInteger(it.start)||!Number.isSafeInteger(it.end)||it.start<0||it.end<=it.start))throw error('INVALID_WORD_ANCHOR','Word锚点rid/start/end无效');
+        annotations.push({rid:it.rid,start:it.start,end:it.end,note:it.note,text:it.text||'',author:it.author||defaultAuthor,time:aiTime(it.time)??defaultTime,role:aiRole(it.role)||defaultRole,source:'ai'});continue;
+      }
       if(!Array.isArray(it.rects)||!it.rects.length||it.rects.length>200)throw error('INVALID_RECTS','rects应有1–200个区域');
       const rects=it.rects.map(r=>{
         if(!r||['x','y','w','h'].some(k=>typeof r[k]!=='number'||!Number.isFinite(r[k]))||r.x<0||r.y<0||r.w<=0||r.h<=0||r.x+r.w>1+1e-9||r.y+r.h>1+1e-9)throw error('INVALID_RECTS','区域使用页内0–1归一化坐标，不可越界');
@@ -253,7 +267,7 @@
       const state=typeof PDFV!=='undefined'?PDFV:null;
       if(state&&ready())return;
       if(state?.cur){
-        if(state.kind!=='pdf')throw error('NOT_PDF','当前打开的不是PDF文档，无法添加AI批注');
+        if(!['pdf','docx'].includes(state.kind))throw error('UNSUPPORTED_DOCUMENT','仅支持PDF和Word（.docx）文档');
         if(state.readonly)throw error('READONLY','当前为只读历史版本，请切回当前版本后再添加AI批注');
         if(state.unsaved)throw error('NOT_READY','当前文档尚未保存正式版本，请先保存版本后再添加AI批注');
         if(state.cmp)throw error('NOT_READY','当前处于版本比对视图，请退出比对后再添加AI批注');

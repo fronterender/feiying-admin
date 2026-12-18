@@ -12,13 +12,14 @@ fn existing_source<'a>(list:&'a[PdfDoc],key:&str)->Result<Option<&'a PdfDoc>,Str
 }
 fn persist_remote_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,key:&str,name:&str,bytes:&[u8])->Result<Value,String>{
     if let Some(doc)=existing_source(list,key)?{return Ok(json!({"id":doc.id,"existing":true,"current":doc.current}));}
-    if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit())||bytes.len()>MAX_BYTES||detect_kind(bytes)!=Some("pdf")||lopdf::Document::load_mem(bytes).is_err(){return Err("在线PDF内容或内部来源键无效，未导入".into());}
+    let kind=checked_document_kind(bytes)?;
+    if key.len()!=64||!key.bytes().all(|b|b.is_ascii_hexdigit())||bytes.len()>MAX_BYTES||(kind=="pdf"&&lopdf::Document::load_mem(bytes).is_err()){return Err("在线文档内容或内部来源键无效，未导入".into());}
     // An internal source-scoped ID is stable across reloads, independent of every external ID.
     let id=format!("url-{}",&key[..60]);if list.iter().any(|d|d.id==id){return Err("内部文档标识冲突，未覆盖已有文档".into());}
     let file=format!("{id}.pdf");let path=dir.join(&file);use std::io::Write;
     let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|"来源文件路径已存在或不可写，导入状态需核对，未覆盖文件")?;
     f.write_all(bytes).and_then(|_|f.sync_all()).map_err(|_|"在线PDF写入未确认，请核对导入状态")?;
-    let at=now_iso();let doc=PdfDoc{id:id.clone(),source_key:key.into(),name:strip_ext(name),pdf_name:clean_name(name),kind:"pdf".into(),size:bytes.len() as u64,updated:at.clone(),versions:vec![PdfVersion{v:1,file,size:bytes.len() as u64,created_at:at.clone(),at,label:"初始版本".into(),operator:String::new(),role:"在线导入".into(),source:"local".into()}],current:1,..Default::default()};
+    let at=now_iso();let doc=PdfDoc{id:id.clone(),source_key:key.into(),name:strip_ext(name),pdf_name:clean_name(name),kind:kind.into(),size:bytes.len() as u64,updated:at.clone(),versions:vec![PdfVersion{v:1,file,size:bytes.len() as u64,created_at:at.clone(),at,label:"初始版本".into(),operator:String::new(),role:"在线导入".into(),source:"local".into()}],current:1,..Default::default()};
     let mut updated=list.clone();updated.insert(0,doc);let temp=dir.join(format!("index-import-{id}.tmp"));
     let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|_|"导入索引不可写，状态需核对")?;
     f.write_all(serde_json::to_string_pretty(&updated).map_err(|e|e.to_string())?.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"导入索引写入未确认，请核对")?;
@@ -76,7 +77,7 @@ async fn fetch_pdf(raw:&str) -> Result<(String,Vec<u8>),String> {
         let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(12)).timeout(Duration::from_secs(45))
             .resolve_to_addrs(&host,&addresses).build().map_err(|_|"PDF 下载连接初始化失败")?;
-        let mut response=client.get(url.clone()).header(reqwest::header::ACCEPT,"application/pdf")
+        let mut response=client.get(url.clone()).header(reqwest::header::ACCEPT,"application/pdf, application/vnd.openxmlformats-officedocument.wordprocessingml.document, application/octet-stream")
             .send().await.map_err(|_|"在线 PDF 下载失败，请确认文件地址可公开访问")?;
         if response.status().is_redirection() {
             if hop==5 {return Err("在线 PDF 重定向次数过多".into());}
@@ -92,14 +93,15 @@ async fn fetch_pdf(raw:&str) -> Result<(String,Vec<u8>),String> {
             if bytes.len()+chunk.len()>MAX_BYTES {return Err("在线 PDF 超过 200MB，未导入".into());}
             bytes.extend_from_slice(&chunk);
         }
-        if detect_kind(&bytes)!=Some("pdf") {return Err("该地址返回的不是 PDF 文件（可能是登录页或网页），未导入".into());}
-        if lopdf::Document::load_mem(&bytes).is_err(){return Err("在线 PDF 文件损坏或格式无法解析，未导入".into());}
+        let kind=checked_document_kind(&bytes)?;
+        if kind=="pdf"&&lopdf::Document::load_mem(&bytes).is_err(){return Err("在线 PDF 文件损坏或格式无法解析，未导入".into());}
         let file=url.path_segments().and_then(|s|s.filter(|s|!s.is_empty()).next_back()).unwrap_or("在线文档.pdf");
         // Decode filename only, not URL parameters: preserve signed URLs exactly.
         let mut name=Vec::new();let raw=file.as_bytes();let mut i=0;
         while i<raw.len(){if raw[i]==b'%'&&i+2<raw.len(){if let Ok(hex)=std::str::from_utf8(&raw[i+1..i+3]){if let Ok(b)=u8::from_str_radix(hex,16){name.push(b);i+=3;continue;}}}name.push(raw[i]);i+=1;}
         let mut name=clean_name(&String::from_utf8_lossy(&name));
-        if !name.to_lowercase().ends_with(".pdf"){name.push_str(".pdf");}
+        let ext=if kind=="docx"{".docx"}else{".pdf"};
+        if !name.to_lowercase().ends_with(ext){if name.to_lowercase().ends_with(".pdf")||name.to_lowercase().ends_with(".docx"){if let Some(i)=name.rfind('.') {name.truncate(i);}}name.push_str(ext);}
         return Ok((name,bytes));
     }
     Err("在线 PDF 下载未完成".into())
@@ -125,6 +127,11 @@ mod tests {
         use lopdf::{dictionary,Document,Object};
         let dir=std::env::temp_dir().join(format!("pdf-import-test-{}-{:?}",new_id(),std::thread::current().id()));std::fs::create_dir(&dir).unwrap();
         let mut doc=Document::with_version("1.7");let pages=doc.new_object_id();let page=doc.add_object(dictionary!{"Type"=>"Page","Parent"=>pages,"MediaBox"=>vec![0.into(),0.into(),600.into(),800.into()]});doc.objects.insert(pages,Object::Dictionary(dictionary!{"Type"=>"Pages","Kids"=>vec![Object::Reference(page)],"Count"=>1}));let cat=doc.add_object(dictionary!{"Type"=>"Catalog","Pages"=>pages});doc.trailer.set("Root",cat);let mut bytes=vec![];doc.save_to(&mut bytes).unwrap();(dir,bytes)
+    }
+    #[test]fn imports_word_without_pdf_restriction(){
+        let(dir,_)=fixture();let mut zip=zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));use std::io::Write;
+        zip.start_file("word/document.xml",zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();zip.write_all(b"<document>test</document>").unwrap();let bytes=zip.finish().unwrap().into_inner();
+        let mut list=vec![];let out=persist_remote_in(&dir,&mut list,&source_key("https://example.com/contract.docx"),"contract.docx",&bytes).unwrap();assert_eq!(out["current"],1);assert_eq!(list[0].kind,"docx");assert_eq!(list[0].pdf_name,"contract.docx");assert_eq!(std::fs::read(dir.join(&list[0].versions[0].file)).unwrap(),bytes);
     }
     #[test]fn ignores_all_external_id_values(){for extra in [json!({}),json!({"id":"../../other","ID":"old"}),json!({"id":123,"ID":null}),json!({"id":{"x":1}})]{let mut v=extra;v["url"]=json!("https://example.com/a.pdf");let p:RemoteInput=serde_json::from_value(v).unwrap();assert_eq!(p.url,"https://example.com/a.pdf");}}
     #[test]fn source_keys_preserve_signed_urls_and_isolate_sources(){let a="https://example.com/a.pdf?token=a%2Fb%25";let key=source_key(a);assert_eq!(key.len(),64);assert_eq!(key,source_key(a));assert_ne!(key,source_key("https://example.com/a.pdf?token=a/b%"));assert_ne!(key,source_key("https://example.com/b.pdf?token=a%2Fb%25"));}

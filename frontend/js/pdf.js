@@ -221,7 +221,7 @@ function pdBlankDocument() {
   const count=document.getElementById('pd-count');if(count)count.textContent='0';
   pdSyncUploadControl();const cmpBtn=document.getElementById('pd-t-cmp');if(cmpBtn)cmpBtn.style.display='none';
   const empty=document.getElementById('pd-empty');
-  if(empty && PDFV.remoteError)empty.innerHTML=`<b>在线 PDF 加载失败</b><div class="sub">${escapeHtml(PDFV.remoteError)}</div><button type="button" class="pd-tool primary" onclick="pdLoadRemotePdf()">重新加载</button><button type="button" class="pd-tool" onclick="pdUploadFirst(null)">上传文档</button>`;
+  if(empty && PDFV.remoteError)empty.innerHTML=`<b>在线文档 加载失败</b><div class="sub">${escapeHtml(PDFV.remoteError)}</div><button type="button" class="pd-tool primary" onclick="pdLoadRemotePdf()">重新加载</button><button type="button" class="pd-tool" onclick="pdUploadFirst(null)">上传文档</button>`;
   else if(empty && PDFV.requestedId !== null)empty.innerHTML='<b>尚未上传文档</b><div class="sub">请上传 PDF 或 Word 文档。</div><button type="button" class="pd-tool primary" onclick="pdUploadFirst(null)">上传文档</button>';
 }
 /** Remote URL is authoritative; external query IDs never select local documents. */
@@ -259,10 +259,10 @@ async function pdLoadRemotePdf() {
   const source=PDFV.remoteUrl,seq=PDFV.openSeq;
   try {
     const address=new URL(source);
-    if(!['http:','https:'].includes(address.protocol)||address.username||address.password)throw Error('在线 PDF 地址必须是 HTTP(S) 文件链接');
-  } catch(e) {PDFV.remoteError=e.message||'在线 PDF 地址无效';pdBlankDocument();return;}
+    if(!['http:','https:'].includes(address.protocol)||address.username||address.password)throw Error('在线文档 地址必须是 HTTP(S) 文件链接');
+  } catch(e) {PDFV.remoteError=e.message||'在线文档 地址无效';pdBlankDocument();return;}
   PDFV.remoteLoading=true;
-  const empty=document.getElementById('pd-empty');if(empty)empty.innerHTML='<b>正在加载在线 PDF…</b><div class="sub">文件加载完成后自动显示，不会跳转页面。</div>';
+  const empty=document.getElementById('pd-empty');if(empty)empty.innerHTML='<b>正在加载在线文档…</b><div class="sub">文件加载完成后自动显示，不会跳转页面。</div>';
   try {
     let response=await fetch(API_BASE+'/api/modules/pdf/import-url',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:source}),cache:'no-store'});
     let result=await pdImportResponse(response);
@@ -282,11 +282,11 @@ async function pdLoadRemotePdf() {
     if(seq!==PDFV.openSeq||source!==PDFV.remoteUrl||id!==PDFV.requestedId)return;
     if(PDFV.filesError)throw Error(PDFV.filesError);
     const doc=(PDFV.files||[]).find(d=>d.id===id);
-    if(!doc)throw Error('在线 PDF 已请求导入，但未读取到文档，请重新加载');
+    if(!doc)throw Error('在线文档 已请求导入，但未读取到文档，请重新加载');
     PDFV.remoteLoading=false;
     return pdOpenProject(id);
   } catch(e) {
-    if(seq===PDFV.openSeq && source===PDFV.remoteUrl){PDFV.remoteError=e.message;pdBlankDocument();pdToast('在线 PDF 加载失败：'+e.message);}
+    if(seq===PDFV.openSeq && source===PDFV.remoteUrl){PDFV.remoteError=e.message;pdBlankDocument();pdToast('在线文档 加载失败：'+e.message);}
   } finally {if(seq===PDFV.openSeq && source===PDFV.remoteUrl)PDFV.remoteLoading=false;}
 }
 function pdRenderHome() {
@@ -314,7 +314,7 @@ function pdOpenProject(id) {
 
 /** 项目还没有 PDF：选一个文件，作为这个项目的 v1。 */
 function pdUploadFirst(id) {
-  if(PDFV.remoteLoading)return pdToast('正在加载在线 PDF，请稍候');
+  if(PDFV.remoteLoading)return pdToast('正在加载在线文档，请稍候');
   if(PDFV.requestedIdError)return pdToast(PDFV.requestedIdError);
   if(PDFV.filesError)return pdToast('文档信息尚未读取成功，请刷新后再上传');
   if(PDFV.requestedId !== null) {
@@ -516,14 +516,18 @@ async function pdLoadDocxEdits() {
   if (!PDFV.cur) return;
   const want = PDFV.cur.id;
   try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + want);
-    const j = await r.json();
-    // 请求回来时可能已经切到别的文档了：晚到的包直接丢，别把上一篇的批注塞进这一篇
-    if (!PDFV.cur || PDFV.cur.id !== want) return;
-    const d = (j && j.success && j.data) || {};
-    PDFV.docxEdits = d.edits && typeof d.edits === "object" ? d.edits : {};
-    PDFV.docxIns = d.ins && typeof d.ins === "object" ? d.ins : {};
-    PDFV.docxComments = Array.isArray(d.comments) ? d.comments : [];
+    if(!PDFV.readonly){const r = await fetch(API_BASE + "/api/modules/pdf/docx-edit/" + want);const j = await r.json();
+      if (PDFV.cur?.id !== want) return;const d=(j&&j.success&&j.data)||{};
+      PDFV.docxEdits=d.edits&&typeof d.edits==='object'?d.edits:{};PDFV.docxIns=d.ins&&typeof d.ins==='object'?d.ins:{};PDFV.docxComments=Array.isArray(d.comments)?d.comments:[];PDFV.docxEditVersion=d.version;
+    }
+    const side=await fetch(API_BASE+'/api/modules/pdf/annots/'+encodeURIComponent(want)+'?v='+PDFV.ver,{cache:'no-store'});const saved=await side.json();
+    if(PDFV.cur?.id!==want)return;
+    if((PDFV.readonly||PDFV.docxEditVersion!==PDFV.ver)&&saved.success&&Array.isArray(saved.data?.annots)&&(saved.data.docxEdits||saved.data.annots.some(a=>a.rid))){PDFV.docxComments=saved.data.annots.filter(a=>a.rid);}
+    if((PDFV.readonly||PDFV.docxEditVersion!==PDFV.ver)&&saved.success&&Array.isArray(saved.data?.annots)){
+      if(saved.data.docxEdits&&typeof saved.data.docxEdits==='object')PDFV.docxEdits=saved.data.docxEdits;
+      if(saved.data.docxIns&&typeof saved.data.docxIns==='object')PDFV.docxIns=saved.data.docxIns;
+      for(const a of saved.data.annots){if(a.rid&&!PDFV.docxComments.some(c=>c.id===a.id))PDFV.docxComments.push(a);}
+    }
   } catch (e) { /* 没有就当成空 */ }
 }
 
@@ -543,6 +547,7 @@ function pdFlushDocxEdits() {
     headers: { "Content-Type": "application/json" },
     keepalive: true,
     body: JSON.stringify({
+      version:t.version,
       edits: t.edits || {},
       ins: t.ins || {},
       comments: t.comments || [],
@@ -555,6 +560,7 @@ function pdSaveDocxEdits() {
   if (!PDFV.cur) return;
   _docxSaveTarget = {
     id: PDFV.cur.id,
+    version:PDFV.ver,
     edits: PDFV.docxEdits || {},
     ins: PDFV.docxIns || {},
     comments: PDFV.docxComments || [],
@@ -1224,7 +1230,7 @@ async function pdOpenDocxView() {
   PDFV.docxComments = [];
   PDFV.docxCaret = null;
   PDFV.docxHist = [];
-  if (!PDFV.readonly) await pdLoadDocxEdits();
+  await pdLoadDocxEdits();
   // 文件里已经带着同一句批注（这份是从本系统导出的，或在 WPS 里加的），
   // 系统这边又记了一遍：去掉系统里那份，否则右侧和正文各出现两条
   if (!PDFV.readonly) pdDropDupDocxComments(model);
@@ -2707,7 +2713,33 @@ function pdAiStableToken(seed){
   for(let i=0;i<text.length;i++){const c=text.charCodeAt(i);a=Math.imul(a^c,16777619)>>>0;b=((Math.imul(b,33)>>>0)^c)>>>0;}
   return a.toString(36)+b.toString(36);
 }
+async function pdApplyAiWordAnnotations(annotations,options={}){
+  const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
+  if(!PDFV.cur||!PDFV.docxModel||PDFV.rendering||PDFV.remoteLoading||PDFV.readonly||PDFV.cmp||PDFV.pending||PDFV.revisionBusy)fail('NOT_READY','请等待当前Word文档加载完成或退出只读/比对');
+  const seed=options.requestId||crypto.randomUUID(),pending=[];
+  for(const [index,a]of annotations.entries()){
+    let rid=a.rid,start=a.start,end=a.end;
+    if(rid===undefined){
+      const quote=String(a.text||'');if(!quote)fail('INVALID_WORD_ANCHOR','Word批注需提供引用原文text或rid/start/end');
+      const matches=[];for(const [id,text]of PDFV.docxModel.runText||[]){let at=String(text).indexOf(quote);while(at>=0){matches.push({rid:Number(id),start:at,end:at+quote.length});at=String(text).indexOf(quote,at+1);}}
+      if(matches.length!==1)fail('WORD_ANCHOR_NOT_UNIQUE','引用原文未匹配或匹配多处，请提供明确rid/start/end');
+      ({rid,start,end}=matches[0]);
+    }
+    const text=PDFV.docxModel.runText.get(rid);if(typeof text!=='string'||!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<=start||end>text.length)fail('INVALID_WORD_ANCHOR','Word批注锚点范围无效');
+    pending.push({id:'ai-'+pdAiStableToken(seed+':'+index),rid,start,end,text:a.note,quote:text.slice(start,end),author:a.author||'AI 助手',at:a.time||pdNow(),source:'ai',role:a.role||'AI 审阅'});
+  }
+  const fresh=[];for(const a of pending){const old=PDFV.docxComments.find(c=>c.id===a.id);if(old){if(old.rid!==a.rid||old.start!==a.start||old.end!==a.end||old.text!==a.text)fail('REQUEST_ID_CONFLICT','同一Word批注请求对应不同内容');}else fresh.push(a);}PDFV.docxComments.push(...fresh);
+  pdRenderDocxAgain();if(PDFV.side)pdRenderSideWord(true);
+  return {docId:PDFV.cur.id,saved:false,draft:true,added:fresh.length,currentVersion:PDFV.ver,version:PDFV.ver,documentType:'docx',annotations:pending.map(a=>({annotationId:a.id,...a}))};
+}
+async function pdCurrentWordFile(snapshot=null){
+  if(!PDFV.cur||!PDFV.docxModel||PDFV.rendering||PDFV.remoteLoading||PDFV.cmp)throw Error('请等待Word文档加载完成');
+  const id=PDFV.cur.id,version=PDFV.ver,buf=PDFV.docxBuf||await pdFetchBytes(id,version),bytes=await DOCX.exportBytes(buf,snapshot?.docx_edits||PDFV.docxEdits||{},snapshot?.operator||PDFV.author,snapshot?.docx_ins||PDFV.docxIns||{},snapshot?.annots||PDFV.docxComments||[]);
+  if(PDFV.cur?.id!==id||PDFV.ver!==version)throw Error('Word文档已切换，未发送文件');
+  const mimeType='application/vnd.openxmlformats-officedocument.wordprocessingml.document';return {blob:new Blob([bytes],{type:mimeType}),filename:(PDFV.cur.pdfName||'文档.docx').replace(/\.(?:pdf|docx)$/i,'')+'.docx',mimeType,size:bytes.byteLength,docId:id,documentVersion:version,documentType:'docx',annotationCount:PDFV.docxComments.length};
+}
 async function pdApplyAiAnnotationsAndSave(annotations,options={}){
+  if(PDFV.kind==='docx')return pdApplyAiWordAnnotations(annotations,options);
   const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
   if(!PDFV.cur||!PDFV.doc||PDFV.kind!=='pdf')fail('NOT_READY','请先打开PDF并等待加载完成');
   if(PDFV.revisionBusy)fail('NOT_READY','当前正在保存新版本，请稍后重试');
@@ -2745,7 +2777,8 @@ async function pdCommitAiAnnotationBatch(job){
   if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)fail('DOCUMENT_CHANGED','批注批次对应文档已切换，未保存其他文档');
   if(PDFV.revisionBusy||PDFV.pending||PDFV.readonly||PDFV.cmp||PDFV.annotsLoadError)fail('NOT_READY','当前文档不可保存批注批次，请先处理待定版本或退出比对');
   if(PDFV.annots.some(a=>a.draft))fail('DRAFT_PENDING','存在未确认的手动批注，本批次未保存');
-  if(!job.payload)job.payload={...pdRevisionPayload(job.requestId),operator:job.operator||'AI 助手',role:'AI 批注汇总'};
+  if(!job.payload)job.payload=PDFV.kind==='docx'?{base_version:job.base,request_id:job.requestId,annots:JSON.parse(JSON.stringify(PDFV.docxComments)),file_drop:[],operator:job.operator||'AI 助手',role:'AI 批注汇总'}:{...pdRevisionPayload(job.requestId),operator:job.operator||'AI 助手',role:'AI 批注汇总'};
+  if(PDFV.kind==='docx'&&job.payload.docx_edits===undefined){job.payload.docx_edits=JSON.parse(JSON.stringify(PDFV.docxEdits||{}));job.payload.docx_ins=JSON.parse(JSON.stringify(PDFV.docxIns||{}));}
   if(PDFV.revisionRequest&&PDFV.revisionRequest.payload.request_id!==job.requestId)fail('SAVE_UNKNOWN','存在其他尚未确认的版本请求，未再次创建版本');
   PDFV.revisionRequest={id:job.id,payload:job.payload};PDFV.revisionBusy=true;
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);
@@ -2763,11 +2796,12 @@ async function pdCommitAiAnnotationBatch(job){
     const file=PDFV.files.find(d=>d.id===job.id);if(file){file.current=v;file.versions=file.versions||[];if(!file.versions.some(x=>x.v===v))file.versions.push(data.version);}
     PDFV.savedAnnots=JSON.parse(JSON.stringify(job.payload.annots));PDFV.savedFileDrop=[...job.payload.file_drop];
     PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;pdVerBadge();
-    job.result={docId:job.id,saved:true,localSaved:true,parentSaved:false,saveScope:'local',draft:false,previousVersion:job.base,currentVersion:v,version:v,batchId:job.batchId,added:job.added,annotationCount:job.payload.annots.length};
+    job.result={docId:job.id,saved:true,localSaved:true,parentSaved:false,saveScope:'local',draft:false,previousVersion:job.base,currentVersion:v,version:v,batchId:job.batchId,added:job.added,documentType:PDFV.kind||'pdf',annotationCount:job.payload.annots.length};
     return job.result;
   }finally{clearTimeout(timer);PDFV.revisionBusy=false;}
 }
 async function pdSaveNewVersion(){
+  if(PDFV.kind==='docx')return pdSaveDocxAsVersion();
   const button=document.getElementById('pd-save-parent');if(PDFV.revisionBusy||button?.disabled)return;
   if(!PDFV.cur||!PDFV.doc||PDFV.kind!=='pdf'||PDFV.readonly||PDFV.cmp||PDFV.rendering||PDFV.unsaved){pdToast('请打开当前可编辑的已保存PDF版本');return;}
   PDFV.revisionBusy=true;if(button){button.disabled=true;button.textContent='保存中…';}

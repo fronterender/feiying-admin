@@ -1284,6 +1284,7 @@ function mlBindCollectColumnDrag(grid,fields,key,account,canMove,repaint,onError
 }
 function mlPanelExcelData(report,key){
   if(key==='sn')report=mlNormalizeSnShipDates(report);
+  if(key==='shipping')report=mlNormalizeShippingOrderDates(report);
   const table=report?.[key];
   if(!table?.fields?.length||!table.rows?.length)throw Error('当前面板没有可导出的数据，请先执行归集');
   const used=new Set(),labels=table.fields.map((name,i)=>{let label=String(name||'未命名列 '+(i+1)).trim(),n=1,base=label;while(used.has(label))label=base+'（'+(++n)+'）';used.add(label);return label;});
@@ -1629,6 +1630,7 @@ function mlLogisticsMailList(report){
 }
 function mlBaseSnapshot(report,key,title,demo){
   if(key==='sn')report=mlNormalizeSnShipDates(report);
+  if(key==='shipping')report=mlNormalizeShippingOrderDates(report);
   if(demo)throw Error('演示数据不能同步到真实多维表格');
   if(!report||report.issue_count)throw Error('请先完成当前任务归集并处理未完成项后同步');
   const table=report[key];if(!table?.rows?.length||!table.fields?.length)throw Error('当前页签没有可同步数据，请先执行归集');
@@ -1822,6 +1824,12 @@ function mlSnExpectedDate(value){
   const date=new Date(Date.UTC(1899,11,31)+(days-(days>60?1:0))*86400000);
   return date.toISOString().slice(0,10);
 }
+function mlNormalizeShippingOrderDates(report){
+  const table=report?.shipping;if(!Array.isArray(table?.fields)||!Array.isArray(table?.rows))return report;
+  const cols=new Set(table.fields.flatMap((f,i)=>['问询日期','接单日期'].includes(String(f).replace(/\s/g,''))?[i]:[]));if(!cols.size)return report;
+  let changed=false;const rows=table.rows.map(row=>{let dirty=false;const cells=(row.cells||[]).map(([i,v])=>{const value=cols.has(i)?mlSnExpectedDate(v):v;if(value!==v)dirty=changed=true;return [i,value];});return dirty?{...row,cells}:row;});
+  return changed?{...report,shipping:{...table,rows}}:report;
+}
 function mlNormalizeSnShipDates(report){
   const table=report?.sn;if(!Array.isArray(table?.fields)||!Array.isArray(table?.rows))return report;
   const cols=new Map(table.fields.flatMap((f,i)=>{const name=String(f).replace(/\s/g,'');return ['发货日期','期望货期'].includes(name)?[[i,name]]:[];}));if(!cols.size)return report;
@@ -1920,8 +1928,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.60';
-  dialog.title='邮件数据收集 6.60 · 严格送货单号关联跨越运单号与20条分批查询';
+  dialog.dataset.collectVersion='6.61';
+  dialog.title='邮件数据收集 6.61 · 发货清单问询日期和接单日期格式化';
   const collectFolders = mlVisibleFolders();
   dialog.innerHTML = `
     <form class="ml-collect-form">
@@ -1995,7 +2003,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.60/cache15；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.61/cache15；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
@@ -2070,7 +2078,7 @@ function mlCollectOpen() {
   function paint() {
     paintScan();
     paintMailList();
-    const state=states[projectForKey(key)];if(state?.report&&key==='sn')state.report=mlNormalizeSnShipDates(state.report);const data=state?.report;
+    const state=states[projectForKey(key)];if(state?.report&&key==='sn')state.report=mlNormalizeSnShipDates(state.report);if(state?.report&&key==='shipping')state.report=mlNormalizeShippingOrderDates(state.report);const data=state?.report;
     const isRunning=busy&&runningProject===projectForKey(key);
     const table = data?.[key];
     const displayColumns=mlCollectColumns(table?.fields||[],key,account);
@@ -2195,7 +2203,7 @@ function mlCollectOpen() {
         const pickup=mlEnrichShippingPickup(data,found?.table||null,found?.sources||[]);data=pickup.report;kyNote+=mlShippingPickupNote(pickup.stats);
         data=mlEnrichSnWithShippingPo(data).report;
       }
-      if(target==='shipping_sn')data=mlNormalizeSnShipDates(data);
+      if(target==='shipping_sn')data=mlNormalizeShippingOrderDates(mlNormalizeSnShipDates(data));
       if(target==='shipping_sn'){await lookupReady;const linked=mlEnrichShippingWithLookup(data,shippingLookup);data=linked.report;kyNote+=mlShippingLookupNote(linked.stats,!!shippingLookup);}
       if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
       if(target==='shipping_sn')for(const row of data.mail_results||[])scannedMails.set(JSON.stringify([row.folder,row.uid]),row);
