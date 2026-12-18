@@ -6,6 +6,20 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, net::SocketAddr, sync::{Arc
 use crate::error::ApiResponse;
 const BASE: &str = "https://open.feishu.cn";
 const MAX_CHUNK: usize = 8*1024*1024;
+pub async fn capabilities()->Json<ApiResponse<Value>>{ApiResponse::ok(json!({"protocol":2,"identity":"user","scoped_session":true,"build":"drive-user-v2"}))}
+fn operation_label(path:&str)->&'static str{match path{
+    "/open-apis/drive/v1/files"=>"读取云盘目录",
+    "/open-apis/drive/v1/files/create_folder"=>"创建云盘文件夹",
+    "/open-apis/drive/v1/files/upload_prepare"=>"准备文件上传",
+    "/open-apis/drive/v1/files/upload_part"=>"上传文件分块",
+    "/open-apis/drive/v1/files/upload_finish"=>"完成文件上传",
+    _=>"云盘操作"
+}}
+fn cloud_error(stage:&str,status:u16,v:&Value)->String{
+    let detail=format!("{stage}失败（HTTP {status}，code {}）：{}",v["code"],v["msg"].as_str().unwrap_or("未知云盘错误"));
+    if status==403||v["code"].as_i64()==Some(1061004){format!("{detail}。当前使用所选凭证的已授权用户；请确认该用户对目标文件夹具有编辑权限，应用已开通并发布此操作的用户身份权限，用户授权包含该权限。不会切换应用身份或自动重试写入")}
+    else{detail}
+}
 fn local(peer:SocketAddr,h:&HeaderMap)->bool {
     if !peer.ip().is_loopback(){return false;}
     let Some(host)=h.get("host").and_then(|x|x.to_str().ok()) else{return false;};
@@ -16,10 +30,10 @@ fn local(peer:SocketAddr,h:&HeaderMap)->bool {
 fn token_ok(s:&str)->bool{!s.is_empty()&&s.len()<=256&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_'||c==b'-')}
 fn path_ok(s:&str)->bool{!s.is_empty()&&s.len()<=4096&&!s.contains(['\\','\0','\r','\n'])&&s.split('/').all(|c|!c.is_empty()&&c!="."&&c!=".."&&c.len()<=250)}
 fn http()->Result<reqwest::Client,String>{reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(90)).build().map_err(|_|"连接初始化失败".into())}
-async fn access(c:&reqwest::Client,id:&str)->Result<String,String>{
+async fn access(c:&reqwest::Client,id:&str,state:&str)->Result<String,String>{
     let (_,_,app)=crate::credentials::saved_brief().into_iter().find(|x|x.0==id).ok_or("请选择已保存密钥的自建应用凭证")?;
-    let secret=crate::credentials::secret_for_cred(id,&app).ok_or("凭证不存在或密钥未保存")?;
-    Ok(crate::token_cache::tenant_token(c,&app,&secret,BASE).await?.token)
+    if state.is_empty(){return Err("所选凭证尚未设置用户授权，请在凭证管理中完成用户授权后同步；不会使用应用身份".into());}
+    crate::http::oauth::scoped_user_token(c,&app,state).await
 }
 async fn response(req:reqwest::RequestBuilder)->Result<Value,String>{
     // Only pace active transfer requests, never poll cloud contents in the background.
@@ -27,9 +41,10 @@ async fn response(req:reqwest::RequestBuilder)->Result<Value,String>{
     {let mut last=LAST.get_or_init(||tokio::sync::Mutex::new(None)).lock().await;
      if let Some(at)=*last {let gap=Duration::from_millis(250).saturating_sub(at.elapsed());if !gap.is_zero(){tokio::time::sleep(gap).await;}}
      *last=Some(Instant::now());}
-    let r=req.send().await.map_err(|_|"云盘请求中断，结果未知，请重新读取云端清单核对，不要盲目重复上传")?;
+    let stage=req.try_clone().and_then(|r|r.build().ok()).map(|r|operation_label(r.url().path())).unwrap_or("云盘操作");
+    let r=req.send().await.map_err(|_|format!("{stage}请求中断，结果未知，请核对云盘，不要盲目重复上传"))?;
     let status=r.status();let v:Value=r.json().await.map_err(|_|"云盘返回无法解析，结果未知，请核对云端清单")?;
-    if !status.is_success()||v["code"].as_i64()!=Some(0){return Err(format!("云盘接口失败（HTTP {}，code {}）：{}",status.as_u16(),v["code"],v["msg"].as_str().unwrap_or("检查应用权限、目录授权和容量")));}
+    if !status.is_success()||v["code"].as_i64()!=Some(0){return Err(cloud_error(stage,status.as_u16(),&v));}
     Ok(v["data"].clone())
 }
 async fn listing(c:&reqwest::Client,t:&str,folder:&str)->Result<Vec<Value>,String>{listing_at(c,t,folder,BASE).await}
@@ -44,23 +59,23 @@ async fn listing_at(c:&reqwest::Client,t:&str,folder:&str,base:&str)->Result<Vec
     }Ok(rows)
 }
 #[derive(Deserialize)]
-pub struct Browse {credential:String,folder:String}
+pub struct Browse {credential:String,#[serde(default)]state:String,folder:String}
 pub async fn folders(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(q):Json<Browse>)->Json<ApiResponse<Value>>{
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用云盘同步");}
-    let result=async {if !token_ok(&q.folder){return Err("请输入目标云盘文件夹链接或有效 token".into());}let c=http()?;let t=access(&c,&q.credential).await?;let rows=listing(&c,&t,&q.folder).await?;
+    let result=async {if !token_ok(&q.folder){return Err("请输入目标云盘文件夹链接或有效 token".into());}let c=http()?;let t=access(&c,&q.credential,&q.state).await?;let rows=listing(&c,&t,&q.folder).await?;
         Ok::<_,String>(json!({"items":rows.into_iter().filter(|v|v["type"]=="folder").map(|v|json!({"name":v["name"],"token":v["token"],"url":v["url"]})).collect::<Vec<_>>()}))}.await;
     match result{Ok(v)=>ApiResponse::ok(v),Err(e)=>ApiResponse::fail(e)}
 }
 #[derive(Clone,Deserialize)]
 pub struct Entry {path:String,kind:String,#[serde(default)]size:u64,#[serde(default)]modified:u64}
 #[derive(Deserialize)]
-pub struct Start {credential:String,folder:String,entries:Vec<Entry>}
+pub struct Start {credential:String,#[serde(default)]state:String,folder:String,entries:Vec<Entry>}
 #[derive(Clone,Serialize,Deserialize)]
 struct Mark {size:u64,modified:u64,token:String,remote_modified:String}
 fn mark_path()->std::path::PathBuf{crate::ws_relay::event_dir().join("drive-sync.json")}
 fn load_marks()->HashMap<String,Mark>{crate::secure_store::read_json(&mark_path()).and_then(|v|serde_json::from_value(v).ok()).unwrap_or_default()}
-fn mark_key(c:&str,f:&str,p:&str)->String{json!([c,f,p]).to_string()}
-struct Session {credential:String,root:String,entries:BTreeMap<String,Entry>,folders:HashMap<String,String>,remote:HashMap<String,Value>,plans:HashMap<String,String>,uploads:HashMap<String,Upload>,created:Instant}
+fn mark_key(c:&str,state:&str,f:&str,p:&str)->String{json!(["user",c,state,f,p]).to_string()}
+struct Session {credential:String,state:String,root:String,entries:BTreeMap<String,Entry>,folders:HashMap<String,String>,remote:HashMap<String,Value>,plans:HashMap<String,String>,uploads:HashMap<String,Upload>,created:Instant}
 struct Upload {id:String,blocks:u64,block_size:u64,next:u64,received:u64,overwrite:bool,previous:String}
 fn sessions()->&'static Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>{static S:OnceLock<Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>>=OnceLock::new();S.get_or_init(||Mutex::new(HashMap::new()))}
 fn session(id:&str)->Result<Arc<tokio::sync::Mutex<Session>>,String>{sessions().lock().map_err(|_|"同步会话不可用")?.get(id).cloned().ok_or("同步会话过期，请重新预览".into())}
@@ -81,8 +96,8 @@ pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用云盘同步");}
     let Ok(_permit)=PLAN.try_acquire() else{return ApiResponse::fail("另一项同步预览正在运行，请稍候");};
     let result=async{
-        if !token_ok(&q.folder){return Err("目标目录 token 无效".into());}let entries=validate_entries(&q.entries)?;let c=http()?;let t=access(&c,&q.credential).await?;
-        let mut s=Session{credential:q.credential,root:q.folder.clone(),entries,folders:HashMap::from([(String::new(),q.folder)]),remote:HashMap::new(),plans:HashMap::new(),uploads:HashMap::new(),created:Instant::now()};
+        if !token_ok(&q.folder){return Err("目标目录 token 无效".into());}let entries=validate_entries(&q.entries)?;let c=http()?;let t=access(&c,&q.credential,&q.state).await?;
+        let mut s=Session{credential:q.credential,state:q.state,root:q.folder.clone(),entries,folders:HashMap::from([(String::new(),q.folder)]),remote:HashMap::new(),plans:HashMap::new(),uploads:HashMap::new(),created:Instant::now()};
         let marks=load_marks();let mut plan=Vec::new();let mut children=HashMap::<String,Vec<Value>>::new();
         for (path,e) in &s.entries{
             let (parent,name)=path.rsplit_once('/').unwrap_or(("",path.as_str()));
@@ -91,7 +106,7 @@ pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
                 if !children.contains_key(parent){children.insert(parent.into(),listing(&c,&t,token).await?);}
                 let matched:Vec<_>=children[parent].iter().filter(|v|v["name"]==name).cloned().collect();duplicates=matched.len()>1;found=matched.into_iter().next();
             }
-            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),marks.get(&mark_key(&s.credential,&s.root,path)))};
+            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),marks.get(&mark_key(&s.credential,&s.state,&s.root,path)))};
             if e.kind=="folder"&&a=="reuse_folder"{let token=found.as_ref().and_then(|v|v["token"].as_str()).ok_or("云端目录没有 token")?;s.folders.insert(path.clone(),token.into());}
             if let Some(r)=found{s.remote.insert(path.clone(),r);}
             s.plans.insert(path.clone(),a.clone());plan.push(json!({"path":path,"kind":e.kind,"size":e.size,"action":a}));
@@ -111,7 +126,7 @@ async fn operate(q:Op)->Result<Value,String>{
     let e=s.entries.get(&q.path).ok_or("路径不在用户选定清单内")?.clone();let plan=s.plans.get(&q.path).cloned().ok_or("缺少预览计划")?;
     if plan=="conflict"{return Err("云端同名冲突或类型不一致，未上传或覆盖".into());}
     if plan=="skip"{return Ok(json!({"action":"skipped"}));}
-    let c=http()?;let t=access(&c,&s.credential).await?;
+    let c=http()?;let t=access(&c,&s.credential,&s.state).await?;
     let (parent,name)=q.path.rsplit_once('/').unwrap_or(("",q.path.as_str()));let parent_token=s.folders.get(parent).cloned().ok_or("父目录尚未创建或存在冲突")?;
     match q.operation.as_str(){
         "folder"=>{
@@ -145,7 +160,7 @@ async fn operate(q:Op)->Result<Value,String>{
             if u.overwrite && (token!=u.previous || d["version"].is_null()) {return Err("云端未确认原地更新版本，可能未支持覆盖协议，请核对云端，不会删除或自动重试".into());}
             let action=if u.overwrite{"overwritten"}else{"uploaded"};
             let mark=listing(&c,&t,&parent_token).await.ok().and_then(|v|v.into_iter().find(|v|v["token"]==token));
-            if let Some(remote)=mark{let mut marks=load_marks();marks.insert(mark_key(&s.credential,&s.root,&q.path),Mark{size:e.size,modified:e.modified,token,remote_modified:remote["modified_time"].as_str().unwrap_or("").into()});let _=crate::secure_store::write_json(&mark_path(),&serde_json::to_value(marks).unwrap());}
+            if let Some(remote)=mark{let mut marks=load_marks();marks.insert(mark_key(&s.credential,&s.state,&s.root,&q.path),Mark{size:e.size,modified:e.modified,token,remote_modified:remote["modified_time"].as_str().unwrap_or("").into()});let _=crate::secure_store::write_json(&mark_path(),&serde_json::to_value(marks).unwrap());}
             s.uploads.remove(&q.path);s.plans.insert(q.path,"skip".into());Ok(json!({"action":action}))
         },_=>Err("未知同步操作".into())
     }
@@ -159,7 +174,7 @@ pub async fn part(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Query(q)
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用云盘同步");}
     let result=async{let _serial=WRITES.try_acquire().map_err(|_|"另一项云盘操作正在执行，请等待")?;let handle=session(&q.session)?;let mut s=handle.try_lock().map_err(|_|"有文件块正在上传，请勿并发")?;
         if s.created.elapsed()>Duration::from_secs(7200){return Err("同步会话已过期".into());}
-        let e=s.entries.get(&q.path).ok_or("文件不在选择范围内")?.clone();let c=http()?;let t=access(&c,&s.credential).await?;
+        let e=s.entries.get(&q.path).ok_or("文件不在选择范围内")?.clone();let c=http()?;let t=access(&c,&s.credential,&s.state).await?;
         let u=s.uploads.get_mut(&q.path).ok_or("请先准备上传")?;
         let expected=(e.size-u.received).min(u.block_size);if q.seq!=u.next||q.seq>=u.blocks||body.len()as u64!=expected{return Err("文件块序号或大小不一致，未发送".into());}
         let boundary=format!("DriveSync{}",u.id);let mut bytes=Vec::new();
@@ -171,6 +186,7 @@ pub async fn part(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Query(q)
 #[cfg(test)]
 mod tests {
  use super::*;
+ #[test]fn forbidden_reports_exact_stage(){let e=cloud_error(operation_label("/open-apis/drive/v1/files/create_folder"),403,&json!({"code":1061004,"msg":"forbidden"}));assert!(e.contains("创建云盘文件夹"));assert!(e.contains("已授权用户"));assert!(e.contains("编辑权限"));}
  #[test]fn selected_paths_stay_inside_manifest(){for p in ["/etc/passwd","a/../b","a//b","a\\b",".","a/./b"]{assert!(!path_ok(p));}assert!(path_ok("资料/空目录"));}
  #[test]fn parent_manifest_required(){let e=Entry{path:"资料/a.pdf".into(),kind:"file".into(),size:1,modified:1};assert!(validate_entries(&[e.clone()]).is_err());assert!(validate_entries(&[Entry{path:"资料".into(),kind:"folder".into(),size:0,modified:0},e]).is_ok());}
  #[test]fn incremental_and_conflicts(){let e=Entry{path:"a.pdf".into(),kind:"file".into(),size:12,modified:7};let r=json!({"type":"file","token":"x","modified_time":"9"});let m=Mark{size:12,modified:7,token:"x".into(),remote_modified:"9".into()};assert_eq!(action(&e,None,None),"upload");assert_eq!(action(&e,Some(&r),Some(&m)),"skip");assert_eq!(action(&e,Some(&r),None),"overwrite");assert_eq!(action(&e,Some(&json!({"type":"folder"})),None),"conflict");}
@@ -179,7 +195,7 @@ mod tests {
    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
    let server=std::thread::spawn(move||{use std::io::{BufRead,Write};for index in 0..if invalid{1}else{2}{let(mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();let mut reader=std::io::BufReader::new(stream.try_clone().unwrap());let mut first=String::new();reader.read_line(&mut first).unwrap();assert!(first.contains("folder_token=fixture"));if index==1{assert!(first.contains("page_token=next"));}loop{let mut line=String::new();reader.read_line(&mut line).unwrap();if line=="\r\n"{break;}}
     let body=if index==0{json!({"code":0,"data":{"files":[{"type":"folder","token":"a","name":"目录"}],"has_more":true,"next_page_token":if invalid{""}else{"next"}}})}else{json!({"code":0,"data":{"files":[{"type":"file","token":"b","name":"b.txt"}],"has_more":false}})}.to_string();write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();}});
-   let result=listing_at(&http().unwrap(),"fixture","fixture",&format!("http://{addr}")).await;if invalid{assert!(result.is_err());}else{assert_eq!(result.unwrap().len(),2);}server.join().unwrap();
+   let result=listing_at(&reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap(),"fixture","fixture",&format!("http://{addr}")).await;if invalid{assert!(result.is_err());}else{assert_eq!(result.unwrap().len(),2);}server.join().unwrap();
   }
  }
  #[test]fn foreign_pages_cannot_upload(){let mut h=HeaderMap::new();h.insert("host","127.0.0.1:8899".parse().unwrap());h.insert("origin","http://evil.invalid".parse().unwrap());assert!(!local("127.0.0.1:2".parse().unwrap(),&h));h.insert("origin","http://127.0.0.1:8899".parse().unwrap());assert!(local("127.0.0.1:2".parse().unwrap(),&h));assert!(!local("10.0.0.2:2".parse().unwrap(),&h));}

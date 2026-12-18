@@ -1,6 +1,37 @@
 /* Local fallback for older servers' incorrect ZIP size-unknown rejection. */
 importScripts('../vendor/xlsx.full.min.js','mail-logistics.js?v=5','mail-lingyun.js?v=10');
 const MAX_EXPANDED=96*1024*1024,MAX_CELLS=500000,MAX_TEXT=24*1024*1024;
+function excelInput(bytes){
+ const raw=new Uint8Array(bytes);
+ // XLSX/XLTX ZIP and XLS compound binary have their own Unicode/codepage
+ // records; never decode those bytes as a plain-text document.
+ if((raw[0]===0x50&&raw[1]===0x4b)||(raw[0]===0xd0&&raw[1]===0xcf&&raw[2]===0x11&&raw[3]===0xe0)||((raw[0]===9||raw[0]===0)&&[0,2,4,8].includes(raw[1])))return {data:bytes,type:'array'};
+ let encoding='';
+ if(raw[0]===0xef&&raw[1]===0xbb&&raw[2]===0xbf)encoding='utf-8';
+ else if(raw[0]===0xff&&raw[1]===0xfe)encoding='utf-16le';
+ else if(raw[0]===0xfe&&raw[1]===0xff)encoding='utf-16be';
+ else if(raw.length>=8){
+   const pairs=Math.min(128,Math.floor(raw.length/2));let le=0,be=0;
+   for(let i=0;i<pairs;i++){if(raw[i*2+1]===0&&raw[i*2]>=9&&raw[i*2]<128)le++;if(raw[i*2]===0&&raw[i*2+1]>=9&&raw[i*2+1]<128)be++;}
+   if(le/pairs>.85)encoding='utf-16le';else if(be/pairs>.85)encoding='utf-16be';
+ }
+ if(!encoding) {
+   // Charset declarations are ASCII and can be inspected without misdecoding content.
+   const prefix=Array.from(raw.subarray(0,8192),b=>b<128?String.fromCharCode(b):' ').join('');
+   const declared=prefix.match(/(?:charset\s*=\s*["']?([A-Za-z0-9_-]+)|<\?xml[^>]*encoding\s*=\s*["']([^"']+))/i);
+   encoding=declared?.[1]||declared?.[2]||'';
+ }
+ let text;
+ if(encoding){try{text=new TextDecoder(encoding,{fatal:true}).decode(raw);}catch{throw Error('Excel文本附件声明的编码无法正确读取：'+encoding);}}
+ else {try{text=new TextDecoder('utf-8',{fatal:true}).decode(raw);}catch{try{text=new TextDecoder('gb18030',{fatal:true}).decode(raw);}catch{throw Error('Excel文本附件编码无法识别，请另存为UTF-8或标准XLSX后重新发送');}}}
+ if(/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text))return {data:bytes,type:'array'};
+ return {data:text.replace(/^\uFEFF/,''),type:'string'};
+}
+function readExcel(bytes){
+ const input=excelInput(bytes);
+ if(typeof cptable!=='undefined'&&typeof XLSX.set_cptable==='function')XLSX.set_cptable(cptable);
+ return XLSX.read(input.data,{type:input.type,dense:false,cellFormula:true,cellText:true});
+}
 async function verifyZip(bytes){
  const view=new DataView(bytes),u8=new Uint8Array(bytes);if(view.byteLength<22||view.getUint32(0,true)!==0x04034b50)throw Error('文件不是有效的Excel压缩包');
  let end=-1;for(let i=view.byteLength-22;i>=Math.max(0,view.byteLength-65557);i--)if(view.getUint32(i,true)===0x06054b50){end=i;break;}
@@ -41,7 +72,7 @@ function sheetData(name,sheet,budget,business=false){const rows=new Map();
 }
 self.onmessage=async event=>{try{const {bytes,file,uid,folder,subject,sent_at,business,to,to_addresses,cc,cc_addresses,cc_known}=event.data;
  if(bytes.byteLength>32*1024*1024)throw Error('附件超过32MiB');const raw=new Uint8Array(bytes);if(raw[0]===0x50&&raw[1]===0x4b)await verifyZip(bytes);
- const book=XLSX.read(bytes,{type:'array',dense:false,cellFormula:true,cellText:true});const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget,business)).filter(Boolean),sn=sheets.some(s=>s.sn);
+ const book=readExcel(bytes);const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget,business)).filter(Boolean),sn=sheets.some(s=>s.sn);
  const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]},table_match_version:6};
  const table=data[sn?'sn':'shipping'],mapping=new Map();
  for(const sheet of sheets){const seen=new Map(),indices=sheet.fields.map(label=>{const n=(seen.get(label)||0)+1;seen.set(label,n);const key=JSON.stringify([label,n]);if(!mapping.has(key)){mapping.set(key,table.fields.length);table.fields.push(label);}return mapping.get(key);});

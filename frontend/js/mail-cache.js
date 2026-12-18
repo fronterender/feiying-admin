@@ -9,6 +9,12 @@
   const runtime = () => { try { return typeof ML !== 'undefined' ? ML : null; } catch (e) { return null; } };
   const apiBase = () => { try { return typeof API_BASE === 'string' ? API_BASE : ''; } catch (e) { return ''; } };
 
+  const EXCEL_PARSE_VERSION=19;
+  function validParsedBundle(bundle){
+    if(!bundle||bundle.errors?.length)return false;
+    // Reparse only old Excel-bearing results; keep successful body-only caches.
+    return !(Number(bundle.counts?.excel_files)>0)||(bundle.excelParseVersion===EXCEL_PARSE_VERSION);
+  }
   const DB = 'platform-mail-cache', VERSION = 'v1';
   const STORE_META = 'meta', STORE_MAILS = 'mails', STORE_INVENTORY = 'inventory', STORE_ATTACHMENT = 'attachments', STORE_KEYLISTS = 'keylists', STORE_PARSED = 'parsed';
   const STORES = [STORE_META, STORE_MAILS, STORE_INVENTORY, STORE_ATTACHMENT, STORE_KEYLISTS, STORE_PARSED];
@@ -421,7 +427,7 @@
         const got = await withParsedKeyLock(account, key, async () => {
           let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
           let b = parsedRecord?.generic;
-          if (b && !(b.errors?.length)) {
+          if (validParsedBundle(b)) {
             if ((b.bodyTables || []).some(body => !body.data && body.html)) {
               const upgraded = structuredClone(b);
               for (const body of upgraded.bodyTables || []) if (!body.data && body.html) {
@@ -549,7 +555,7 @@
         got = await withParsedKeyLock(account, key, async () => {
           let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
           let b = parsedRecord?.business;
-          if (b && !(b.errors?.length)) return { bundle: rebindBundle(b, account, name, mail), hit: true };
+          if (validParsedBundle(b)) return { bundle: rebindBundle(b, account, name, mail), hit: true };
           b = await parseMailBundle(account, name, mail, 'business', db, onProgress);
           if (!b.errors?.length) {
             const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', business: b };
@@ -671,7 +677,7 @@
         parts.push(part); parsedFiles++; diag.status = 'parsed'; diag.message = mode === 'business' ? '已解析 Excel 商务字段' : '已解析 Excel 表格';
       } catch (e) { diag.status = 'failed'; diag.message = e.message; errors.push({ file: fileName, message: e.message }); }
     }
-    return { meta, parts, bodyTables, attachments, errors, counts: { excel_files: excelFiles, parsed_files: parsedFiles, attachment_count: attachmentCount, body_table_count: bodyTables.length } };
+    return { excelParseVersion:EXCEL_PARSE_VERSION, meta, parts, bodyTables, attachments, errors, counts: { excel_files: excelFiles, parsed_files: parsedFiles, attachment_count: attachmentCount, body_table_count: bodyTables.length } };
   }
 
   function getLogs(account) { return (logs.get(String(account || '')) || []).slice(); }
@@ -697,7 +703,7 @@
     DB, VERSION, buildFolderTree, folderScope, normalizeSentAt, mailFingerprint,
     syncInBackground, ensureSynced, syncNow: syncInBackground, scopesFor,
     collectSubtree, collectLingyun, deleteAccount, readMeta,
-    syncKeyListInBackground, mailKeyOf,
+    syncKeyListInBackground, mailKeyOf, validParsedBundle,
     getKeyList: async account => await dbGet(await openDb(), STORE_KEYLISTS, accountKey(account)),
     getParsedMail: async (account, key) => await dbGet(await openDb(), STORE_PARSED, parsedKey(account, key)),
     log: emitLog, getLogs, onLog, clearLogs,

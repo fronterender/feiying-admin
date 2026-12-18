@@ -46,6 +46,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/logs/ws/meta", get(logs::meta))
         .route("/api/logs/api_errors", get(logs::api_errors))
         .route("/api/logs/push", get(crate::push::logs))
+        .route("/api/tools/drive-sync/capabilities", get(crate::drive_sync::capabilities))
         .route("/api/tools/drive-sync/folders", post(crate::drive_sync::folders))
         .route("/api/tools/drive-sync/preview", post(crate::drive_sync::preview))
         .route("/api/tools/drive-sync/operation", post(crate::drive_sync::operation))

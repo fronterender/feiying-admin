@@ -1422,7 +1422,7 @@ function mlMergeCollections(parts) {
 }
 function mlParseExcelInWorker(bytes,info) {
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('js/mail-excel-worker.js?v=18',location.href));
+    const worker=new Worker(new URL('js/mail-excel-worker.js?v=19',location.href));
     const timer=setTimeout(()=>{worker.terminate();reject(Error('Excel解析超时，已停止该附件，未影响其他文件'));},45000);
     const done=()=>{clearTimeout(timer);worker.terminate();};
     worker.onmessage=e=>{done();if(e.data.success)resolve(e.data.data);else reject(Error(e.data.message||'Excel解析失败'));};
@@ -1847,7 +1847,7 @@ function mlCollectOpen() {
       <div class="ml-collect-pager" hidden>
         <button type="button" class="ml-btn" data-step="-1">上一页</button>
         <span></span><button type="button" class="ml-btn" data-step="1">下一页</button>
-        <label class="ml-lingyun-jump" hidden>跳至第 <input type="number" min="1" step="1" inputmode="numeric" aria-label="凌云商务跳转页码" data-lingyun-page> 页 <button type="button" class="ml-btn" data-lingyun-jump>跳转</button></label>
+        <label class="ml-lingyun-jump" hidden>跳至第 <input type="number" min="1" step="1" inputmode="numeric" aria-label="结果表格跳转页码" data-lingyun-page data-collect-page> 页 <button type="button" class="ml-btn" data-lingyun-jump data-collect-jump>跳转</button></label>
       </div>
       <details class="ml-collect-scope" hidden><summary></summary><ul></ul></details>
       <details class="ml-collect-attachments" hidden><summary></summary><ul></ul></details>
@@ -1944,6 +1944,11 @@ function mlCollectOpen() {
     const more=mailSection.querySelector('[data-mail-more]');more.hidden=shownMail>=mails.length;more.textContent='加载更多邮件（已显示 '+visible.length+' / '+mails.length+'）';
   }
   mailSection.querySelector('[data-mail-more]').onclick=()=>{shownMail+=80;paintMailList();};
+  const currentRows=()=>{const rows=states[projectForKey(key)]?.report?.[key]?.rows||[];return key==='lingyun'?rows.filter(r=>r.group===lingyunFilter):rows;};
+  const pageCount=()=>Math.max(1,Math.ceil(currentRows().length/size));
+  const currentPage=()=>key==='lingyun'?lingyunPages[lingyunFilter]:pages[key];
+  const setPage=p=>{const page=Math.max(0,Math.min(pageCount()-1,p));if(key==='lingyun')lingyunPages[lingyunFilter]=page;else pages[key]=page;};
+  const paintPager=(total)=>{const count=Math.max(1,Math.ceil(total/size)),page=currentPage();pager.hidden=false;jump.hidden=false;jumpInput.max=String(count);jumpInput.value=String(page+1);jumpInput.setAttribute('aria-label',titles[key]+'跳转页码');jumpInput.disabled=jumpButton.disabled=busy||!total;pager.querySelector('span').textContent=`第 ${page+1} / ${count} 页 · ${key==='lingyun'?'当前分类 ':''}${total} ${key==='lingyun'?'封邮件':'行'}`;pager.querySelector('[data-step="-1"]').disabled=busy||!total||page<=0;pager.querySelector('[data-step="1"]').disabled=busy||!total||page>=count-1;};
   function paint() {
     paintMailList();
     const state=states[projectForKey(key)],data=state?.report;
@@ -1958,7 +1963,7 @@ function mlCollectOpen() {
       tab.textContent = titles[tab.dataset.key] + (tabData ? `（${tabData[tab.dataset.key]?.record_count??tabData[tab.dataset.key]?.rows?.length??0}）` : "");
     });
     exportArea.hidden=false;exportButton.disabled=busy||!table?.rows?.length;exportButton.textContent=key==='lingyun'?'导出当前面板 Excel（两个 Sheet）':'导出当前面板 Excel';exportButton.title=busy?'请等待归集完成':!table?.rows?.length?'当前面板没有可导出的数据':key==='lingyun'?'导出凌云商务两类全部记录（两个 Sheet），不限当前分类或页码':'导出当前面板的全部记录，不限当前分页'+(state?.warn?'；本次扫描未完成或保留上次结果':'');
-    jump.hidden=key!=='lingyun';jumpInput.disabled=jumpButton.disabled=busy;jumpInput.setCustomValidity('');
+    setPage(currentPage());jump.hidden=true;jumpInput.disabled=jumpButton.disabled=true;jumpInput.setCustomValidity('');
     lingyunTablist.hidden=key!=='lingyun';
     for(const tab of lingyunTabs){const selected=tab.dataset.lingyunFilter===lingyunFilter;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;const count=(states.lingyun?.report?.lingyun?.rows||[]).filter(row=>row.group===tab.dataset.lingyunFilter).length;tab.textContent=(tab.dataset.lingyunFilter==='contains'?'包含 ':'不包含 ')+'amyliang@tencent.com（'+count+'）';}
     grid.setAttribute("aria-labelledby", key==='lingyun'?'ml-lingyun-'+lingyunFilter:`ml-collect-${key}`);
@@ -1968,13 +1973,12 @@ function mlCollectOpen() {
       if(!table?.fields?.length||!table.rows.length){const tr=data?.time_filters?.lingyun?mlTimeRangeText(data.time_filters.lingyun):'';grid.innerHTML='<p class="ml-collect-empty">'+mlEsc(isRunning?'正在扫描凌云商务邮件…':state?.warn?'扫描尚未完整，请查看未完成项，不能据此判断没有匹配记录。':data?(tr?'所选时间范围（'+tr+'）内未收集到标题包含“凌云光技术股份有限公”的邮件。':'未收集到标题包含“凌云光技术股份有限公”的邮件。'):'请选择凌云商务文件夹后执行。标题包含“凌云光技术股份有限公”即纳入，每封邮件一条记录，收件人、全部抄送人、主题和机房地址放在四列中；“送货机房”或“IDC”统一取第一个有效值，不拼接；不读取转发信息。')+'</p>';return;}
       const filtered=table.rows.filter(row=>row.group===lingyunFilter);
       if(!filtered.length){grid.innerHTML='<p class="ml-collect-empty">当前分类没有匹配邮件。</p>';return;}
-      const count=Math.ceil(filtered.length/size);lingyunPages[lingyunFilter]=Math.min(lingyunPages[lingyunFilter],count-1);const page=lingyunPages[lingyunFilter];
+      const page=lingyunPages[lingyunFilter];
       const rows=filtered.slice(page*size,(page+1)*size);
       const body=rows.map(row=>{const c=new Map(row.cells),refs=row.sources||[row.source],title=[...new Set(refs.flatMap(ref=>{const source=data.sources[ref]||{};return [source.folder,source.subject,source.file,source.sheet].filter(Boolean);}))].join(' · ');return '<tr data-lingyun-mail="'+mlEsc(JSON.stringify([row.folder,row.uid]))+'" data-lingyun-category="'+mlEsc(row.group)+'">'+table.fields.map((_,i)=>'<td title="'+mlEsc(title)+'">'+mlEsc(c.get(i))+'</td>').join('')+'</tr>';}).join('');
       grid.innerHTML='<table class="ml-lingyun-table ml-lingyun-mail-table"><thead><tr>'+table.fields.map(label=>'<th scope="col">'+mlEsc(label)+'</th>').join('')+'</tr></thead><tbody>'+body+'</tbody></table>';
       grid.scrollTop=0;grid.scrollLeft=0;
-      jumpInput.max=String(count);jumpInput.value=String(page+1);
-      pager.hidden=false;pager.querySelector('span').textContent=`第 ${page+1} / ${count} 页 · 当前分类 ${filtered.length} 封邮件`;pager.querySelector('[data-step="-1"]').disabled=page===0;pager.querySelector('[data-step="1"]').disabled=page+1>=count;return;
+      paintPager(filtered.length);return;
     }
     if (!table?.fields?.length||!table.rows?.length) {
       const tr=data?.time_filters?.[projectForKey(key)]?mlTimeRangeText(data.time_filters[projectForKey(key)]):'';
@@ -1994,11 +1998,7 @@ function mlCollectOpen() {
       }).join("")}</tbody></table>`;
     grid.scrollTop = 0;
     grid.scrollLeft = 0;
-    const count = Math.max(1, Math.ceil(table.rows.length / size));
-    pager.hidden = count <= 1;
-    pager.querySelector("span").textContent = `第 ${pages[key] + 1} / ${count} 页 · ${table.rows.length} 行`;
-    pager.querySelector('[data-step="-1"]').disabled = pages[key] === 0;
-    pager.querySelector('[data-step="1"]').disabled = pages[key] + 1 >= count;
+    paintPager(table.rows.length);
   }
 
   dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab=key;try{if(busy)throw Error('当前归集正在执行，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',source:titles[tab],cacheKey:mlBaseCacheKey(account,tab),snapshot:()=>mlBaseSnapshot(states[projectForKey(tab)]?.report,tab,titles[tab],demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
@@ -2017,11 +2017,11 @@ function mlCollectOpen() {
     };
   }
   for(const tab of lingyunTabs){tab.onclick=()=>{lingyunFilter=tab.dataset.lingyunFilter;paint();};tab.onkeydown=event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?lingyunTabs[0]:event.key==='End'?lingyunTabs[1]:lingyunTabs[1-lingyunTabs.indexOf(tab)];next.click();next.focus();};}
-  function jumpToPage(){if(key!=='lingyun'||busy)return;const count=Math.ceil((states.lingyun?.report?.lingyun?.rows||[]).filter(row=>row.group===lingyunFilter).length/size),raw=jumpInput.value.trim(),page=Number(raw);if(!/^\d+$/.test(raw)||!Number.isSafeInteger(page)||page<1||page>count){jumpInput.setCustomValidity('请输入1到'+count+'之间的整数页码');jumpInput.reportValidity();return;}jumpInput.setCustomValidity('');lingyunPages[lingyunFilter]=page-1;paint();}
+  function jumpToPage(){if(busy||!currentRows().length)return;const count=pageCount(),raw=jumpInput.value.trim(),page=Number(raw);if(!/^\d+$/.test(raw)||!Number.isSafeInteger(page)||page<1||page>count){jumpInput.setCustomValidity('请输入1到'+count+'之间的整数页码');jumpInput.reportValidity();return;}jumpInput.setCustomValidity('');setPage(page-1);paint();}
   jumpButton.onclick=jumpToPage;jumpInput.oninput=()=>jumpInput.setCustomValidity('');jumpInput.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();jumpToPage();}};
   exportButton.onclick=()=>{if(busy)return;try{const tab=key,state=states[projectForKey(tab)],report=state?.report;if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开数据收集');const retained=!!state.warn&&!report?.issue_count;const name=tab==='lingyun'?mlDownloadLingyunExcel(report,!!demo,retained):mlDownloadPanelExcel(report,tab,!!demo,retained);const rows=report[tab]?.rows?.length||0;status.textContent='已发起下载：'+name+' · '+(tab==='lingyun'?'两个Sheet共 '+rows+' 条':'共 '+rows+' 行')+(state.warn?' · 仅已取得的数据或保留的上次结果，扫描未完整':'')+(tab==='lingyun'&&report.metadata_missing?' · 收件/抄送元数据未完整':'');status.classList.toggle('warn',!!state.warn||(tab==='lingyun'&&!!report.metadata_missing));}catch(e){status.textContent='导出失败：'+e.message;status.classList.add('warn');}};
   pager.querySelectorAll("[data-step]").forEach((button) => {
-    button.onclick = () => {if(key==='lingyun')lingyunPages[lingyunFilter]+=Number(button.dataset.step);else pages[key]+=Number(button.dataset.step);paint();};
+    button.onclick = () => {if(busy||button.disabled||!currentRows().length)return;setPage(currentPage()+Number(button.dataset.step));paint();};
   });
   const changed=event=>{if(busy||!event)return;const project=event.target.dataset.project;const state=states[project]||{};validateTimeRange(project);states[project]={...state,status:projectTitle(project)+'的筛选条件已改变，点击执行后仅更新该任务；已有结果保留。'};syncOptions();paint();};
   for(const input of folderChoices){input.onchange=function(event){changed(event||{target:this});};input.oninput=input.onchange;}
