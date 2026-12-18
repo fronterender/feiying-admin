@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>PDF批注输入保护自测</title><link rel="stylesheet" href="css/pdf.css?v=5.40"><style>body{font:14px system-ui;padding:20px}#pd-doc{position:relative;width:650px}.pd-sheet{position:relative;width:320px;height:300px;background:#fff;border:1px solid #ddd}.pd-cards{left:340px}#summary{font-weight:bold}.pass{color:green}.fail{color:red}</style></head><body>
+<h1>PDF批注输入保护自测</h1><p>仅模拟页面，不写入真实PDF或网络数据。</p><p id="summary">测试中</p><ol id="results"></ol>
+<div class="pd-root"><div id="pd-work"><div id="pd-doc"><div class="pd-sheet" data-page="1"><canvas width="320" height="300"></canvas><div class="textLayer">原始合同正文保持不变</div><div class="pd-hl-layer"></div><svg class="pd-leads"><g></g></svg><div class="pd-cards"></div></div></div></div></div>
+<button id="redraw" onclick="pdDrawAllAnnots()">重绘批注（验证不丢字）</button>
+<script>function escapeHtml(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}</script>
+<script src="js/pdf.js?v=5.58"></script><script>
+(async()=>{
+ const results=[],sheet=document.querySelector('.pd-sheet'),canvas=sheet.querySelector('canvas');canvas.getContext('2d').fillRect(10,10,20,20);const original=canvas.toDataURL();
+ pdCountRefresh=()=>{};pdScheduleSave=()=>{};pdToast=()=>{};
+ Object.assign(PDFV,{cur:{id:'mock'},doc:{numPages:1},kind:'pdf',pages:{1:{sheet,width:320,height:300}},annots:[],fileAnnots:[],fileDrop:[],activeId:'',hideAnnots:false});
+ const check=(ok,text)=>results.push({ok,text});
+ const a={id:'draft-test',page:1,rects:[{x:.1,y:.1,w:.2,h:.1}],text:'原始合同',note:'已有草稿<&>\n第二行',author:'测试',time:'2026/12/18 17:14',draft:true};PDFV.annots.push(a);PDFV.activeId=a.id;pdDrawAllAnnots();
+ let card=sheet.querySelector('.pd-card'),ta=card.querySelector('textarea');
+ check(ta.value===a.note,'初始草稿文字完整填回输入框（含特殊字符和换行）');
+ let redraws=0;const realDraw=pdDrawAllAnnots;pdDrawAllAnnots=()=>{redraws++;realDraw();};
+ ta.value='刚写完的字，选中不应删除';ta.dispatchEvent(new Event('input',{bubbles:true}));ta.focus();ta.setSelectionRange(0,5);ta.click();
+ check(redraws===0&&ta===sheet.querySelector('textarea')&&ta.value===a.note&&ta.selectionEnd===5,'在输入框中点击选中文字不触发卡片重建');
+ card.querySelector('.pd-card-hd').click();check(redraws===0,'点击当前卡片也不会无意义重绘');
+ const focus=ta;pdDrawAllAnnots();check(focus===sheet.querySelector('textarea')&&document.activeElement===focus&&focus.selectionEnd===5,'必要重绘保留原输入节点、焦点和选区');
+ ta.value='中文输入法正在输入';ta.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));pdDrawAllAnnots();ta.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true}));ta.dispatchEvent(new Event('input',{bubbles:true}));check(ta===sheet.querySelector('textarea')&&a.note===ta.value,'中文输入法组合输入期间保留编辑节点');
+ PDFV.activeId='';pdDrawAllAnnots();check(ta===sheet.querySelector('textarea')&&ta.value===a.note,'取消卡片高亮不会清空已输入草稿');
+ PDFV.hideAnnots=true;pdDrawAllAnnots();PDFV.hideAnnots=false;pdDrawAllAnnots();ta=sheet.querySelector('textarea');check(ta.value===a.note,'隐藏再显示批注恢复草稿文字');
+ ta.value='最终批注内容';ta.dispatchEvent(new Event('input',{bubbles:true}));sheet.querySelector('.pd-mini.primary').click();check(!a.draft&&a.note==='最终批注内容'&&!sheet.querySelector('textarea'),'点击确认提交实际输入内容且不发生旧事件重选');
+ check(canvas.toDataURL()===original&&sheet.querySelector('.textLayer').textContent==='原始合同正文保持不变','添加、选中、重绘和提交批注不修改PDF画布与正文');
+ const b={...a,id:'discard-test',note:'取消此草稿',draft:true};PDFV.annots.push(b);PDFV.activeId=b.id;pdDrawAllAnnots();const bc=sheet.querySelector('.pd-card[data-id="discard-test"]');bc.querySelector('.pd-mini:not(.primary)').click();check(!PDFV.annots.includes(b)&&PDFV.activeId!=='discard-test','取消草稿后旧卡片点击不重新激活已删除批注');
+ const c={...a,id:'manual-test',note:'可选中这段文字再点击重绘测试',draft:true};PDFV.annots.push(c);PDFV.activeId=c.id;pdDrawAllAnnots();
+ pdDrawAllAnnots=realDraw;
+ document.getElementById('results').innerHTML=results.map(r=>`<li class="${r.ok?'pass':'fail'}">${r.ok?'通过':'失败'} · ${r.text}</li>`).join('');document.getElementById('summary').textContent=results.filter(r=>r.ok).length+' / '+results.length+' 项通过';
+})().catch(e=>{document.getElementById('summary').textContent='错误：'+e.stack;});
+</script></body></html>

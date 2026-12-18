@@ -1933,8 +1933,18 @@ function pdDrawPageAnnots(n) {
   const hlLayer = sheet.querySelector(".pd-hl-layer");
   const cards = sheet.querySelector(".pd-cards");
   const svgG = sheet.querySelector(".pd-leads g");
+  // Keep draft textarea nodes alive: rebuilding a focused editor destroys its
+  // selection, undo history and IME composition even when the model has the text.
+  const drafts = new Map();
+  for (const card of cards.querySelectorAll('.pd-card')) {
+    const annot = PDFV.annots.find(a => a.id === card.dataset.id && a.draft && a.page === n);
+    const textarea = card.querySelector('textarea');
+    if (annot && textarea && !PDFV.hideAnnots) {
+      annot.note = textarea.value;
+      drafts.set(annot.id, card);
+    } else card.remove();
+  }
   hlLayer.innerHTML = "";
-  cards.innerHTML = "";
   svgG.innerHTML = "";
   if (PDFV.hideAnnots) { svgG.style.display = "none"; return; }
   svgG.style.display = "";
@@ -1948,8 +1958,9 @@ function pdDrawPageAnnots(n) {
   const built = list
     .filter((a) => a.note || a.draft)
     .map((a) => {
-      const el = pdCardEl(a, 0);
-      cards.appendChild(el);
+      const el = drafts.get(a.id) || pdCardEl(a, 0);
+      el.classList.toggle('active', PDFV.activeId === a.id);
+      if (el.parentNode !== cards) cards.appendChild(el);
       return { a, el };
     });
   const yOf = {};
@@ -2032,17 +2043,23 @@ function pdCardEl(a, y) {
     </div>
     <div class="pd-card-body" ${a.draft ? 'style="display:none"' : ""}>${escapeHtml(a.note || "")}</div>
     ${a.draft ? `<textarea placeholder="写批注…" oninput="pdDraftInput('${a.id}',this.value)"
-        onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter'){pdCommit('${a.id}')}"></textarea>
+        onkeydown="if(!event.isComposing&&(event.metaKey||event.ctrlKey)&&event.key==='Enter'){event.preventDefault();event.stopPropagation();pdCommit('${a.id}')}" >${escapeHtml(a.note || '')}</textarea>
       <div class="pd-card-ft">
         <button class="pd-mini" onclick="pdDiscard('${a.id}')">取消</button>
         <button class="pd-mini primary" onclick="pdCommit('${a.id}')">批注</button>
       </div>` : ""}
     ${a.text ? `<div class="pd-card-quote">${escapeHtml(a.text)}</div>` : ""}`;
-  el.onclick = () => { PDFV.activeId = a.id; pdDrawAllAnnots(); };
+  el.onclick = (event) => {
+    const target = event.target;
+    if (target?.closest?.('textarea,input,button,select,[contenteditable="true"]')) return;
+    if (PDFV.activeId === a.id) return;
+    PDFV.activeId = a.id;
+    pdDrawAllAnnots();
+  };
   if (a.draft) {
     setTimeout(() => {
       const ta = el.querySelector("textarea");
-      if (ta) ta.focus();
+      if (ta && el.isConnected && PDFV.activeId === a.id && !document.activeElement?.matches?.('input,textarea,[contenteditable="true"]')) ta.focus();
     }, 30);
   }
   return el;

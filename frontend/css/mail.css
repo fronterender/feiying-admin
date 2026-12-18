@@ -896,8 +896,8 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect {
   width: min(1120px, calc(100vw - 28px));
   max-width: none;
-  max-height: 90vh;
-  height: min(730px, 90vh);
+  max-height: 94vh;
+  height: 94vh;
   padding: 0;
   color: var(--text);
   background: #fff;
@@ -906,7 +906,7 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
   box-shadow: 0 18px 48px rgba(15, 23, 42, .22);
 }
 .ml-collect::backdrop { background: rgba(15, 23, 42, .32); }
-.ml-collect-form { height: 100%; padding: 16px; box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; }
+.ml-collect-form { height: 100%; min-height: 0; overflow: auto; padding: 16px; box-sizing: border-box; display: flex; flex-direction: column; gap: 10px; }
 .ml-collect-head, .ml-collect-controls, .ml-collect-pager { display: flex; align-items: center; gap: 10px; flex: none; }
 .ml-collect-head { justify-content: space-between; }
 .ml-collect-head h2 { margin: 0; font-size: 17px; }
@@ -949,7 +949,7 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect-tabs [aria-selected="true"] { background: var(--primary-weak); color: var(--primary); border-color: var(--primary); }
 .ml-lingyun-tabs[hidden] { display:none; }
 .ml-lingyun-tabs { border-bottom:1px solid var(--line); padding-bottom:8px; }
-.ml-collect-grid { flex: 1; min-height: 80px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+.ml-collect-grid { flex: 1 0 min(320px, 44vh); min-height: min(320px, 44vh); overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
 .ml-collect-grid table { border-collapse: separate; border-spacing: 0; width: max-content; min-width: 100%; text-align: left; font-size: 12px; }
 .ml-collect-grid :is(th, td) { min-width: 104px; max-width: 280px; padding: 8px 10px; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; vertical-align: top; }
 .ml-collect-grid th { position: sticky; top: 0; z-index: 1; background: #f6f8fc; }
@@ -1039,8 +1039,13 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 
 
 /* 数据收集执行详情 / LOG */
-.ml-collect-live{margin:8px 0 10px;border:1px solid #e3e7ee;border-radius:10px;background:#fbfcfe;overflow:hidden}
-.ml-collect-live-head{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid #e8ebf2;background:#f5f7fb}
+.ml-collect-live{flex:none;margin:0;border:1px solid #e3e7ee;border-radius:10px;background:#fbfcfe;overflow:hidden}
+.ml-collect-live[hidden]{display:none}
+.ml-collect-live-head{display:flex;align-items:center;gap:10px;padding:8px 12px;background:#f5f7fb;cursor:pointer;list-style:none}
+.ml-collect-live-head::-webkit-details-marker{display:none}
+.ml-collect-live-head::before{content:'▸';color:var(--sub)}
+.ml-collect-live[open]>.ml-collect-live-head{border-bottom:1px solid #e8ebf2}
+.ml-collect-live[open]>.ml-collect-live-head::before{content:'▾'}
 .ml-collect-live-head strong{font-size:13px;color:#1f2329}
 .ml-collect-live-head span{flex:1;font-size:12px;color:#86909c}
 .ml-copy-log{padding:4px 10px;font-size:12px}

@@ -1843,10 +1843,6 @@ function mlCollectOpen() {
         <button class="ml-btn" type="button" role="tab" id="ml-lingyun-other" data-lingyun-filter="other" aria-selected="false" aria-controls="ml-collect-grid" tabindex="-1">不包含 amyliang@tencent.com（0）</button>
       </div>
       <div class="ml-lingyun-export"><button class="ml-btn" type="button" data-lingyun-export disabled>导出当前面板 Excel</button></div>
-      <section class="ml-collect-live" data-collect-live hidden aria-label="执行详情">
-        <div class="ml-collect-live-head"><strong>执行详情</strong><span data-live-count></span><button class="ml-btn ml-copy-log" type="button" data-copy-log disabled>复制 LOG</button></div>
-        <ol class="ml-collect-live-list" data-live-list></ol>
-      </section>
       <div class="ml-collect-grid" id="ml-collect-grid" role="tabpanel" aria-labelledby="ml-collect-sn" tabindex="0"></div>
       <div class="ml-collect-pager" hidden>
         <button type="button" class="ml-btn" data-step="-1">上一页</button>
@@ -1857,6 +1853,10 @@ function mlCollectOpen() {
       <details class="ml-collect-attachments" hidden><summary></summary><ul></ul></details>
       <details class="ml-collect-issues" hidden><summary></summary><ul></ul></details>
       <details class="ml-collect-mails" hidden aria-label="符合条件表格对应邮件"><summary><strong>符合条件表格对应的邮件</strong><span data-mail-total></span></summary><p data-mail-note></p><div class="ml-collect-mail-list"></div><button type="button" class="ml-btn" data-mail-more hidden>加载更多邮件</button></details>
+      <details class="ml-collect-live" data-collect-live hidden aria-label="执行详情">
+        <summary class="ml-collect-live-head"><strong>执行详情</strong><span data-live-count></span><button class="ml-btn ml-copy-log" type="button" data-copy-log disabled>复制 LOG</button></summary>
+        <ol class="ml-collect-live-list" data-live-list></ol>
+      </details>
     </form>`;
   root.append(dialog);
   const runButtons=[...dialog.querySelectorAll('[data-project-run]')];
@@ -1881,11 +1881,12 @@ function mlCollectOpen() {
     liveList.scrollTop=liveList.scrollHeight;liveCount.textContent='共 '+liveLogs.length+' 条';copyLogButton.disabled=false;
   };
   const beginLiveRun=(target,chosen,range)=>{
-    liveLogging=true;liveLogs=[];liveLastProgress='';liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButton.disabled=true;livePanel.hidden=false;
+    liveLogging=true;liveLogs=[];liveLastProgress='';liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButton.disabled=true;livePanel.hidden=false;livePanel.open=false;
     liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；账号=${account||ML.active||'演示'}；缓存方式=逐邮件KEY自动复用；页面=${location.href}`;
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
-  copyLogButton.onclick=async()=>{
+  copyLogButton.onclick=async(event)=>{
+    event?.preventDefault();event?.stopPropagation();
     const text=['=== 邮件数据收集执行日志 ===','任务：'+liveMeta,'当前状态：'+(states[runningProject]?.status||''),'--- 日志 ---',...liveLogs.map(r=>new Date(r.at).toLocaleString('zh-CN',{hour12:false})+' '+r.message)].join('\n');
     let copied=false;try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);copied=true;}}catch(e){}
     if(!copied){try{const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.left='-9999px';dialog.append(ta);ta.select();copied=document.execCommand('copy');ta.remove();}catch(e){}}

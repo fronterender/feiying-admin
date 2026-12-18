@@ -242,7 +242,7 @@
       let parsed;try{parsed=validatedAiAnnotations(data);}catch(e){reply({success:false,error:{code:e.code||'INVALID_MESSAGE',message:e.message}});return;}
       const key=event.origin+'\n'+data.requestId,old=entries.get(key),fingerprint=JSON.stringify([data.type,parsed]);
       if(old){if(old.source!==event.source||old.fingerprint!==fingerprint){reply({success:false,error:{code:'REQUEST_ID_CONFLICT',message:'requestId已用于不同消息'}});return;}old.promise.then(reply);return;}
-      if(entries.size>=500){reply({success:false,error:{code:'REQUEST_LIMIT',message:'本页已处理500次消息，请核对后重新打开页面'}});return;}
+      if(entries.size>=500||(!aiTimes.has(key)&&aiTimes.size>=500)){reply({success:false,error:{code:'REQUEST_LIMIT',message:'本页已处理500次消息，请核对后重新打开页面'}});return;}
       // Freeze the loaded/loading document on receipt: queued AI messages cannot
       // silently attach to a document the user switches to while waiting.
       const receipt={id:PDFV.cur?.id||null,seq:PDFV.openSeq,doc:PDFV.doc||null,version:PDFV.ver||1,hadDocument:!!(PDFV.cur||PDFV.remoteLoading)};
