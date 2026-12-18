@@ -36,4 +36,5 @@ assert.ok(annotationGroup.indexOf('id="pd-t-annot"')<annotationGroup.indexOf('id
 assert.ok(annotationGroup.indexOf('id="pd-t-hide"')<annotationGroup.indexOf('id="pd-t-side"'));
 assert.ok(annotationGroup.indexOf('id="pd-t-side"')<annotationGroup.indexOf('id="pd-t-cm"'));
 assert.ok(annotationGroup.includes('role="group"'));n++;
+assert.ok(!pdfSource.includes('id="pd-name"'));assert.ok(!pdfSource.includes('id="pd-fname"'));n++;
 console.log(`${n} / ${n} PDF external version UI checks passed; no real files or network writes`);

@@ -9,14 +9,13 @@ function dsMessage(text,error=false){const el=dsEl('ds-status');if(el){el.textCo
 function driveSyncRender(){
   // Reopening the tools panel must not cancel an active transfer.
   const root=dsEl('tool-panel-drive');if(!root)return;
-  root.innerHTML=`<div class="log-card tools-card"><h3>本地文件夹同步到云盘</h3><p class="ds-tip">选择凭证、本地文件夹，填写目标云盘文件夹地址后点击执行。保留所选文件夹名称及子目录；不删除云端已有内容。</p><div class="tools-grid">
-    <label class="tool-field"><span>自建应用凭证</span><select id="ds-credential" onchange="dsCredentialChanged()"><option value="">正在读取凭证…</option></select></label>
-    <div class="tool-field tool-field-wide"><span>本地文件夹</span><div class="tools-acts"><button type="button" class="btn btn-light" onclick="dsPickFolder()">选择本地文件夹</button><span id="ds-local-name">尚未选择文件夹</span><button type="button" class="btn btn-light" onclick="dsClearSelection()">清空选择</button></div></div>
-    <label class="tool-field tool-field-wide"><span>云盘文件夹地址</span><input id="ds-folder" placeholder="https://xxx.feishu.cn/drive/folder/…" oninput="dsTargetChanged()"></label>
-  </div><p class="ds-tip">所选应用需有目标目录的编辑权限，以及文件清单、上传文件和创建目录权限。仅访问指定云盘目录；同名文件变化时提示确认，不自动删除重建。</p>
-    <input id="ds-file-input" type="file" multiple hidden onchange="dsInputFiles(this)"><input id="ds-folder-input" type="file" multiple webkitdirectory hidden onchange="dsInputFolder(this)">
-    <p class="ds-tip" id="ds-selection-tip">选择只读取本地清单，点击执行后才上传文件内容。</p><div id="ds-selection" class="ds-manifest"></div>
-    <div class="ds-execute"><button type="button" class="btn btn-primary" id="ds-start" disabled onclick="dsExecute()">执行</button><button type="button" class="btn btn-light" id="ds-stop" disabled onclick="dsStop()">停止后续上传</button></div>
+  root.innerHTML=`<div class="log-card tools-card"><h3>本地文件同步云盘</h3><div class="tools-grid">
+    <label class="tool-field tool-field-wide"><span>自建应用凭证</span><select id="ds-credential" onchange="dsCredentialChanged()"><option value="">正在读取凭证…</option></select></label>
+    <label class="tool-field tool-field-wide"><span>云盘文件夹链接</span><input id="ds-folder" placeholder="https://xxx.feishu.cn/drive/folder/…" oninput="dsTargetChanged()"></label>
+    <div class="tool-field tool-field-wide"><span>本地文件夹</span><div class="tools-acts"><button type="button" class="btn btn-light" id="ds-pick-folder" onclick="dsPickFolder()" title="选择本地文件夹"><span id="ds-local-name">选择本地文件夹</span></button></div></div>
+  </div>
+    <input id="ds-folder-input" type="file" multiple webkitdirectory hidden onchange="dsInputFolder(this)">
+    <div class="ds-execute"><button type="button" class="btn btn-primary" id="ds-start" disabled onclick="dsExecute()">开启同步</button></div>
     <div id="ds-status" role="status" aria-live="polite"></div><div id="ds-plan" class="ds-manifest"></div></div>`;
   dsCredentials();dsPaint();
 }
@@ -33,7 +32,7 @@ async function dsCredentials(){
 }
 async function dsCredentialChanged(){if(DRIVE_SYNC.busy)return;DRIVE_SYNC.demo=false;DRIVE_SYNC.credential=dsEl('ds-credential').value;
   let root='';try{root=localStorage.getItem('drive-sync-root:'+DRIVE_SYNC.credential)||'';}catch{}
-  dsEl('ds-folder').value=root;DRIVE_SYNC.folder=root;dsInvalidate();dsMessage('选择本地文件夹并填写云盘文件夹地址后，点击执行。');
+  dsEl('ds-folder').value=root;DRIVE_SYNC.folder=root;dsInvalidate();dsMessage('选择本地文件夹并填写云盘文件夹链接后，点击开启同步。');
 }
 function dsTargetChanged(){if(DRIVE_SYNC.busy)return;DRIVE_SYNC.demo=false;DRIVE_SYNC.folder=dsToken(dsEl('ds-folder').value);dsInvalidate();}
 function dsChildChanged(){if(DRIVE_SYNC.busy)return;DRIVE_SYNC.folder=dsEl('ds-child').value||dsToken(dsEl('ds-folder').value);dsInvalidate();}
@@ -65,8 +64,10 @@ function dsClearSelection(){if(DRIVE_SYNC.busy)return;dsSetEntries([],new Map(),
 function dsPaint(){
   const entries=DRIVE_SYNC.entries,select=dsEl('ds-selection');if(select)select.innerHTML=entries.length?`<p>${entries.filter(e=>e.kind==='file').length} 个文件 · ${entries.filter(e=>e.kind==='folder').length} 个目录</p>`+entries.map(e=>`<div class="ds-row"><span>${e.kind==='folder'?'目录':'文件'} · ${escapeHtml(e.path)}</span><span>${e.kind==='file'?e.size+' 字节':''}</span></div>`).join(''):'<p class="ds-tip">尚未选择本地内容</p>';
   const plan=dsEl('ds-plan');if(plan)plan.innerHTML=(DRIVE_SYNC.plan?.items||DRIVE_SYNC.lastPlan?.items||[]).map(e=>`<div class="ds-row"><span>${escapeHtml(e.path)}</span><span>${escapeHtml(DRIVE_SYNC.statuses.get(e.path)||DS_ACTIONS[e.action]||e.action)}</span></div>`).join('');
-  const localName=dsEl('ds-local-name');if(localName)localName.textContent=[...new Set(entries.map(e=>e.path.split('/')[0]))].join('、')||'尚未选择文件夹';
-  const start=dsEl('ds-start');if(start){start.disabled=DRIVE_SYNC.busy||!entries.length||DRIVE_SYNC.demo||!dsEl('ds-credential')?.value||!dsToken(dsEl('ds-folder')?.value);start.textContent=DRIVE_SYNC.busy?'执行中…':'执行';}
+  const folderName=[...new Set(entries.map(e=>e.path.split('/')[0]))].join('、');
+  const localName=dsEl('ds-local-name');if(localName)localName.textContent=folderName||'选择本地文件夹';
+  const pickFolder=dsEl('ds-pick-folder');if(pickFolder)pickFolder.title=folderName?'已选择：'+folderName+'（点击重新选择）':'选择本地文件夹';
+  const start=dsEl('ds-start');if(start){start.disabled=DRIVE_SYNC.busy||!entries.length||DRIVE_SYNC.demo||!dsEl('ds-credential')?.value||!dsToken(dsEl('ds-folder')?.value);start.textContent=DRIVE_SYNC.busy?'同步中…':'开启同步';}
   const preview=dsEl('ds-preview');if(preview)preview.disabled=DRIVE_SYNC.busy||!entries.length;
   const stop=dsEl('ds-stop');if(stop)stop.disabled=!DRIVE_SYNC.busy;
   for(const el of document.querySelectorAll('#tool-panel-drive input,#tool-panel-drive select,#tool-panel-drive .tools-acts button'))el.disabled=DRIVE_SYNC.busy;

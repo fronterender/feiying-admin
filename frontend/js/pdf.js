@@ -72,8 +72,6 @@ function renderPdf() {
         <div class="pd-vermenu-hd">历史版本</div>
         <div id="pd-vermenu-list"></div>
       </div>
-      <span class="pd-name" id="pd-name">未打开文件</span>
-      <span class="pd-fname" id="pd-fname"></span>
       <div class="pd-gap"></div>
       <div class="pd-pager">
         <button class="pd-tool" onclick="pdGoto(PDFV.pageNo-1)" title="上一页">‹</button>
