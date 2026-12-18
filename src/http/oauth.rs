@@ -150,7 +150,7 @@ fn new_state() -> String {
 }
 
 fn authorize_url(app_id: &str, state: &str, body: &Value) -> Result<String, String> {
-    let allowed=["offline_access","search:docs:read","drive:drive.metadata:readonly","drive:drive:readonly","wiki:wiki:readonly","bitable:app","bitable:app:readonly","base:app:create","base:record:create","base:field:create","base:field:read","base:table:read"];
+    let allowed=["offline_access","drive:drive","space:folder:create","search:docs:read","drive:drive.metadata:readonly","drive:drive:readonly","wiki:wiki:readonly","bitable:app","bitable:app:readonly","base:app:create","base:record:create","base:field:create","base:field:read","base:table:read"];
     let mut scopes=vec!["offline_access".to_string()];
     if let Some(items)=body.get("scopes") {
         let items=items.as_array().ok_or("授权scope必须为字符串数组")?;
@@ -693,6 +693,10 @@ mod renewal_tests {
         let parsed=reqwest::Url::parse(&url).unwrap();let q:HashMap<_,_>=parsed.query_pairs().into_owned().collect();
         assert_eq!(q["response_type"],"code");assert_eq!(q["scope"],"offline_access bitable:app");assert_eq!(q["state"],"fixture-state");assert_eq!(q["redirect_uri"],redirect_uri());
         assert!(authorize_url("fixture","state",&json!({"scopes":[123]})).is_err());assert!(authorize_url("fixture","state",&json!({"scopes":["unknown"]})).is_err());
+    }
+    #[test] fn authorize_url_supports_drive_write_scope(){
+        let url=authorize_url("fixture-app","fixture-state",&json!({"scopes":["offline_access","drive:drive","space:folder:create"]})).unwrap();
+        let u=reqwest::Url::parse(&url).unwrap();let q:HashMap<_,_>=u.query_pairs().into_owned().collect();assert_eq!(q["scope"],"offline_access drive:drive space:folder:create");
     }
     fn tokens()->Tokens{Tokens{access:"fixture-new".into(),refresh:"fixture-rotated".into(),expires_in:7200,refresh_expires_in:86400}}
     fn remove(key:&str){sessions().lock().unwrap().remove(key);}

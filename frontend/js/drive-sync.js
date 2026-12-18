@@ -1,5 +1,5 @@
 /* File-level local -> Drive synchronization. Browser grants local access; secrets stay on server. */
-const DRIVE_SYNC={configLoaded:false,loading:false,handle:null,localName:'',credentials:[],entries:[],files:new Map(),plan:null,lastPlan:null,busy:false,stop:false,seq:0,credential:'',folder:'',folders:[],statuses:new Map(),demo:false};
+const DRIVE_SYNC={authorizing:false,needsConsent:false,configLoaded:false,loading:false,handle:null,localName:'',credentials:[],entries:[],files:new Map(),plan:null,lastPlan:null,busy:false,stop:false,seq:0,credential:'',folder:'',folders:[],statuses:new Map(),demo:false};
 const DS_CONFIG='platform.drive-sync.config.v1';
 let dsHandleDb=null;
 function dsConfig(){try{const c=JSON.parse(localStorage.getItem(DS_CONFIG)||'{}');return c&&typeof c==='object'&&!Array.isArray(c)?c:{}}catch{return {}}}
@@ -55,7 +55,7 @@ function driveSyncRender(){
   </div>
     <input id="ds-folder-input" type="file" multiple webkitdirectory hidden onchange="dsInputFolder(this)">
     <div class="ds-execute"><button type="button" class="btn btn-primary" id="ds-start" disabled onclick="dsExecute()">立即同步</button></div>
-    <div id="ds-status" role="status" aria-live="polite"></div><div id="ds-plan" class="ds-manifest"></div></div>`;
+    <div id="ds-status" role="status" aria-live="polite"></div><div id="ds-consent" hidden><p class="ds-tip">需要补充用户授权。请先在飞书开放平台为此应用开通并发布“drive:drive”（云盘读写）及“offline_access”，再点击补充授权。只读权限不能创建文件夹或上传文件；已有有效授权不会被自动撤销。</p><button type="button" class="btn btn-light" id="ds-consent-button" onclick="dsAuthorizeMissing()">补充云盘用户授权</button></div><div id="ds-plan" class="ds-manifest"></div></div>`;
   DRIVE_SYNC.loading=true;dsPaint();
   return dsRestoreConfig().then(()=>dsCredentials()).finally(()=>{DRIVE_SYNC.loading=false;dsPaint();});
 }
@@ -71,7 +71,7 @@ async function dsCredentials(){
     if(!items.length)dsMessage('暂无已保存密钥的自建应用凭证，请先到凭证管理添加。');
   }catch(e){select.innerHTML='<option value="">凭证读取失败</option>';dsMessage(e.message,true);}
 }
-async function dsCredentialChanged(){if(DRIVE_SYNC.busy)return;DRIVE_SYNC.demo=false;DRIVE_SYNC.credential=dsEl('ds-credential').value;
+async function dsCredentialChanged(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing)return;DRIVE_SYNC.needsConsent=false;DRIVE_SYNC.demo=false;DRIVE_SYNC.credential=dsEl('ds-credential').value;
   let root=dsConfig().targets?.[DRIVE_SYNC.credential]||'';try{root=root||localStorage.getItem('drive-sync-root:'+DRIVE_SYNC.credential)||'';}catch{}
   dsEl('ds-folder').value=root;DRIVE_SYNC.folder=root;dsInvalidate();dsSaveConfig();dsMessage('已记住所选凭证；选择本地文件夹和云盘链接后可立即同步。');
 }
@@ -108,10 +108,12 @@ function dsPaint(){
   const folderName=[...new Set(entries.map(e=>e.path.split('/')[0]))].join('、')||DRIVE_SYNC.handle?.name||DRIVE_SYNC.localName;
   const localName=dsEl('ds-local-name');if(localName)localName.textContent=folderName||'选择本地文件夹';
   const pickFolder=dsEl('ds-pick-folder');if(pickFolder)pickFolder.title=folderName?'已选择：'+folderName+'（点击重新选择）':'选择本地文件夹';
-  const start=dsEl('ds-start');if(start){start.disabled=DRIVE_SYNC.loading||DRIVE_SYNC.busy||(!entries.length&&!DRIVE_SYNC.handle&&!DRIVE_SYNC.localName)||DRIVE_SYNC.demo||!dsEl('ds-credential')?.value||!dsToken(dsEl('ds-folder')?.value);start.textContent=DRIVE_SYNC.busy?'同步中…':'立即同步';}
+  const consent=dsEl('ds-consent');if(consent)consent.hidden=!DRIVE_SYNC.needsConsent;
+  const consentButton=dsEl('ds-consent-button');if(consentButton){consentButton.disabled=DRIVE_SYNC.busy||DRIVE_SYNC.authorizing;consentButton.textContent=DRIVE_SYNC.authorizing?'等待用户授权…':'补充云盘用户授权';}
+  const start=dsEl('ds-start');if(start){start.disabled=DRIVE_SYNC.authorizing||DRIVE_SYNC.loading||DRIVE_SYNC.busy||(!entries.length&&!DRIVE_SYNC.handle&&!DRIVE_SYNC.localName)||DRIVE_SYNC.demo||!dsEl('ds-credential')?.value||!dsToken(dsEl('ds-folder')?.value);start.textContent=DRIVE_SYNC.busy?'同步中…':'立即同步';}
   const preview=dsEl('ds-preview');if(preview)preview.disabled=DRIVE_SYNC.busy||!entries.length;
   const stop=dsEl('ds-stop');if(stop)stop.disabled=!DRIVE_SYNC.busy;
-  for(const el of document.querySelectorAll('#tool-panel-drive input,#tool-panel-drive select,#tool-panel-drive .tools-acts button'))el.disabled=DRIVE_SYNC.busy||DRIVE_SYNC.loading;
+  for(const el of document.querySelectorAll('#tool-panel-drive input,#tool-panel-drive select,#tool-panel-drive .tools-acts button'))el.disabled=DRIVE_SYNC.authorizing||DRIVE_SYNC.busy||DRIVE_SYNC.loading;
 }
 async function dsPreview(){if(DRIVE_SYNC.busy)return;
   if(DRIVE_SYNC.demo)return dsMessage('当前为离线模拟计划，不会上传；请重新选择本地文件以执行真实同步。');
@@ -120,6 +122,40 @@ async function dsPreview(){if(DRIVE_SYNC.busy)return;
   DRIVE_SYNC.credential=credential;DRIVE_SYNC.folder=folder;dsInvalidate();const seq=DRIVE_SYNC.seq;dsMessage('正在核对云端同路径文件并生成计划（不会上传）…');
   try{const plan=await dsApi('preview',{credential,folder,entries:DRIVE_SYNC.entries});if(seq!==DRIVE_SYNC.seq)return;DRIVE_SYNC.plan=plan;dsPaint();dsMessage(plan.items.some(e=>e.action==='conflict')?'存在同名或类型冲突，请处理后重新预览，当前不可执行。':'预览完成。未变化判断使用已同步的大小/修改时间；可开始同步，不删除云端其他文件。');}
   catch(e){if(seq===DRIVE_SYNC.seq)dsMessage(e.message,true);}
+}
+function dsNeedsAuthorization(message){return /99991679|尚未设置用户授权/.test(String(message||''));}
+function dsRememberAuth(credential,data,state){
+  if(typeof credAuth!=='undefined')credAuth.set(credential,{name:data.name||'',state:state||data.state,autoRefresh:!!data.auto_refresh,expiresAt:Date.now()+(data.expires_in||0)*1000,uat:''});
+  if(typeof credNotifyChanged==='function')credNotifyChanged();
+}
+async function dsWaitAuthorization(state,popup,credential,seq){
+  const start=Date.now();
+  while(Date.now()-start<180000){
+    if(seq!==DRIVE_SYNC.seq||dsEl('ds-credential')?.value!==credential)throw Error('凭证已切换，已停止等待，未改变当前凭证授权');
+    const r=await apiGet('/api/auth/oauth/result?state='+encodeURIComponent(state),{cache:'no-store'});
+    if(!r?.success)throw Error(r?.message||'无法读取补充授权结果');
+    if(r.data?.status==='ok')return r.data;
+    if(r.data?.status==='none'||popup.closed)throw Error('用户授权未完成，未开始同步');
+    await new Promise(resolve=>setTimeout(resolve,1500));
+  }
+  throw Error('补充授权等待超时，请查看授权窗口；未开始同步');
+}
+async function dsAuthorizeMissing(){
+  if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||!DRIVE_SYNC.needsConsent)return;
+  const credential=dsEl('ds-credential')?.value,selected=DRIVE_SYNC.credentials.find(c=>c.id===credential);if(!selected?.appId)return dsMessage('请先选择自建应用凭证',true);
+  const popup=window.open('about:blank','_blank','width=560,height=720');if(!popup)return dsMessage('授权窗口被浏览器拦截，请允许弹出窗口后再试',true);
+  DRIVE_SYNC.authorizing=true;dsPaint();let state='';const seq=DRIVE_SYNC.seq;
+  try{
+    const r=await apiPost('/api/auth/oauth/start',{app_id:selected.appId,cred_id:credential,scopes:['offline_access','drive:drive']});
+    if(!r?.success)throw Error(r?.message||'无法发起补充授权');
+    state=r.data?.state;const url=new URL(r.data?.url);
+    if(!state||url.protocol!=='https:'||!['accounts.feishu.cn','accounts.larksuite.com'].includes(url.hostname)||url.pathname!=='/open-apis/authen/v1/authorize')throw Error('授权地址或请求不合法');
+    if(seq!==DRIVE_SYNC.seq||dsEl('ds-credential')?.value!==credential)throw Error('凭证已切换，未打开授权');
+    popup.location.href=url.href;dsMessage('请在授权窗口确认云盘读写权限；如提示权限未开通，请先到开放平台开通并发布。');
+    const data=await dsWaitAuthorization(state,popup,credential,seq);dsRememberAuth(credential,data,state);
+    DRIVE_SYNC.needsConsent=false;dsMessage('用户：'+(data.name||'已授权')+' · 补充授权已保存至凭证管理，后续自动复用。请点击立即同步，不会自动重复上一笔上传。');
+  }catch(e){if(state){try{await apiPost('/api/auth/oauth/cancel',{state});}catch{}}dsMessage(e.message,true);}
+  finally{try{popup.close();}catch{}DRIVE_SYNC.authorizing=false;dsPaint();}
 }
 async function dsCheckBackend(){
   let r;try{r=await apiGet('/api/tools/drive-sync/capabilities',{cache:'no-store'});}catch{}
@@ -133,11 +169,10 @@ async function dsUserAuth(credential){
   const data=response.data;
   if(data?.status!=='ok'||!data.state)throw Error('所选凭证尚未设置用户授权，请在凭证管理中完成用户授权后同步；不会使用应用身份');
   if(data.app_id&&data.app_id!==selected.appId)throw Error('用户授权与所选凭证不匹配，未开始同步');
-  if(typeof credAuth!=='undefined')credAuth.set(credential,{name:data.name||'',state:data.state,autoRefresh:!!data.auto_refresh,expiresAt:Date.now()+(data.expires_in||0)*1000,uat:''});
-  if(typeof credNotifyChanged==='function')credNotifyChanged();
+  dsRememberAuth(credential,data,data.state);
   return {state:data.state,name:data.name||'已授权用户'};
 }
-async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.demo)return;
+async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYNC.demo)return;
   const credential=dsEl('ds-credential')?.value,folder=dsToken(dsEl('ds-folder')?.value);
   if(!credential||!folder||(!DRIVE_SYNC.entries.length&&!DRIVE_SYNC.handle&&!DRIVE_SYNC.localName))return dsMessage('请选择凭证、本地文件夹，并填写有效云盘文件夹地址。',true);
   dsSaveConfig();
@@ -174,7 +209,7 @@ async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.demo)return;
       }if(DRIVE_SYNC.stop)break;const r=await operation(entry.path,'finish');DRIVE_SYNC.statuses.set(entry.path,DS_ACTIONS[r.action]||r.action);
     }done++;dsPaint();}
     dsMessage(DRIVE_SYNC.stop?'已停止后续上传；已完成项保留，未完成项请重新预览。':'同步完成，处理 '+done+' 项；未删除云端其他内容。');
-  }catch(e){if(currentPath)DRIVE_SYNC.statuses.set(currentPath,'失败 / 结果待核对：'+e.message);dsMessage('同步停止：'+e.message+'。已完成项保留，请核对云端清单后重新预览。',true);}
+  }catch(e){DRIVE_SYNC.needsConsent=dsNeedsAuthorization(e.message);if(currentPath)DRIVE_SYNC.statuses.set(currentPath,'失败 / 结果待核对：'+e.message);dsMessage('同步停止：'+e.message+(DRIVE_SYNC.needsConsent?'。请先开通并发布云盘读写权限，点击下方补充用户授权后重新同步。':'。已完成项保留，请核对云端清单后重新同步。'),true);}
   finally{DRIVE_SYNC.busy=false;DRIVE_SYNC.plan=null;dsPaint();}
 }
 function dsStop(){DRIVE_SYNC.stop=true;dsMessage('正在等待当前请求完成，将停止后续上传；不回滚已完成内容。');}
