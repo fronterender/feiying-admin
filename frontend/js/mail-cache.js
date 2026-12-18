@@ -797,6 +797,25 @@
   function onLog(fn) { if (typeof fn !== 'function') return () => {}; logListeners.add(fn); return () => logListeners.delete(fn); }
   function clearLogs(account) { logs.delete(String(account || '')); }
 
+  async function clearProject(account,project){
+    const field={shipping_sn:'shipping',lingyun:'business',logistics:'generic'}[project];
+    if(!account||!field)throw Error('清空缓存的账号或项目无效');
+    if(runtime()?.active!==account)throw Error('邮箱账号已变化，未清理缓存');
+    if(parsedLocks.size)throw Error('有邮件正在解析或写入缓存，请执行完成后再清理');
+    const db=await withTimeout(()=>openDb(),15000,'打开解析缓存');
+    const count=await new Promise((resolve,reject)=>{
+      const tx=db.transaction(STORE_PARSED,'readwrite'),store=tx.objectStore(STORE_PARSED),request=store.openCursor();let count=0,settled=false;
+      const done=(fn,value)=>{if(settled)return;settled=true;clearTimeout(timer);fn(value);};
+      const timer=setTimeout(()=>{try{tx.abort();}catch{}done(reject,Error('清空解析缓存超时，未确认完成'));},15000);
+      request.onsuccess=()=>{const cursor=request.result;if(!cursor)return;let key;try{key=JSON.parse(cursor.key);}catch{cursor.continue();return;}
+        if(Array.isArray(key)&&key[1]===account&&cursor.value&&Object.prototype.hasOwnProperty.call(cursor.value,field)){
+          const value={...cursor.value};delete value[field];count++;
+          if(['generic','shipping','business'].some(k=>Object.prototype.hasOwnProperty.call(value,k)))cursor.update(value);else cursor.delete();
+        }cursor.continue();
+      };
+      request.onerror=()=>done(reject,request.error||Error('无法遍历解析缓存'));tx.oncomplete=()=>done(resolve,count);tx.onerror=tx.onabort=()=>done(reject,tx.error||Error('清空解析缓存未完成'));
+    });emitLog(account,'已清空项目解析缓存 · '+project+' · '+count+' 条',{kind:'cache-clear',status:'done'});return {count};
+  }
   async function deleteAccount(account) {
     if (!account) return;
     const db = await diagnostic(account,'打开本地解析缓存',{kind:'cache-open'},()=>withTimeout(()=>openDb(),15000,'打开本地解析缓存'));
@@ -815,7 +834,7 @@
   scope.MLMailCache = {
     DB, VERSION, buildFolderTree, folderScope, normalizeSentAt, mailFingerprint,
     syncInBackground, ensureSynced, syncNow: syncInBackground, scopesFor,
-    collectSubtree, collectShipping,shippingKey,collectLingyun, deleteAccount, readMeta,
+    collectSubtree, collectShipping,shippingKey,collectLingyun, clearProject,deleteAccount, readMeta,
     syncKeyListInBackground, mailKeyOf, validParsedBundle,
     getKeyList: async account => await dbGet(await openDb(), STORE_KEYLISTS, accountKey(account)),
     getParsedMail: async (account, key) => await dbGet(await openDb(), STORE_PARSED, parsedKey(account, key)),

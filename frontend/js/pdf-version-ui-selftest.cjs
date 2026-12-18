@@ -27,7 +27,7 @@ vm.runInContext("pdSetExternalVersions([],undefined);Object.assign(PDFV,{cur:{id
 assert.ok(elements['pd-ver'].textContent.includes('v3'));assert.ok(elements['pd-ver'].textContent.includes('审核人'));assert.ok(elements['pd-ver'].textContent.includes('唐杨'));assert.ok(elements['pd-ver'].textContent.includes('12-18 13:51'));n++;
 vm.runInContext('pdVerMenu()',context);
 assert.ok(elements['pd-vermenu-list'].innerHTML.includes('申请人'));assert.ok(elements['pd-vermenu-list'].innerHTML.includes('AI 自动生成'));assert.ok(elements['pd-vermenu-list'].innerHTML.includes('12-18 13:48'));n++;
-assert.ok(!pdfSource.includes('id="pd-b-save"'));assert.ok(!pdfSource.includes('getElementById("pd-b-save")'));assert.ok(pdfSource.includes('id="pd-save-parent"'));assert.ok(pdfSource.includes('id="pd-b-cmp"'));assert.ok(pdfSource.includes('onclick="pdDiscardVersion()"'));n++;
+assert.ok(!pdfSource.includes('id="pd-b-save"'));assert.ok(!pdfSource.includes('getElementById("pd-b-save")'));assert.ok(!pdfSource.includes('id="pd-save-parent"'));assert.ok(pdfSource.includes('id="pd-b-cmp"'));assert.ok(pdfSource.includes('onclick="pdDiscardVersion()"'));n++;
 elements['pd-verbar']={style:{display:'none'}};elements['pd-verbar-t']={textContent:''};elements['pd-verbar-s']={textContent:''};elements['pd-b-cmp']={style:{}};
 vm.runInContext("Object.assign(PDFV,{pending:{v:4,size:1024,at:'2026-12-18T13:51:00+08:00'},cur:{id:'doc-local'},unsaved:false});pdVerBar()",context);
 assert.equal(elements['pd-verbar'].style.display,'');assert.ok(elements['pd-verbar-t'].textContent.includes('v4'));assert.equal(elements['pd-b-cmp'].style.display,'');n++;
