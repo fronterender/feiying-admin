@@ -20,6 +20,9 @@ use std::time::Duration;
 mod collect;
 #[path = "mail_live.rs"]
 mod live;
+#[path = "mail_batch.rs"]
+mod batch;
+pub use batch::batch_collect;
 pub use live::{events, live_status};
 pub use collect::collect_data;
 
@@ -672,11 +675,7 @@ fn inventory_metadata(mail:&mail_parser::Message<'_>)->Value{
     let to_addresses:Vec<String>=mail.to().map(|list|list.mailboxes().filter_map(|a|a.address().map(str::to_string)).collect()).unwrap_or_default();
     json!({"business_scan_version":1,"subject":mail.subject().unwrap_or(""),"to":to,"to_addresses":to_addresses,"cc":cc,"cc_addresses":cc_addresses,"body_text":(0..mail.text_body().len()).filter_map(|i|mail.body_text(i)).map(|s|s.into_owned()).collect::<Vec<_>>()})
 }
-fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:bool,blobs:bool)->Result<Value,String>{
-    let mut session=imap_session(acc,&acc.password)?;
-    session.examine(folder).map_err(imap_error)?;
-    let fetched=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[]<0.50331649>)").map_err(imap_error)?;
-    let raw=fetched.iter().find(|f|f.uid==Some(uid)).and_then(|f|f.body()).ok_or("服务器没有返回邮件内容")?;
+fn inventory_from_raw(raw:&[u8],tables:bool,business:bool,blobs:bool)->Result<Value,String>{
     if raw.len()>48*1024*1024{return Err("邮件超过48MiB，无法扫描文件".into());}
     let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件解析失败")?;
     let files:Vec<_>=mail_file_parts(&mail).iter().enumerate().map(|(index,p)|{
@@ -693,7 +692,13 @@ fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:boo
     let bodies:Vec<_>=if tables||business{(0..mail.html_body().len()).filter_map(|i|mail.body_html(i)).filter(|v|business||v.to_ascii_lowercase().contains("<table")).map(|v|v.into_owned()).collect()}else{Vec::new()};
     let mut result=json!({"files":files,"file_scan_version":2,"body_html":bodies,"body_table_scan_version":if tables||business{1}else{0}});
     if business{let metadata=inventory_metadata(&mail);for(key,value)in metadata.as_object().unwrap(){result[key]=value.clone();}}
-    let _=session.logout();Ok(result)
+    Ok(result)
+}
+fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:bool,blobs:bool)->Result<Value,String>{
+    let mut session=imap_session(acc,&acc.password)?;session.examine(folder).map_err(imap_error)?;
+    let fetched=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[]<0.50331649>)").map_err(imap_error)?;
+    let raw=fetched.iter().find(|f|f.uid==Some(uid)).and_then(|f|f.body()).ok_or("服务器没有返回邮件内容")?;
+    let result=inventory_from_raw(raw,tables,business,blobs);let _=session.logout();result
 }
 #[derive(Deserialize)]
 pub struct InventoryQ{account:String,folder:String,uid:u32,#[serde(default)]tables:bool,#[serde(default)]business:bool,#[serde(default)]blobs:bool}

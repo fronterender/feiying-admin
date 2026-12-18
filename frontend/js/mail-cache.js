@@ -29,7 +29,16 @@
   }
   const withParsedKeyLock = (account, key, fn) => withLock(parsedLocks, parsedKey(account, key), fn);
   const statuses = new Map();
-  const logs = new Map(), LOG_LIMIT = 3000, logListeners = new Set();
+  const logs = new Map(), LOG_LIMIT = 20000, logListeners = new Set();
+  let operationSeq=0;
+  async function diagnostic(account,label,extra,task){
+    const operation='op-'+(++operationSeq),start=Date.now();
+    emitLog(account,'开始 · '+label,{...extra,status:'start',operation,phase:'start'});
+    const timer=setInterval(()=>emitLog(account,'等待 · '+label+' · 已等待 '+Math.round((Date.now()-start)/1000)+' 秒',{...extra,status:'wait',operation,phase:'wait',elapsed:Date.now()-start}),10000);
+    try{const result=await task();emitLog(account,'完成 · '+label+' · 耗时 '+(Date.now()-start)+' ms',{...extra,status:'done',operation,phase:'end',elapsed:Date.now()-start});return result;}
+    catch(e){emitLog(account,'失败 · '+label+' · '+(e?.message||String(e))+' · 耗时 '+(Date.now()-start)+' ms',{...extra,status:'error',operation,phase:'end',elapsed:Date.now()-start});throw e;}
+    finally{clearInterval(timer);}
+  }
   function emitLog(account, message, extra = {}) {
     const key = String(account || '');
     const rec = { at: Date.now(), message: String(message || ''), ...extra };
@@ -43,16 +52,27 @@
 
   const accountKey = account => JSON.stringify([VERSION, String(account || '')]);
   const parsedKey = (account, key) => JSON.stringify([VERSION, String(account || ''), String(key || '')]);
-  function mailKeyOf(mail) {
-    const subject = String(mail?.subject ?? '').trim();
-    const rawTime = String(mail?.received_at ?? mail?.date ?? mail?.sent_at ?? '').trim();
-    const parsedTime = Date.parse(rawTime);
-    const time = rawTime && Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : rawTime;
-    const from = String(mail?.from ?? mail?.from_addr ?? '').trim();
-    return JSON.stringify([subject, time, from]);
+  function mailKeyParts(mail){
+    const subject=String(mail?.subject??'').trim();
+    const from=String(mail?.from||mail?.from_addr||'').trim();
+    // list.date is the decoded Date header (sending time), never INTERNALDATE/received_at.
+    const rawTime=String(mail?.sent_at||mail?.date||'').trim(),ms=Date.parse(rawTime);
+    const time=rawTime&&Number.isFinite(ms)?new Date(ms).toISOString():rawTime;
+    return [subject,from,time];
+  }
+  function mailKeyOf(mail) {return JSON.stringify(mailKeyParts(mail));}
+  function legacyParsedKey(mail){const [subject,from,time]=mailKeyParts(mail);return JSON.stringify([subject,time,from]);}
+  function canCacheMail(mail){const [subject,from,time]=mailKeyParts(mail);return !!(subject&&from&&time);}
+  async function readParsedMail(db,account,key,mail){
+    let value=await dbGet(db,STORE_PARSED,parsedKey(account,key));
+    if(!value&&canCacheMail(mail)){
+      const old=await dbGet(db,STORE_PARSED,parsedKey(account,legacyParsedKey(mail)));
+      if(old&&mailKeyOf(old)===key){value={...old,key};await dbPut(db,STORE_PARSED,parsedKey(account,key),value);}
+    }
+    return value;
   }
   function keyMailEntry(m) {
-    return { uid: m.uid, subject: m.subject || '', date: m.date || '', from: m.from || '', key: mailKeyOf(m),
+    return { uid: m.uid, subject: m.subject || '', date: m.sent_at || m.date || '', from: m.from || m.from_addr || '', key: mailKeyOf(m),
       ...(Array.isArray(m.to_addresses) ? { to_addresses: m.to_addresses } : typeof m.to === 'string' ? { to: m.to } : {}),
       ...(Array.isArray(m.cc_addresses) ? { cc_addresses: m.cc_addresses } : typeof m.cc === 'string' ? { cc: m.cc } : {}) };
   }
@@ -90,18 +110,23 @@
   async function dbGet(db, store, key) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(store, 'readonly'), req = tx.objectStore(store).get(key);
-      req.onsuccess = () => resolve(req.result ?? null);
-      req.onerror = () => reject(req.error || Error('读取本地邮件缓存失败'));
+      let settled=false;const finish=(fn,v)=>{if(settled)return;settled=true;clearTimeout(timer);fn(v);};
+      const timer=setTimeout(()=>{try{tx.abort();}catch{}finish(reject,Error('读取本地邮件缓存超时（15秒），请检查浏览器存储是否被占用'));},15000);
+      req.onsuccess = () => finish(resolve,req.result ?? null);
+      req.onerror = () => finish(reject,req.error || Error('读取本地邮件缓存失败'));
+      tx.onabort=()=>finish(reject,tx.error||Error('读取本地邮件缓存中止'));
     });
   }
 
   async function dbPut(db, store, key, value) {
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(store, 'readwrite');
-      try { tx.objectStore(store).put(value, key); } catch (e) { return reject(e); }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error || Error('写入本地邮件缓存失败'));
-      tx.onabort = () => reject(tx.error || Error('写入本地邮件缓存被中止（可能本机存储空间不足）'));
+      const tx = db.transaction(store, 'readwrite');let settled=false;
+      const finish=(fn,v)=>{if(settled)return;settled=true;clearTimeout(timer);fn(v);};
+      const timer=setTimeout(()=>{try{tx.abort();}catch{}finish(reject,Error('保存本地邮件解析缓存超时（15秒），本次未确认保存'));},15000);
+      try { tx.objectStore(store).put(value, key); } catch (e) { return finish(reject,e); }
+      tx.oncomplete = () => finish(resolve);
+      tx.onerror = () => finish(reject,tx.error || Error('写入本地邮件缓存失败'));
+      tx.onabort = () => finish(reject,tx.error || Error('写入本地邮件缓存被中止（可能本机存储空间不足）'));
     });
   }
 
@@ -289,15 +314,17 @@
 
   async function fetchAllMails(account, folder) {
     const items = [];
-    let offset = 0, total = null, guard = 0;
+    let offset = 0, total = null, guard = 0;const seenUids=new Set();
     while (true) {
       if (++guard > 100000) throw Error('邮件列表分页过多，已停止');
       const url = absoluteUrl('/api/modules/mail/list?' + new URLSearchParams({ folder, offset: String(offset), limit: String(LIST_LIMIT), q: '' }));
-      const data = await responseJson(url, '邮件列表缓存');
+      const data = await diagnostic(account,'读取邮件列表 · '+folder+' · 第 '+guard+' 页（偏移 '+offset+'）',{kind:'list-page',folder,page:guard},()=>responseJson(url,'邮件列表 · '+folder+' · 第 '+guard+' 页'));
       const pageItems = data?.items;
       if (!Array.isArray(pageItems) || typeof data?.has_more !== 'boolean') throw Error('邮件列表或分页信息不完整');
       if (data.has_more && !pageItems.length) throw Error('邮件分页未返回记录');
-      items.push(...pageItems);
+      let added=0;for(const item of pageItems){if(!Number.isSafeInteger(Number(item.uid))||Number(item.uid)<1)throw Error('邮件列表返回无效UID · '+folder);if(!seenUids.has(Number(item.uid))){seenUids.add(Number(item.uid));items.push(item);added++;}}
+      emitLog(account,'邮件列表已读取 · '+folder+' · 第 '+guard+' 页 '+pageItems.length+' 封 · 新邮件 '+added+' 封 · 累计 '+items.length+' 封',{kind:'list-page-result',folder,status:'progress'});
+      if(pageItems.length&&!added&&data.has_more)throw Error('邮件列表分页重复，没有前进 · '+folder+' · 偏移 '+offset);
       if (Number.isInteger(data.total)) total = data.total;
       if (!data.has_more) break;
       offset += LIST_LIMIT;
@@ -324,7 +351,7 @@
   function syncInBackground() { return Promise.resolve(null); }
 
   async function readMeta(account) {
-    const db = await openDb();
+    const db = await diagnostic(account,'打开本地解析缓存',{kind:'cache-open'},()=>withTimeout(()=>openDb(),15000,'打开本地解析缓存'));
     return await dbGet(db, STORE_META, accountKey(account));
   }
 
@@ -352,7 +379,40 @@
     return { folder, uid: mail?.uid, subject: mail?.subject || '', file, message };
   }
 
-  async function supplementKeyList(account, db, scopeNodes, onProgress = () => {}) {
+  function shippingKey(mail){return JSON.stringify(['from-subject-size-date-v2',String(mail?.from||mail?.from_addr||'').trim(),String(mail?.subject??'').trim(),Number(mail?.size),mailKeyParts(mail)[2]]);}
+  function shippingKeyValid(mail){return !!String(mail?.from||mail?.from_addr||'').trim()&&!!String(mail?.subject??'').trim()&&Number.isSafeInteger(Number(mail?.size))&&Number(mail.size)>0&&!!mailKeyParts(mail)[2];}
+  function shippingBundle(bundle){
+    if(!bundle)return bundle;
+    // One KEY stores both tables and their shared source references, even if either is empty.
+    if(!bundle.result||!Array.isArray(bundle.result.sn?.rows)||!Array.isArray(bundle.result.shipping?.rows)){
+      const merged=mlMergeCollections((bundle.parts||[]).map(data=>({folder:'',data})));
+      bundle.result={sources:merged.sources||[],sn:merged.sn||{fields:[],rows:[]},shipping:merged.shipping||{fields:[],rows:[]}};
+    }
+    bundle.sn_count=bundle.result.sn.rows.length;bundle.shipping_count=bundle.result.shipping.rows.length;
+    bundle.match_state=bundle.errors?.length?'failed':bundle.sn_count||bundle.shipping_count?'matched':'not_matched';return bundle;
+  }
+  function shippingMailResult(account,folder,mail,bundle,hit=false,state=''){
+    const b=bundle?shippingBundle(bundle):null;
+    const row={folder,uid:mail.uid,key:shippingKey(mail),from:mail.from||'',subject:mail.subject||'（无主题）',date:mail.date||'',sn_count:b?b.sn_count:null,shipping_count:b?b.shipping_count:null,state:state||b?.match_state||'pending',cache_hit:hit,error:b?.errors?.map(e=>e.message).join('；')||''};
+    emitLog(account,'扫描邮件结果 · '+row.subject+' · SN '+(row.sn_count??'待处理')+' 行 · 发货 '+(row.shipping_count??'待处理')+' 行 · '+row.state,{kind:'shipping-mail-result',status:row.state==='failed'?'error':'progress',mail_result:row});return row;
+  }
+  async function batchRequest(account,operation,body={}){
+    return diagnostic(account,'IMAP批量 '+operation+' · '+(body.folder||body.session||''),{kind:'imap-batch',folder:body.folder||'',batch:body.uids?.length||0},()=>withTimeout(async signal=>{
+      const response=await fetch(absoluteUrl('/api/modules/mail/batch-collect'),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account,operation,...body}),signal,cache:'no-store'});
+      if(!response.ok)throw Error('批量读取后端不可用（HTTP '+response.status+'），请重启新版服务');const r=await response.json();if(!r.success)throw Error(r.message||'批量读取失败');return r.data;
+    },120000,'IMAP批量 '+operation));
+  }
+  async function batchMailList(account,folder,sessions){
+    const opened=await batchRequest(account,'open',{folder});if(!opened?.session)throw Error('批量会话未返回标识');sessions.set(folder,opened.session);
+    let offset=0;const items=[],seen=new Set();
+    while(true){const page=await batchRequest(account,'list',{session:opened.session,folder,offset});if(!Array.isArray(page.items)||typeof page.has_more!=='boolean')throw Error('批量邮件列表不完整');
+      let added=0;for(const mail of page.items)if(!seen.has(mail.uid)){seen.add(mail.uid);items.push(mail);added++;}
+      emitLog(account,'长连接列表 · '+folder+' · '+page.items.length+' 封 · 累计 '+items.length,{kind:'batch-list',folder,status:'progress'});
+      if(!page.has_more)break;if(!added)throw Error('批量邮件列表重复，未继续');offset+=200;
+    }return {items,total:opened.total};
+  }
+  function contentChunks(items){const chunks=[];let batch=[],bytes=0;for(const item of items){const size=Number(item.mail.size)||0;if(batch.length&&(batch.length>=8||bytes+size>16*1024*1024)){chunks.push(batch);batch=[];bytes=0;}batch.push(item);bytes+=size;}if(batch.length)chunks.push(batch);return chunks;}
+  async function supplementKeyList(account, db, scopeNodes, onProgress = () => {},batchSessions=null) {
     // Each execution reads CURRENT selected-folder headers. Never preload or save
     // a full-account KEY inventory; only successfully parsed KEY/value pairs persist.
     const fetched = new Array(scopeNodes.length);
@@ -361,10 +421,10 @@
       if (node.selectable === false) { fetched[index] = { ...node, mails: [] }; return; }
       onProgress('读取所选文件夹邮件列表 · ' + node.name + '（仅邮件信息，未加载附件）');
       try {
-        const rec = await fetchAllMails(account, node.name);
-        fetched[index] = { ...node, mails: rec.items.map(keyMailEntry) };
+        const rec = batchSessions?await batchMailList(account,node.name,batchSessions):await fetchAllMails(account, node.name);
+        fetched[index] = { ...node, mails: rec.items.map(m=>({...keyMailEntry(m),size:m.size,server_size:m.size})) };
         emitLog(account, '读取最新邮件列表 · ' + node.name + ' · ' + rec.items.length + ' 封', { kind: 'scan-list', folder: node.name });
-      } catch (e) { fetched[index] = { ...node, mails: [], error: e.message }; }
+      } catch (e) { fetched[index] = { ...node, mails: [], error: e.message };emitLog(account,'目录读取失败 · '+node.name+' · '+e.message,{kind:'scan-list',folder:node.name,status:'error'}); }
     });
     if (runtime()?.active && runtime().active !== account) throw Error('邮箱账号已切换，已停止收集');
     return { keyMap: new Map(fetched.filter(Boolean).map(f => [f.name, f])) };
@@ -384,18 +444,23 @@
       Object.assign(body, info);
       for (const source of body.data?.sources || []) Object.assign(source, info);
     }
+    if(copy.result){for(const source of copy.result.sources||[])Object.assign(source,info);}
     return copy;
   }
 
-  async function collectSubtree(account, root, onProgress = () => {}, logistics = false) {
+  async function collectSubtree(account, root, onProgress = () => {}, logistics = false,options={}) {
+    const batchSessions=options.batchSessions||null,shipping=!!options.shipping;
+    const keyFor=m=>shipping?shippingKey(m):(m.key||mailKeyOf(m));
+    const canCache=m=>shipping?shippingKeyValid(m):canCacheMail(m);
     const accountChanged = () => { const m = runtime(); return !!(m && m.active && m.active !== account); };
     if (accountChanged()) throw Error('邮箱账号已切换，已停止收集');
     const roots = Array.isArray(root) ? root : [root];
     if (!roots.length) throw Error('请至少选择一个文件夹');
-    const db = await openDb();
+    const db = await diagnostic(account,'打开本地解析缓存',{kind:'cache-open'},()=>withTimeout(()=>openDb(),15000,'打开本地解析缓存'));
     const allFolders = runtime()?.folders || [];
-    const scopeNodes = folderScope(allFolders, roots);
-    const { keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress);
+    const scopeNodes = options.scopeNodes||folderScope(allFolders, roots);
+    if(!scopeNodes.length)throw Error('所选目录不在当前邮件列表中，请刷新目录后重试');
+    const { keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress,batchSessions);
     emitLog(account, '开始并发扫描所选文件夹 · ' + roots.join('、') + ' · 共 ' + scopeNodes.length + ' 个目录 · 并发 ' + MAIL_COLLECT_CONCURRENCY, { kind: 'scan', roots });
     const issues = [];
     const scopeStates = scopeNodes.map(node => {
@@ -416,17 +481,39 @@
       for (const mail of state.items) tasks.push({ folder: state.folder, mail });
     }
     const results = new Array(tasks.length);
+    const mailResults=new Array(tasks.length);
+    if(shipping)tasks.forEach((t,i)=>{mailResults[i]=shippingMailResult(account,t.folder,t.mail,null);});
+    const supplied=new Map(),freshlyParsed=new Set();
+    if(batchSessions){
+      const missing=[];await runPool(tasks,4,async(task,idx)=>{const key=keyFor(task.mail);const old=canCache(task.mail)?await dbGet(db,STORE_PARSED,parsedKey(account,key)):null;if(!validParsedBundle(old?.shipping))missing.push({task,idx});});
+      const groups=new Map();for(const item of missing){const list=groups.get(item.task.folder)||[];list.push({mail:item.task.mail,idx:item.idx});groups.set(item.task.folder,list);}
+      await runPool([...groups],4,async([folder,items])=>{const session=batchSessions.get(folder);if(!session)throw Error('目录批量连接未就绪：'+folder);
+        for(const chunk of contentChunks(items)){const valid=chunk.filter(item=>Number(item.mail.size)>0&&Number(item.mail.size)<=48*1024*1024);for(const item of chunk.filter(x=>!valid.includes(x)))supplied.set(item.idx,{files:[],body_html:[],error:'邮件大小未知或超过48MiB，未读取'});
+          if(!valid.length)continue;onProgress('长连接批量读取 · '+folder+' · '+valid.map(x=>x.mail.subject||'无主题').join('、'));
+          const data=await batchRequest(account,'content',{session,folder,uids:valid.map(x=>x.mail.uid)});if(!Array.isArray(data.items))throw Error('批量内容响应不完整');
+          for(const item of valid){const row=data.items.find(r=>r.uid===item.mail.uid);const inventory=row?.data||{files:[],body_html:[],error:row?.error||'批量未返回邮件内容'};
+            const key=keyFor(item.mail);await withParsedKeyLock(account,key,async()=>{const old=canCache(item.mail)?await dbGet(db,STORE_PARSED,parsedKey(account,key)):null;if(validParsedBundle(old?.shipping))return;
+              const b=shippingBundle(await parseMailBundle(account,folder,item.mail,'shipping',db,onProgress,inventory));
+              mailResults[item.idx]=shippingMailResult(account,folder,item.mail,b,false);
+              if(!b.errors?.length&&canCache(item.mail)){await dbPut(db,STORE_PARSED,parsedKey(account,key),{...old,key,from:item.mail.from,subject:item.mail.subject,size:item.mail.size,date:item.mail.date,shipping:b});freshlyParsed.add(item.idx);emitLog(account,'保存结果缓存 · '+item.mail.subject+' · '+(b.match_state==='matched'?'符合条件':'不符合条件，下次跳过解析'),{folder,file:'',status:'done'});}else supplied.set(item.idx,{bundle:b});
+            });
+          }
+        }
+      });
+    }
     let completed = 0, aborted = false;
     await runPool(tasks, MAIL_COLLECT_CONCURRENCY, async (task, idx) => {
       if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
-      const { folder: name, mail } = task;
-      const key = mail.key || mailKeyOf(mail);
+    const { folder: name, mail } = task;
+      const key = keyFor(mail);
       const mailLog = { kind: 'scan-mail', folder: name, uid: mail.uid, subject: mail.subject || '', key };
       let bundle, hit;
       try {
-        const got = await withParsedKeyLock(account, key, async () => {
-          let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
-          let b = parsedRecord?.generic;
+        const got = await diagnostic(account,'扫描邮件 '+(idx+1)+' / '+tasks.length+' · '+name+' · '+(mail.subject||'（无主题）'),mailLog,()=>withParsedKeyLock(account, key, async () => {
+          let parsedRecord = await diagnostic(account,'查询邮件KEY缓存 · '+name+' · '+(mail.subject||'（无主题）'),{kind:'cache-read',folder:name,subject:mail.subject||''},()=>canCache(mail)?(shipping?dbGet(db,STORE_PARSED,parsedKey(account,key)):readParsedMail(db,account,key,mail)):Promise.resolve(null));
+          let b = shipping?parsedRecord?.shipping:parsedRecord?.generic;
+          if(shipping&&validParsedBundle(b)){const needs=!b.result;shippingBundle(b);if(needs)await dbPut(db,STORE_PARSED,parsedKey(account,key),{...parsedRecord,shipping:b});}
+          emitLog(account,(validParsedBundle(b)?'缓存命中，直接读取解析结果':'缓存未命中，开始读取正文及附件')+' · '+name+' · '+(mail.subject||'（无主题）'),{...mailLog,status:'progress'});
           if (validParsedBundle(b)) {
             if ((b.bodyTables || []).some(body => !body.data && body.html)) {
               const upgraded = structuredClone(b);
@@ -435,25 +522,28 @@
                 delete body.html;
               }
               b = upgraded;
-              await dbPut(db, STORE_PARSED, parsedKey(account, key), { ...parsedRecord, generic: b });
+              await dbPut(db, STORE_PARSED, parsedKey(account, key), { ...parsedRecord, [shipping?'shipping':'generic']: b });
             }
-            return { bundle: rebindBundle(b, account, name, mail), hit: true };
+            return { bundle: rebindBundle(b, account, name, mail), hit: !freshlyParsed.has(idx) };
           }
-          b = await parseMailBundle(account, name, mail, 'generic', db, onProgress);
-          if (!b.errors?.length) {
-            const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', generic: b };
-            await dbPut(db, STORE_PARSED, parsedKey(account, key), updated);
+          b = supplied.get(idx)?.bundle||await parseMailBundle(account, name, mail, shipping?'shipping':'generic', db, onProgress,supplied.get(idx));
+          if(shipping)shippingBundle(b);
+          if (!b.errors?.length&&canCache(mail)) {
+            const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '',size:mail.size, [shipping?'shipping':'generic']: b };
+            await diagnostic(account,'保存邮件解析缓存 · '+(mail.subject||'（无主题）'),{kind:'cache-write',folder:name,subject:mail.subject||''},()=>dbPut(db, STORE_PARSED, parsedKey(account, key), updated));
           }
           return { bundle: b, hit: false };
-        });
+        }));
         bundle = got.bundle; hit = got.hit;
-      } catch (e) { throw e; }
+      } catch (e) {if(shipping)mailResults[idx]=shippingMailResult(account,name,mail,{parts:[],errors:[{message:e.message}]},false,'failed');emitLog(account,'邮件扫描失败 · '+name+' · '+(mail.subject||'（无主题）')+' · '+e.message,{...mailLog,status:'error'});completed++;onProgress('邮件扫描 '+completed+' / '+tasks.length+' · 失败：'+(mail.subject||'（无主题）'));throw e; }
       if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
+      if(shipping)mailResults[idx]=shippingMailResult(account,name,mail,bundle,hit);
       results[idx] = { folder: name, mail, bundle, hit, key, mailLog };
       completed++;
+      onProgress('邮件扫描 '+completed+' / '+tasks.length+' · '+(mail.subject||'（无主题）')+' · '+(hit?'缓存命中':'解析完成'));
       const counts = bundle.counts || {};
       const qualifying = (Number(counts.excel_files) || 0) > 0 || (Number(counts.body_table_count) || 0) > 0;
-      const outcome = hit ? '命中KEY缓存，直接返回解析结果' : 'KEY缓存不存在，已解析并更新缓存';
+      const outcome = hit ? '命中KEY缓存，直接返回解析结果' : bundle.errors?.length?'解析未完整，未保存有效缓存':!canCache(mail)?'缓存KEY信息不完整，已解析但未缓存，避免误命中':bundle.match_state==='not_matched'?'不符合发货/SN条件，结果已缓存':'KEY缓存不存在，已解析并更新缓存';
       emitLog(account, '读取邮件 · ' + name + ' · UID ' + mail.uid + ' · ' + (mail.subject || '（无主题）') + ' · ' + outcome + ' · ' + (!qualifying ? '不符合（无 Excel/正文表格）' : '符合候选条件（Excel ' + (Number(counts.excel_files) || 0) + ' 个，正文表格 ' + (Number(counts.body_table_count) || 0) + ' 份）'), { ...mailLog, status: qualifying ? (bundle.errors?.length ? 'error' : 'candidate') : 'skip' });
     });
     if (aborted || accountChanged()) throw Error('邮箱账号已切换，已停止收集');
@@ -479,11 +569,15 @@
       : state.missing ? { folder: state.folder, selectable: true, scanned_mail: 0, status: 'failed' }
       : { folder: state.folder, selectable: true, scanned_mail: state.count, status: state.bad ? 'partial' : 'scanned' });
     if (accountChanged()) throw Error('邮件账号已切换，已停止收集');
+    emitLog(account,'合并扫描结果 · '+completed+' / '+tasks.length+' 封',{kind:'merge',status:'start'});
     const merged = mlMergeCollections(parts);
     merged.scope = folderReports;
     merged.issues = issues;
     merged.issue_count = issues.length;
+    merged.mail_results=mailResults.filter(Boolean);
     merged.matching_mail = scanned;
+    merged.cache_hits=results.filter(r=>r?.hit).length;
+    merged.cache_misses=results.filter(r=>r&&!r.aborted&&!r.hit).length;
     merged.excel_files = excelFiles;
     merged.parsed_files = parsedFiles;
     merged.attachment_count = attachmentCount;
@@ -496,13 +590,21 @@
     return result;
   }
 
+  async function collectShipping(account,roots,onProgress=()=>{}){
+    const nodes=folderScope(runtime()?.folders||[],Array.isArray(roots)?roots:[roots]),reports=new Array(nodes.length);
+    await runPool(nodes,4,async(node,idx)=>{const batchSessions=new Map();try{reports[idx]=await collectSubtree(account,[node.name],onProgress,false,{shipping:true,batchSessions,scopeNodes:[node]});}
+      finally{await Promise.all([...batchSessions].map(async([folder,session])=>{try{await batchRequest(account,'close',{session,folder});}catch(e){emitLog(account,'连接释放失败 · '+folder+' · '+e.message,{status:'error',folder});}}));}
+    });
+    const merged=mlMergeCollections(reports.filter(Boolean).map(data=>({folder:'',data})));merged.scope=reports.flatMap(r=>r?.scope||[]);merged.issues=reports.flatMap(r=>r?.issues||[]);merged.issue_count=merged.issues.length;merged.attachments=reports.flatMap(r=>r?.attachments||[]);merged.body_tables=reports.flatMap(r=>r?.body_tables||[]);merged.mail_results=reports.flatMap(r=>r?.mail_results||[]);
+    for(const key of ['matching_mail','excel_files','parsed_files','attachment_count','cache_hits','cache_misses'])merged[key]=reports.reduce((n,r)=>n+(Number(r?.[key])||0),0);return merged;
+  }
   async function collectLingyun(account, roots, onProgress = () => {}, rawRange = null) {
     if (typeof MLLingyun === 'undefined') throw Error('凌云商务规则未加载，请刷新页面');
     const accountChanged = () => { const m = runtime(); return !!(m && m.active && m.active !== account); };
     if (accountChanged()) throw Error('邮箱账号已切换');
     const range = mlNormalizeTimeRange(rawRange);
     const rootList = Array.isArray(roots) ? roots : [roots];
-    const db = await openDb();
+    const db = await diagnostic(account,'打开本地解析缓存',{kind:'cache-open'},()=>withTimeout(()=>openDb(),15000,'打开本地解析缓存'));
     const allFolders = runtime()?.folders || [];
     const scopeNodes = folderScope(allFolders, rootList);
     const { keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress);
@@ -546,25 +648,27 @@
       }
     }
     const results = new Array(tasks.length);
-    let aborted = false;
+    let aborted = false,completed=0;
     await runPool(tasks, MAIL_COLLECT_CONCURRENCY, async (task, idx) => {
       if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
       const { folder: name, mail, key, lingLog, info: baseInfo } = task;
       let got;
       try {
-        got = await withParsedKeyLock(account, key, async () => {
-          let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
+        got = await diagnostic(account,'扫描凌云邮件 '+(idx+1)+' / '+tasks.length+' · '+name+' · '+(mail.subject||'（无主题）'),lingLog,()=>withParsedKeyLock(account, key, async () => {
+          let parsedRecord = await diagnostic(account,'查询邮件KEY缓存 · '+name+' · '+(mail.subject||'（无主题）'),{kind:'cache-read',folder:name,subject:mail.subject||''},()=>canCacheMail(mail)?readParsedMail(db,account,key,mail):Promise.resolve(null));
           let b = parsedRecord?.business;
+          emitLog(account,(validParsedBundle(b)?'缓存命中，直接读取解析结果':'缓存未命中，开始读取正文及附件')+' · '+name+' · '+(mail.subject||'（无主题）'),{...lingLog,status:'progress'});
           if (validParsedBundle(b)) return { bundle: rebindBundle(b, account, name, mail), hit: true };
           b = await parseMailBundle(account, name, mail, 'business', db, onProgress);
-          if (!b.errors?.length) {
+          if (!b.errors?.length&&canCacheMail(mail)) {
             const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', business: b };
-            await dbPut(db, STORE_PARSED, parsedKey(account, key), updated);
+            await diagnostic(account,'保存邮件解析缓存 · '+(mail.subject||'（无主题）'),{kind:'cache-write',folder:name,subject:mail.subject||''},()=>dbPut(db, STORE_PARSED, parsedKey(account, key), updated));
           }
           return { bundle: b, hit: false };
-        });
-      } catch (e) { throw e; }
+        }));
+      } catch (e) {emitLog(account,'凌云邮件扫描失败 · '+name+' · '+(mail.subject||'（无主题）')+' · '+e.message,{...lingLog,status:'error'});throw e; }
       if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
+      completed++;onProgress('凌云商务解析 '+completed+' / '+tasks.length+' · '+(mail.subject||'（无主题）'));
       const bundle = got.bundle;
       const info = { ...baseInfo, ...(bundle.meta || {}) };
       const metadataMissing = !(Array.isArray(info.to_addresses) || typeof info.to === 'string') || !(Array.isArray(info.cc_addresses) || typeof info.cc === 'string');
@@ -599,6 +703,7 @@
       ? { folder: state.folder, selectable: false, scanned_mail: 0, status: 'container' }
       : state.missing ? { folder: state.folder, selectable: true, scanned_mail: 0, status: 'failed' }
       : { folder: state.folder, selectable: true, scanned_mail: state.count, status: state.bad ? 'partial' : 'scanned' });
+    emitLog(account,'合并扫描结果 · '+completed+' / '+tasks.length+' 封',{kind:'merge',status:'start'});
     const merged = mlMergeCollections(parts);
     merged.scope = folderReports; merged.issues = issues; merged.issue_count = issues.length;
     const records = merged.tables.rows.map(row => {
@@ -612,18 +717,19 @@
       metadata_missing: metadataMissing, lingyun, ...(range ? { time_filters: { lingyun: range } } : {}) };
   }
 
-  async function parseMailBundle(account, folderName, mail, mode, db, onProgress = () => {}) {
+  async function parseMailBundle(account, folderName, mail, mode, db, onProgress = () => {}, suppliedInventory) {
     const sent_at = normalizeSentAt(mail.date);
-    let data = null, inventoryError = '';
+    let data = suppliedInventory || null, inventoryError = '';
     // No UID-based raw-mail/attachment cache fallback: a new KEY must read the
     // current mail once, then persist only the successfully parsed result.
     if (!data) {
       try {
         const url = absoluteUrl('/api/modules/mail/file-inventory?' + new URLSearchParams({ account, folder: folderName, uid: String(mail.uid), tables: 'true', business: 'true', blobs: 'true' }));
-        data = await responseJson(url, '邮件内容缓存', BLOB_TIMEOUT_MS);
+        data = await diagnostic(account,'读取邮件正文与附件清单 · '+folderName+' · '+(mail.subject||'（无主题）'),{kind:'inventory',folder:folderName,subject:mail.subject||'',uid:mail.uid},()=>responseJson(url,'邮件内容 · '+folderName+' · '+(mail.subject||'（无主题）'), BLOB_TIMEOUT_MS));
       } catch (e) { inventoryError = e.message; }
     }
     const errors = [], attachments = [], parts = [], bodyTables = [];
+    if(suppliedInventory?.error){errors.push({file:'邮件内容',message:suppliedInventory.error});return {errors,parts,bodyTables,attachments,counts:{excel_files:0,parsed_files:0,attachment_count:0,body_table_count:0}};}
     let excelFiles = 0, parsedFiles = 0, attachmentCount = 0;
     if (!data) {
       errors.push({ file: '邮件内容', message: '获取邮件内容失败：' + (inventoryError || '未返回数据') });
@@ -642,16 +748,21 @@
     };
     const info = { folder: folderName, uid: mail.uid, subject: mail.subject || '', sent_at, from: mail.from || '', ...listMeta, ...meta };
     const htmlBodies = Array.isArray(data.body_html) ? data.body_html : [];
+    const detail={kind:'parse-content',folder:folderName,subject:mail.subject||'',uid:mail.uid};
+    emitLog(account,'邮件内容已读取 · '+folderName+' · '+(mail.subject||'（无主题）')+' · 正文 '+htmlBodies.length+' 份 · 附件 '+(Array.isArray(data.files)?data.files.length:0)+' 个',{...detail,status:'progress'});
     if (mode === 'business') {
-      for (const html of htmlBodies) {
+      for (const [bodyIndex,html] of htmlBodies.entries()) {
+        emitLog(account,'解析正文表格 · '+(mail.subject||'（无主题）')+' · 第 '+(bodyIndex+1)+' 份',{...detail,status:'start'});
         try { const part = mlHtmlTableData(html, info, false, true); if (part.tables?.rows?.length) parts.push(part); }
         catch (e) { errors.push({ file: '邮件正文表格', message: e.message }); }
       }
     } else {
       for (const html of htmlBodies) if (/<table/i.test(String(html || ''))) {
         try {
+          emitLog(account,'解析正文表格 · '+(mail.subject||'（无主题）')+' · 长度 '+String(html).length,{...detail,status:'start'});
           const parsed = mlHtmlTableData(html, info, true);
           bodyTables.push({ ...info, data: parsed });
+          if(mode==='shipping'){const table=mlHtmlTableData(html,info,false);if(table.sn?.rows?.length||table.shipping?.rows?.length)parts.push(table);}
         } catch (e) { errors.push({ file: '邮件正文表格', message: e.message }); }
       }
     }
@@ -661,6 +772,7 @@
       const index = Number(file?.index), fileName = file?.name || ('附件 ' + (Number(index) + 1));
       const diag = { index, name: fileName, inline: !!file?.inline, status: 'unsupported', message: '已扫描普通/内嵌附件：非 Excel 格式，未纳入汇总' };
       attachments.push(diag);
+      emitLog(account,'扫描附件 · '+(mail.subject||'（无主题）')+' · 文件 '+fileName+' · '+(mlIsExcelFile(fileName)?'Excel，准备读取':'非Excel，跳过'),{...detail,kind:'scan-file',file:fileName,status:mlIsExcelFile(fileName)?'start':'skip'});
       if (!mlIsExcelFile(fileName)) continue;
       excelFiles++;
       if (!Number.isSafeInteger(index) || index < 0 || index > 10000) { diag.status = 'failed'; diag.message = '附件编号不合法，未解析'; errors.push({ file: fileName, message: diag.message }); continue; }
@@ -669,13 +781,14 @@
         if (typeof file.blob_b64 === 'string') bytes = base64ToBytes(file.blob_b64).buffer;
         else {
           const url = absoluteUrl('/api/modules/mail/attachment?' + new URLSearchParams({ account, folder: folderName, uid: String(mail.uid), index: String(index) }));
-          const blob = await fetchBlob(url); bytes = await blob.arrayBuffer();
+          const blob = await diagnostic(account,'下载附件 · '+(mail.subject||'（无主题）')+' · '+fileName,{...detail,kind:'read-file',file:fileName},()=>fetchBlob(url)); bytes = await blob.arrayBuffer();
         }
         if (!bytes?.byteLength) throw Error('缺少附件数据');
         onProgress('正在解析邮件表格：' + folderName + ' · ' + fileName + '…');
-        const part = await mlParseExcelInWorker(bytes, { ...info, file: fileName, business: mode === 'business' });
+        const part = await diagnostic(account,'解析Excel · '+(mail.subject||'（无主题）')+' · '+fileName+' · '+bytes.byteLength+' 字节',{...detail,kind:'parse-file',file:fileName},()=>mlParseExcelInWorker(bytes, { ...info, file: fileName, business: mode === 'business' }));
+        emitLog(account,'Excel结果 · '+fileName+' · SN '+(part.sn?.rows?.length||0)+' 行 · 发货 '+(part.shipping?.rows?.length||0)+' 行 · 表格 '+(part.tables?.rows?.length||0)+' 行',{...detail,kind:'file-result',file:fileName,status:'done'});
         parts.push(part); parsedFiles++; diag.status = 'parsed'; diag.message = mode === 'business' ? '已解析 Excel 商务字段' : '已解析 Excel 表格';
-      } catch (e) { diag.status = 'failed'; diag.message = e.message; errors.push({ file: fileName, message: e.message }); }
+      } catch (e) { emitLog(account,'附件失败 · '+(mail.subject||'（无主题）')+' · '+fileName+' · '+e.message,{...detail,kind:'file-result',file:fileName,status:'error'});diag.status = 'failed'; diag.message = e.message; errors.push({ file: fileName, message: e.message }); }
     }
     return { excelParseVersion:EXCEL_PARSE_VERSION, meta, parts, bodyTables, attachments, errors, counts: { excel_files: excelFiles, parsed_files: parsedFiles, attachment_count: attachmentCount, body_table_count: bodyTables.length } };
   }
@@ -686,7 +799,7 @@
 
   async function deleteAccount(account) {
     if (!account) return;
-    const db = await openDb();
+    const db = await diagnostic(account,'打开本地解析缓存',{kind:'cache-open'},()=>withTimeout(()=>openDb(),15000,'打开本地解析缓存'));
     for (const store of STORES) {
       const keys = await dbKeys(db, store);
       for (const key of keys) {
@@ -702,7 +815,7 @@
   scope.MLMailCache = {
     DB, VERSION, buildFolderTree, folderScope, normalizeSentAt, mailFingerprint,
     syncInBackground, ensureSynced, syncNow: syncInBackground, scopesFor,
-    collectSubtree, collectLingyun, deleteAccount, readMeta,
+    collectSubtree, collectShipping,shippingKey,collectLingyun, deleteAccount, readMeta,
     syncKeyListInBackground, mailKeyOf, validParsedBundle,
     getKeyList: async account => await dbGet(await openDb(), STORE_KEYLISTS, accountKey(account)),
     getParsedMail: async (account, key) => await dbGet(await openDb(), STORE_PARSED, parsedKey(account, key)),

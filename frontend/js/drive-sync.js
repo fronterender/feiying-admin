@@ -159,7 +159,7 @@ async function dsAuthorizeMissing(){
 }
 async function dsCheckBackend(){
   let r;try{r=await apiGet('/api/tools/drive-sync/capabilities',{cache:'no-store'});}catch{}
-  if(!r?.success||r.data?.protocol!==2||r.data?.identity!=='user'||r.data?.scoped_session!==true)throw Error('当前仍是旧版云盘同步后端，请重启工作台程序后重试；已阻止应用身份同步，未创建或上传文件');
+  if(!r?.success||r.data?.protocol!==2||r.data?.identity!=='user'||r.data?.scoped_session!==true||r.data?.file_associations!==true)throw Error('当前仍是旧版云盘同步后端，请重启工作台程序后重试；已阻止无关联记录的同步，未创建或上传文件');
 }
 async function dsUserAuth(credential){
   const selected=DRIVE_SYNC.credentials.find(c=>c.id===credential);
@@ -190,7 +190,7 @@ async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYN
     if(!plan||!plan.session||!Array.isArray(plan.items))throw Error('同步计划无效，未上传文件');
     DRIVE_SYNC.plan=plan;DRIVE_SYNC.lastPlan=plan;dsPaint();
     if(DRIVE_SYNC.stop){dsMessage('已停止，尚未上传文件。');return;}
-    if(plan.items.some(e=>e.action==='conflict')){dsMessage('目标目录存在同名或类型冲突，未执行上传，请处理后重试。',true);return;}
+    if(plan.items.some(e=>e.action==='conflict')){dsMessage('目标目录存在冲突，或上次上传结果/本地关联尚待核对，未执行上传；请核对云盘文件，避免重复上传。',true);return;}
     updates=plan.items.filter(e=>e.action==='overwrite');
     if(updates.length&&!confirm('将更新云端 '+updates.length+' 个同路径文件：\n'+updates.map(e=>e.path).join('\n')+'\n不会删除其他文件。云端若不支持原地覆盖，将明确失败，不自动删除重建。是否继续？')){dsMessage('已取消执行，未上传或覆盖文件。');return;}
     try{localStorage.setItem('drive-sync-root:'+credential,folder);}catch{}
@@ -206,9 +206,10 @@ async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYN
         const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),120000);let r;
         try{const response=await fetch(API_BASE+url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob,signal:controller.signal});try{r=await response.json();}catch{throw Error('上传接口响应无法解析，结果未知，请核对云端，不要重复提交');}if(!response.ok||!r?.success)throw Error(r?.message||'文件块上传失败');}finally{clearTimeout(timer);}
         DRIVE_SYNC.statuses.set(entry.path,`上传块 ${i+1} / ${p.block_num}`);dsPaint();
-      }if(DRIVE_SYNC.stop)break;const r=await operation(entry.path,'finish');DRIVE_SYNC.statuses.set(entry.path,DS_ACTIONS[r.action]||r.action);
+      }if(DRIVE_SYNC.stop)break;const r=await operation(entry.path,'finish');if(r.association_saved!==true||r.verified!==true)throw Error('文件上传结果或本地关联未确认，已停止，请核对云盘，勿重复上传');DRIVE_SYNC.statuses.set(entry.path,(DS_ACTIONS[r.action]||r.action)+' · 本地关联已保存');
     }done++;dsPaint();}
-    dsMessage(DRIVE_SYNC.stop?'已停止后续上传；已完成项保留，未完成项请重新预览。':'同步完成，处理 '+done+' 项；未删除云端其他内容。');
+    const skipped=plan.items.filter(e=>e.kind==='file'&&e.action==='skip').length;
+    dsMessage(DRIVE_SYNC.stop?'已停止后续上传；已完成项及本地关联保留，未完成项请重新核对。':'同步完成，处理 '+done+' 项，跳过 '+skipped+' 个未变化文件；成功文件的本地关联已保存，未删除云端其他内容。');
   }catch(e){DRIVE_SYNC.needsConsent=dsNeedsAuthorization(e.message);if(currentPath)DRIVE_SYNC.statuses.set(currentPath,'失败 / 结果待核对：'+e.message);dsMessage('同步停止：'+e.message+(DRIVE_SYNC.needsConsent?'。请先开通并发布云盘读写权限，点击下方补充用户授权后重新同步。':'。已完成项保留，请核对云端清单后重新同步。'),true);}
   finally{DRIVE_SYNC.busy=false;DRIVE_SYNC.plan=null;dsPaint();}
 }

@@ -6,7 +6,7 @@ use std::{collections::{BTreeMap, HashMap, HashSet}, net::SocketAddr, sync::{Arc
 use crate::error::ApiResponse;
 const BASE: &str = "https://open.feishu.cn";
 const MAX_CHUNK: usize = 8*1024*1024;
-pub async fn capabilities()->Json<ApiResponse<Value>>{ApiResponse::ok(json!({"protocol":2,"identity":"user","scoped_session":true,"build":"drive-user-v2"}))}
+pub async fn capabilities()->Json<ApiResponse<Value>>{ApiResponse::ok(json!({"protocol":2,"identity":"user","scoped_session":true,"build":"drive-user-v3","file_associations":true}))}
 fn operation_label(path:&str)->&'static str{match path{
     "/open-apis/drive/v1/files"=>"读取云盘目录",
     "/open-apis/drive/v1/files/create_folder"=>"创建云盘文件夹",
@@ -71,11 +71,32 @@ pub struct Entry {path:String,kind:String,#[serde(default)]size:u64,#[serde(defa
 #[derive(Deserialize)]
 pub struct Start {credential:String,#[serde(default)]state:String,folder:String,entries:Vec<Entry>}
 #[derive(Clone,Serialize,Deserialize)]
-struct Mark {size:u64,modified:u64,token:String,remote_modified:String}
+struct Mark {size:u64,modified:u64,token:String,remote_modified:String,#[serde(default)]credential:String,#[serde(default)]user:String,#[serde(default)]root:String,#[serde(default)]path:String,#[serde(default)]synced_at:i64,#[serde(default)]verified:bool}
 fn mark_path()->std::path::PathBuf{crate::ws_relay::event_dir().join("drive-sync.json")}
-fn load_marks()->HashMap<String,Mark>{crate::secure_store::read_json(&mark_path()).and_then(|v|serde_json::from_value(v).ok()).unwrap_or_default()}
-fn mark_key(c:&str,state:&str,f:&str,p:&str)->String{json!(["user",c,state,f,p]).to_string()}
-struct Session {credential:String,state:String,root:String,entries:BTreeMap<String,Entry>,folders:HashMap<String,String>,remote:HashMap<String,Value>,plans:HashMap<String,String>,uploads:HashMap<String,Upload>,created:Instant}
+fn load_marks_at(path:&std::path::Path)->Result<HashMap<String,Mark>,String>{
+    if !path.exists(){return Ok(HashMap::new());}
+    let v=crate::secure_store::read_json(path).ok_or("本地云盘关联记录不可读或无法解密，未按空记录处理，请核对后再同步")?;
+    serde_json::from_value(v).map_err(|_|"本地云盘关联记录格式错误，未重新上传".into())
+}
+fn load_marks()->Result<HashMap<String,Mark>,String>{load_marks_at(&mark_path())}
+fn store_marks(path:&std::path::Path,marks:&HashMap<String,Mark>)->Result<(),String>{
+    let text=serde_json::to_string(marks).map_err(|_|"关联记录无法序列化")?;
+    let body=crate::secure_store::seal_line(&text).ok_or("关联记录加密失败，未写入明文")?;
+    write_marks_body(path,&body)
+}
+fn write_marks_body(path:&std::path::Path,body:&str)->Result<(),String>{
+    use std::io::Write;
+    let parent=path.parent().ok_or("关联目录无效")?;std::fs::create_dir_all(parent).map_err(|_|"无法创建本地关联目录")?;
+    let temp=path.with_extension("tmp");let mut f=std::fs::File::create(&temp).map_err(|_|"关联记录暂存文件不可写")?;
+    f.write_all(body.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"关联记录写入失败")?;drop(f);crate::credentials::restrict(&temp);
+    std::fs::rename(&temp,path).map_err(|_|"关联记录无法原子保存".to_string())
+}
+fn mark_key(c:&str,user:&str,f:&str,p:&str)->String{json!(["user-v2",c,user,f,p]).to_string()}
+async fn association_user(c:&reqwest::Client,id:&str,state:&str)->Result<String,String>{
+    let (_,_,app)=crate::credentials::saved_brief().into_iter().find(|x|x.0==id).ok_or("所选凭证不存在")?;
+    crate::http::oauth::scoped_user_identity(c,&app,state).await
+}
+struct Session {credential:String,state:String,user:String,root:String,entries:BTreeMap<String,Entry>,folders:HashMap<String,String>,remote:HashMap<String,Value>,plans:HashMap<String,String>,uploads:HashMap<String,Upload>,completed:HashMap<String,Value>,created:Instant}
 struct Upload {id:String,blocks:u64,block_size:u64,next:u64,received:u64,overwrite:bool,previous:String}
 fn sessions()->&'static Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>{static S:OnceLock<Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>>=OnceLock::new();S.get_or_init(||Mutex::new(HashMap::new()))}
 fn session(id:&str)->Result<Arc<tokio::sync::Mutex<Session>>,String>{sessions().lock().map_err(|_|"同步会话不可用")?.get(id).cloned().ok_or("同步会话过期，请重新预览".into())}
@@ -87,18 +108,21 @@ fn validate_entries(entries:&[Entry])->Result<BTreeMap<String,Entry>,String>{
     Ok(out)
 }
 fn action(e:&Entry,r:Option<&Value>,mark:Option<&Mark>)->String{
+    if mark.is_some_and(|m|!m.verified){return "conflict".into();}
     let Some(r)=r else{return if e.kind=="folder"{"create_folder"}else{"upload"}.into();};
     if r["type"]!=e.kind{return "conflict".into();}
     if e.kind=="folder"{return "reuse_folder".into();}
-    if mark.is_some_and(|m|m.size==e.size&&m.modified==e.modified&&r["token"]==m.token&&r["modified_time"]==m.remote_modified){"skip"}else{"overwrite"}.into()
+    if mark.is_some_and(|m|m.size==e.size&&m.modified==e.modified&&r["token"]==m.token&&m.verified&&!m.remote_modified.is_empty()&&r["modified_time"]==m.remote_modified){"skip"}else if mark.is_some_and(|m|!m.verified&&r["token"]==m.token){"conflict"}else{"overwrite"}.into()
 }
 pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(q):Json<Start>)->Json<ApiResponse<Value>>{
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用云盘同步");}
     let Ok(_permit)=PLAN.try_acquire() else{return ApiResponse::fail("另一项同步预览正在运行，请稍候");};
+    let Ok(_serial)=WRITES.try_acquire() else{return ApiResponse::fail("有云盘上传正在进行，请稍候再核对");};
     let result=async{
         if !token_ok(&q.folder){return Err("目标目录 token 无效".into());}let entries=validate_entries(&q.entries)?;let c=http()?;let t=access(&c,&q.credential,&q.state).await?;
-        let mut s=Session{credential:q.credential,state:q.state,root:q.folder.clone(),entries,folders:HashMap::from([(String::new(),q.folder)]),remote:HashMap::new(),plans:HashMap::new(),uploads:HashMap::new(),created:Instant::now()};
-        let marks=load_marks();let mut plan=Vec::new();let mut children=HashMap::<String,Vec<Value>>::new();
+        let user=association_user(&c,&q.credential,&q.state).await?;
+        let mut s=Session{credential:q.credential,state:q.state,user,root:q.folder.clone(),entries,folders:HashMap::from([(String::new(),q.folder)]),remote:HashMap::new(),plans:HashMap::new(),uploads:HashMap::new(),completed:HashMap::new(),created:Instant::now()};
+        let mut marks=load_marks()?;let mut plan=Vec::new();let mut children=HashMap::<String,Vec<Value>>::new();
         for (path,e) in &s.entries{
             let (parent,name)=path.rsplit_once('/').unwrap_or(("",path.as_str()));
             let mut found=None;let mut duplicates=false;
@@ -106,14 +130,25 @@ pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
                 if !children.contains_key(parent){children.insert(parent.into(),listing(&c,&t,token).await?);}
                 let matched:Vec<_>=children[parent].iter().filter(|v|v["name"]==name).cloned().collect();duplicates=matched.len()>1;found=matched.into_iter().next();
             }
-            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),marks.get(&mark_key(&s.credential,&s.state,&s.root,path)))};
+            let key=mark_key(&s.credential,&s.user,&s.root,path);
+            // Migrate only the exact currently selected old session, never another user.
+            let old_key=json!(["user",s.credential,s.state,s.root,path]).to_string();
+            if !marks.contains_key(&key){if let Some(old)=marks.get(&old_key).cloned(){let mut migrated=old;migrated.verified=!migrated.remote_modified.is_empty();marks.insert(key.clone(),migrated);}}
+            if !duplicates{if let (Some(m),Some(r))=(marks.get_mut(&key),found.as_ref()){
+                if !m.verified&&!m.token.is_empty()&&r["token"]==m.token&&r["type"]=="file"{
+                    if let Some(time)=r["modified_time"].as_str().filter(|v|!v.is_empty()){m.remote_modified=time.into();m.verified=true;}
+                }
+            }}
+            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),marks.get(&key))};
             if e.kind=="folder"&&a=="reuse_folder"{let token=found.as_ref().and_then(|v|v["token"].as_str()).ok_or("云端目录没有 token")?;s.folders.insert(path.clone(),token.into());}
             if let Some(r)=found{s.remote.insert(path.clone(),r);}
             s.plans.insert(path.clone(),a.clone());plan.push(json!({"path":path,"kind":e.kind,"size":e.size,"action":a}));
         }
+        store_marks(&mark_path(),&marks)?; // Preflight storage and persist exact-session migration before cloud writes.
         let id=crate::credentials::random_bytes(24).ok_or("无法创建安全同步会话")?.iter().map(|b|format!("{b:02x}")).collect::<String>();
         let mut all=sessions().lock().map_err(|_|"同步会话不可用")?;all.retain(|_,v|v.try_lock().map(|s|s.created.elapsed()<Duration::from_secs(7200)).unwrap_or(true));all.insert(id.clone(),Arc::new(tokio::sync::Mutex::new(s)));
-        Ok::<_,String>(json!({"session":id,"items":plan,"comparison":"已同步记录按大小和修改时间比较；不删除云端文件"}))
+        let skipped=plan.iter().filter(|e|e["action"]=="skip").count();
+        Ok::<_,String>(json!({"session":id,"items":plan,"skipped_files":skipped,"association":true,"comparison":"按用户、凭证、目标目录和文件相对路径关联，核对大小/修改时间及云端标识；不删除云端文件"}))
     }.await;match result{Ok(v)=>ApiResponse::ok(v),Err(e)=>ApiResponse::fail(e)}
 }
 #[derive(Deserialize)]
@@ -123,6 +158,7 @@ async fn operate(q:Op)->Result<Value,String>{
     let _serial=WRITES.try_acquire().map_err(|_|"另一项云盘操作正在执行，请等待，不要重复提交")?;
     let handle=session(&q.session)?;let mut s=handle.try_lock().map_err(|_|"该同步有操作正在执行，请勿重复提交")?;
     if s.created.elapsed()>Duration::from_secs(7200){return Err("同步会话已过期".into());}
+    if let Some(done)=s.completed.get(&q.path){if done["association_saved"]==true&&done["verified"]==true{return Ok(done.clone());}return Err("此文件已提交完成上传，结果或本地关联尚待核对；不会再次提交上传".into());}
     let e=s.entries.get(&q.path).ok_or("路径不在用户选定清单内")?.clone();let plan=s.plans.get(&q.path).cloned().ok_or("缺少预览计划")?;
     if plan=="conflict"{return Err("云端同名冲突或类型不一致，未上传或覆盖".into());}
     if plan=="skip"{return Ok(json!({"action":"skipped"}));}
@@ -155,13 +191,40 @@ async fn operate(q:Op)->Result<Value,String>{
         },
         "finish"=>{
             let u=s.uploads.get(&q.path).ok_or("请先准备上传")?;if u.next!=u.blocks||u.received!=e.size{return Err("文件块不完整，未完成上传".into());}
-            let d=response(c.post(format!("{BASE}/open-apis/drive/v1/files/upload_finish")).bearer_auth(&t).json(&json!({"upload_id":u.id,"block_num":u.blocks}))).await?;
+            // Another session may have completed the same file since prepare.
+            let key=mark_key(&s.credential,&s.user,&s.root,&q.path);
+            let existing=load_marks()?;
+            if existing.get(&key).is_some_and(|m|!m.verified){return Err("该文件有上次完成上传待核对的关联，不重复提交".into());}
+            let fresh=listing(&c,&t,&parent_token).await?;let matching:Vec<_>=fresh.iter().filter(|v|v["name"]==name).collect();
+            if matching.len()==1&&action(&e,Some(matching[0]),existing.get(&key))=="skip"{
+                let result=json!({"action":"skipped","association_saved":true,"verified":true});s.completed.insert(q.path.clone(),result.clone());s.uploads.remove(&q.path);return Ok(result);
+            }
+            if u.overwrite {if matching.len()!=1||matching[0]["token"]!=u.previous||matching[0]["modified_time"]!=s.remote[&q.path]["modified_time"]{return Err("上传过程中云端原文件已变化，未提交覆盖，请重新核对".into());}}
+            else if !matching.is_empty(){return Err("上传过程中已出现同名文件，未再次完成上传，请重新核对".into());}
+            // Durable intent guards ambiguous finish responses across restarts.
+            let intent=Mark{size:e.size,modified:e.modified,token:String::new(),remote_modified:String::new(),credential:s.credential.clone(),user:s.user.clone(),root:s.root.clone(),path:q.path.clone(),synced_at:chrono::Utc::now().timestamp(),verified:false};
+            let mut intent_marks=load_marks()?;intent_marks.insert(key.clone(),intent);store_marks(&mark_path(),&intent_marks)?;
+            let upload_id=u.id.clone();let blocks=u.blocks;let overwrite=u.overwrite;let previous=u.previous.clone();
+            s.completed.insert(q.path.clone(),json!({"association_saved":false,"verified":false}));
+            let d=response(c.post(format!("{BASE}/open-apis/drive/v1/files/upload_finish")).bearer_auth(&t).json(&json!({"upload_id":upload_id,"block_num":blocks}))).await?;
             let token=d["file_token"].as_str().ok_or("完成上传结果未知，请核对云端清单")?.to_string();
-            if u.overwrite && (token!=u.previous || d["version"].is_null()) {return Err("云端未确认原地更新版本，可能未支持覆盖协议，请核对云端，不会删除或自动重试".into());}
-            let action=if u.overwrite{"overwritten"}else{"uploaded"};
-            let mark=listing(&c,&t,&parent_token).await.ok().and_then(|v|v.into_iter().find(|v|v["token"]==token));
-            if let Some(remote)=mark{let mut marks=load_marks();marks.insert(mark_key(&s.credential,&s.state,&s.root,&q.path),Mark{size:e.size,modified:e.modified,token,remote_modified:remote["modified_time"].as_str().unwrap_or("").into()});let _=crate::secure_store::write_json(&mark_path(),&serde_json::to_value(marks).unwrap());}
-            s.uploads.remove(&q.path);s.plans.insert(q.path,"skip".into());Ok(json!({"action":action}))
+            if overwrite && (token!=previous || d["version"].is_null()) {return Err("云端未确认原地更新版本，可能未支持覆盖协议，请核对云端，不会删除或自动重试".into());}
+            let action=if overwrite{"overwritten"}else{"uploaded"};
+            if !token_ok(&token){return Err("完成上传返回文件标识无效，结果待核对".into());}
+            let mut mark=Mark{size:e.size,modified:e.modified,token:token.clone(),remote_modified:String::new(),credential:s.credential.clone(),user:s.user.clone(),root:s.root.clone(),path:q.path.clone(),synced_at:chrono::Utc::now().timestamp(),verified:false};
+            // Save the confirmed token FIRST, even if cloud metadata verification fails.
+            // Never silently discard associations after a successful remote write.
+            let key=mark_key(&s.credential,&s.user,&s.root,&q.path);
+            let mut marks=load_marks()?;marks.insert(key.clone(),mark.clone());
+            let pending=json!({"action":action,"file_token":token,"association_saved":false,"verified":false});
+            s.completed.insert(q.path.clone(),pending.clone());
+            store_marks(&mark_path(),&marks).map_err(|e|format!("文件已上传（{token}），但本地关联保存失败：{e}；请核对云盘，不能重复上传"))?;
+            let remote=listing(&c,&t,&parent_token).await?.into_iter().find(|v|v["token"]==token).ok_or("文件已上传且关联已保存，但云盘清单尚未返回该文件，请核对后重试（不会重复上传）")?;
+            mark.remote_modified=remote["modified_time"].as_str().unwrap_or("").to_string();
+            if mark.remote_modified.is_empty(){return Err("文件已上传且关联已保存，但云端修改时间未返回，请核对后重试".into());}
+            mark.verified=true;marks.insert(key,mark);store_marks(&mark_path(),&marks).map_err(|e|format!("文件已上传且初始关联已保存，但核验记录保存失败：{e}"))?;
+            let result=json!({"action":action,"file_token":token,"association_saved":true,"verified":true});
+            s.completed.insert(q.path.clone(),result.clone());s.uploads.remove(&q.path);s.plans.insert(q.path,"skip".into());Ok(result)
         },_=>Err("未知同步操作".into())
     }
 }
@@ -189,7 +252,34 @@ mod tests {
  #[test]fn forbidden_reports_exact_stage(){let e=cloud_error(operation_label("/open-apis/drive/v1/files/create_folder"),403,&json!({"code":1061004,"msg":"forbidden"}));assert!(e.contains("创建云盘文件夹"));assert!(e.contains("已授权用户"));assert!(e.contains("编辑权限"));}
  #[test]fn selected_paths_stay_inside_manifest(){for p in ["/etc/passwd","a/../b","a//b","a\\b",".","a/./b"]{assert!(!path_ok(p));}assert!(path_ok("资料/空目录"));}
  #[test]fn parent_manifest_required(){let e=Entry{path:"资料/a.pdf".into(),kind:"file".into(),size:1,modified:1};assert!(validate_entries(&[e.clone()]).is_err());assert!(validate_entries(&[Entry{path:"资料".into(),kind:"folder".into(),size:0,modified:0},e]).is_ok());}
- #[test]fn incremental_and_conflicts(){let e=Entry{path:"a.pdf".into(),kind:"file".into(),size:12,modified:7};let r=json!({"type":"file","token":"x","modified_time":"9"});let m=Mark{size:12,modified:7,token:"x".into(),remote_modified:"9".into()};assert_eq!(action(&e,None,None),"upload");assert_eq!(action(&e,Some(&r),Some(&m)),"skip");assert_eq!(action(&e,Some(&r),None),"overwrite");assert_eq!(action(&e,Some(&json!({"type":"folder"})),None),"conflict");}
+ #[test]fn incremental_and_conflicts(){let e=Entry{path:"a.pdf".into(),kind:"file".into(),size:12,modified:7};let r=json!({"type":"file","token":"x","modified_time":"9"});let m=Mark{size:12,modified:7,token:"x".into(),remote_modified:"9".into(),credential:String::new(),user:String::new(),root:String::new(),path:String::new(),synced_at:0,verified:true};assert_eq!(action(&e,None,None),"upload");assert_eq!(action(&e,Some(&r),Some(&m)),"skip");assert_eq!(action(&e,Some(&r),None),"overwrite");assert_eq!(action(&e,Some(&json!({"type":"folder"})),None),"conflict");}
+ #[test]fn association_scope_is_stable_and_isolated(){
+  assert_eq!(mark_key("app","same-user","root","目录/a.pdf"),mark_key("app","same-user","root","目录/a.pdf"));
+  let key=mark_key("app","u1","root","目录/a.pdf");
+  for other in [mark_key("app","u2","root","目录/a.pdf"),mark_key("app2","u1","root","目录/a.pdf"),mark_key("app","u1","root2","目录/a.pdf"),mark_key("app","u1","root","目录2/a.pdf")]{assert_ne!(key,other);}
+ }
+ #[test]fn confirmed_upload_only_skips_unchanged_file(){
+  let e=Entry{path:"a.pdf".into(),kind:"file".into(),size:12,modified:7};
+  let r=json!({"type":"file","token":"cloud1","modified_time":"9"});
+  let mut m:Mark=serde_json::from_value(json!({"size":12,"modified":7,"token":"cloud1","remote_modified":"9","verified":true})).unwrap();
+  assert_eq!(action(&e,Some(&r),Some(&m)),"skip");m.modified=8;assert_eq!(action(&e,Some(&r),Some(&m)),"overwrite");m.modified=7;
+  assert_eq!(action(&e,Some(&json!({"type":"file","token":"cloud1","modified_time":"10"})),Some(&m)),"overwrite");
+  assert_eq!(action(&e,None,Some(&m)),"upload");m.verified=false;
+  assert_eq!(action(&e,Some(&r),Some(&m)),"conflict");assert_eq!(action(&e,None,Some(&m)),"conflict");
+ }
+ #[test]fn association_persists_and_storage_errors_are_visible(){
+  let dir=std::env::temp_dir().join(format!("drive-association-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));std::fs::create_dir(&dir).unwrap();let path=dir.join("marks.json");
+  let mark:Mark=serde_json::from_value(json!({"size":12,"modified":7,"token":"cloud1","remote_modified":"9","verified":true,"synced_at":123,"path":"目录/a.pdf"})).unwrap();
+  let key=mark_key("app","user","root","目录/a.pdf");let mut marks=HashMap::from([(key.clone(),mark)]);
+  write_marks_body(&path,&serde_json::to_string(&marks).unwrap()).unwrap();assert_eq!(load_marks_at(&path).unwrap()[&key].token,"cloud1");
+  marks.get_mut(&key).unwrap().token="cloud2".into();write_marks_body(&path,&serde_json::to_string(&marks).unwrap()).unwrap();assert_eq!(load_marks_at(&path).unwrap()[&key].token,"cloud2");
+  let blocker=dir.join("not-folder");std::fs::write(&blocker,"x").unwrap();assert!(write_marks_body(&blocker.join("marks"),"{}").is_err());
+  std::fs::write(&path,"broken").unwrap();assert!(load_marks_at(&path).is_err());std::fs::remove_dir_all(&dir).unwrap();
+ }
+ #[test]fn ambiguous_completion_cannot_be_resent(){
+  let code=include_str!("drive_sync.rs").split("#[cfg(test)]").next().unwrap();let guard=code.find("if let Some(done)=s.completed.get(&q.path)").unwrap();let network=code.find("let c=http()?;let t=access(&c,&s.credential").unwrap();assert!(guard<network);
+  assert!(code.contains("intent_marks.insert(key.clone(),intent);store_marks"));assert!(!code.contains("let _=crate::secure_store::write_json"));
+ }
  #[tokio::test]async fn listing_paginates_and_rejects_missing_cursor(){
   for invalid in [false,true]{
    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();

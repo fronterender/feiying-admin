@@ -439,6 +439,12 @@ async fn ensure_session(client: &reqwest::Client, app_id: &str) -> Result<Option
 pub(crate) async fn scoped_user_token(client: &reqwest::Client, app_id: &str, state: &str) -> Result<String, String> {
     Ok(renew(client, app_id, state, 300).await?.token)
 }
+/// Stable identity for local file associations; OAuth state/token can rotate.
+pub(crate) async fn scoped_user_identity(client:&reqwest::Client,app_id:&str,state:&str)->Result<String,String>{
+    let user=renew(client,app_id,state,300).await?;
+    if user.open_id.is_empty(){return Err("用户授权缺少用户标识，请在凭证管理中核对授权后重试".into());}
+    Ok(user.open_id)
+}
 
 /// 按凭证取回已授权会话：页面刷新、服务重启后都能找回 uat（必要时自动续期）。
 pub async fn session(
