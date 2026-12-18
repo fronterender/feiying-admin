@@ -41,8 +41,8 @@ async function runHanaBaseSelftest(){
  check('输入连接后自动检测多维表格名称并加载数据表',()=>tableCalls.length===1&&tableCalls[0]==='basefixture'&&el('base').value==='basefixture'&&el('base-detected').textContent.includes('已识别多维表格：模拟SAP同步表')&&el('base-detected').classList.contains('ok')&&!!el('base-detected').querySelector('.hb-base-found-icon svg')&&el('base-detected').querySelector('.hb-base-found-name')?.textContent==='模拟SAP同步表'&&el('table').options.length===2&&el('status').textContent.includes('已检测到多维表格「模拟SAP同步表」')&&writes===0);
  check('多维表格内必须选择目标数据表',()=>el('table').value===''&&el('start').disabled&&!el('base-input').disabled);
  el('table').value='tblfixture';el('table').onchange();await el('preview-button').onclick();
- check('预览匹配已有字段、展示新增字段，不自动写入',()=>previews===1&&writes===0&&!el('start').disabled&&el('preview').textContent.includes('新增字段'));
- check('转换后样例保留编号并显示数字',()=>el('preview').textContent.includes('0000000001')&&el('preview').textContent.includes('12.25'));
+ check('SAP预览仅展示统计与索引提示，不展示字段映射表且不自动写入',()=>previews===1&&writes===0&&!el('start').disabled&&el('preview').textContent.includes('缺少字段')&&!el('preview').querySelector('.hb-map-wrap')&&!el('preview').querySelector('table.hana-grid'));
+ check('SAP预览不再展示转换后的前5行样例',()=>!el('preview').textContent.includes('转换后的前5行预览')&&!el('preview').textContent.includes('0000000001')&&!el('preview').textContent.includes('12.25'));
  await el('start').onclick();check('确认后串行追加并更新进度',()=>writes===2&&JSON.stringify(offsets)==='[0,1]'&&el('status').textContent.includes('同步完成')&&el('status').textContent.includes('2 / 2'));
  check('结束后禁止重复点击同一同步',()=>el('start').disabled);
  check('弹窗有同步数据和同步历史两个页签',()=>!!el('tab-history')&&el('history-panel').hidden&&!el('sync-panel').hidden);

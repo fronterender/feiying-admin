@@ -1,7 +1,7 @@
 /* =========================================================
    MD 邮箱本地邮件缓存
-   - 登录 / 刷新账号后缓存显示文件夹的目录层级、全部邮件内容与附件
-   - 数据收集只从该缓存读取邮件与附件，不再调用 /collect 或邮箱接口
+   - 建立连接后后台并发仅缓存显示文件夹的目录层级与邮件KEY列表（不加载附件）
+   - 数据收集按KEY查询本地解析缓存，未命中时按需并发解析邮件表格并回写缓存
    ========================================================= */
 (function (scope) {
   'use strict';
@@ -12,8 +12,18 @@
   const DB = 'platform-mail-cache', VERSION = 'v1';
   const STORE_META = 'meta', STORE_MAILS = 'mails', STORE_INVENTORY = 'inventory', STORE_ATTACHMENT = 'attachments', STORE_KEYLISTS = 'keylists', STORE_PARSED = 'parsed';
   const STORES = [STORE_META, STORE_MAILS, STORE_INVENTORY, STORE_ATTACHMENT, STORE_KEYLISTS, STORE_PARSED];
-  const LIST_LIMIT = 200, ATTACHMENT_CONCURRENCY = 6;
+  const LIST_LIMIT = 200, ATTACHMENT_CONCURRENCY = 6, KEY_CACHE_CONCURRENCY = 4, MAIL_COLLECT_CONCURRENCY = 4;
   const activeSyncs = new Map(), keySyncs = new Map();
+  const parsedLocks = new Map(), keyListLocks = new Map();
+  function withLock(map, lockKey, fn) {
+    const previous = map.get(lockKey) || Promise.resolve();
+    const current = previous.catch(() => {}).then(fn);
+    const guard = current.catch(() => {});
+    map.set(lockKey, guard);
+    return current.finally(() => { if (map.get(lockKey) === guard) map.delete(lockKey); });
+  }
+  const withParsedKeyLock = (account, key, fn) => withLock(parsedLocks, parsedKey(account, key), fn);
+  const withKeyListLock = (account, fn) => withLock(keyListLocks, accountKey(account), fn);
   const statuses = new Map();
   const logs = new Map(), LOG_LIMIT = 3000, logListeners = new Set();
   function emitLog(account, message, extra = {}) {
@@ -368,15 +378,17 @@
   }
 
   async function runPool(items, limit, worker) {
-    let next = 0;
-    const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    let next = 0, firstError = null;
+    const count = Math.min(Math.max(1, Number(limit) || 1), items.length);
+    const runners = Array.from({ length: count }, async () => {
       while (true) {
         const i = next++;
         if (i >= items.length) return;
-        await worker(items[i], i);
+        try { await worker(items[i], i); } catch (e) { if (!firstError) firstError = e; }
       }
     });
     await Promise.all(runners);
+    if (firstError) throw firstError;
   }
 
   async function cleanupStale(db, account, allowedFolders, validInv, validAtt) {
@@ -514,21 +526,10 @@
 
   function syncInBackground(account, options = {}) {
     if (!account) return Promise.resolve(null);
-    if (activeSyncs.has(account)) {
-      const running = activeSyncs.get(account);
-      if (!options.force) return running;
-      return running.catch(() => {}).then(() => syncInBackground(account, { ...options, force: false }));
-    }
-    const promise = doSync(account, options)
-      .then(meta => meta)
-      .catch(e => {
-        emitStatus(account, { phase: 'error', text: '本地缓存失败 · ' + e.message, title: e.message }, true);
-        throw e;
-      })
-      .finally(() => { activeSyncs.delete(account); });
-    activeSyncs.set(account, promise);
-    promise.catch(() => {});
-    return promise;
+    return syncKeyListInBackground(account, options).catch(e => {
+      emitStatus(account, { phase: 'error', text: '邮件KEY缓存失败 · ' + e.message, title: e.message }, true);
+      throw e;
+    });
   }
 
   async function readMeta(account) {
@@ -548,48 +549,64 @@
 
   async function ensureSynced(account, options = {}) {
     const progress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
-    const running = activeSyncs.get(account);
-    if (running) {
-      const started = Date.now();
-      const reportWait = () => {
-        const status = statuses.get(String(account || ''));
-        const sec = Math.max(0, Math.floor((Date.now() - started) / 1000));
-        const elapsed = sec >= 60 ? Math.floor(sec / 60) + '分' + (sec % 60) + '秒' : sec + '秒';
-        progress('正在等待本地邮件缓存完成…' + (status?.text ? ' · ' + status.text : '') + ' · 已等待 ' + elapsed);
-      };
-      reportWait();
-      const timer = setInterval(reportWait, 1000);
-      try { await running; } catch (e) {} finally { clearInterval(timer); }
-    }
-    let meta = await readMeta(account);
-    let wantFolders = Array.isArray(options.folders) ? options.folders.slice() : (Array.isArray(runtime()?.folders) ? runtime().folders.slice() : []);
-    const wantDisplay = Array.isArray(options.displayFolders) ? options.displayFolders.slice() : (Array.isArray(runtime()?.displayFolders) ? runtime().displayFolders.slice() : null);
-    if (Array.isArray(wantDisplay)) {
-      const visible = folder => wantDisplay.some(root => folder.name === root || (folder.delimiter && folder.name.startsWith(root + folder.delimiter)));
-      wantFolders = wantFolders.filter(visible);
-    }
-    const same = !!meta && sameFolderNames(meta.folders, wantFolders) && ((meta.display_folders == null && wantDisplay == null) || sameStrings(meta.display_folders, wantDisplay));
-    if (meta && same) return meta;
-    if (!wantFolders.length) {
-      if (meta && Array.isArray(meta.folders) && meta.folders.length) return meta;
-      throw Error('本地邮件缓存为空，请登录邮箱并刷新账号完成缓存后重试');
-    }
-    progress('本地邮件缓存未就绪，正在缓存显示文件夹下的全部邮件…');
-    await syncInBackground(account, { ...options, folders: wantFolders, displayFolders: wantDisplay, onProgress: progress });
-    meta = await readMeta(account);
-    if (!meta) throw Error('本地邮件缓存尚未完成，请刷新账号后重试');
-    return meta;
+    progress('正在后台并发缓存邮件KEY列表（不加载附件）…');
+    await syncKeyListInBackground(account, options);
+    const rec = await dbGet(await openDb(), STORE_KEYLISTS, accountKey(account));
+    if (!rec) throw Error('本地邮件KEY缓存尚未完成，请刷新账号后重试');
+    return rec;
   }
 
   async function scopesFor(account, roots) {
-    const meta = await readMeta(account);
-    if (!meta || !Array.isArray(meta.folders) || !meta.folders.length) return null;
+    const db = await openDb();
+    const rec = await dbGet(db, STORE_KEYLISTS, accountKey(account));
+    const meta = rec ? null : await readMeta(account);
+    const folders = Array.isArray(rec?.folders) ? rec.folders : meta?.folders;
+    if (!folders || !Array.isArray(folders) || !folders.length) return null;
     if (!Array.isArray(roots) || !roots.length) return [];
-    return folderScope(meta.folders, roots);
+    return folderScope(folders, roots);
   }
 
   function issueOf(folder, mail, file, message) {
     return { folder, uid: mail?.uid, subject: mail?.subject || '', file, message };
+  }
+
+  async function supplementKeyList(account, db, scopeNodes, onProgress = () => {}) {
+    const accountChanged = () => { const m = runtime(); return !!(m && m.active && m.active !== account); };
+    let keyRecord = await dbGet(db, STORE_KEYLISTS, accountKey(account));
+    let keyFolders = Array.isArray(keyRecord?.folders) ? keyRecord.folders.slice() : [];
+    let keyMap = new Map(keyFolders.map(f => [f.name, f]));
+    const missing = scopeNodes.filter(node => node.selectable !== false && !keyMap.has(node.name));
+    if (!missing.length) return { keyRecord, keyFolders, keyMap };
+    let aborted = false;
+    const fetched = new Array(missing.length);
+    await runPool(missing, KEY_CACHE_CONCURRENCY, async (node, idx) => {
+      if (accountChanged()) { aborted = true; fetched[idx] = { aborted: true }; return; }
+      onProgress('本地邮件KEY列表缺少目录，正在读取 ' + node.name + ' 邮件信息（不加载附件）…');
+      try {
+        const rec = await fetchAllMails(account, node.name);
+        const mails = rec.items.map(keyMailEntry);
+        fetched[idx] = { name: node.name, entry: { name: node.name, delimiter: node.delimiter || '', selectable: true, mails } };
+        emitLog(account, '补充邮件KEY列表 · ' + node.name + ' · ' + mails.length + ' 封（未加载附件）', { kind: 'key-cache', folder: node.name });
+      } catch (e) { fetched[idx] = { name: node.name, error: e.message }; }
+    });
+    if (aborted || accountChanged()) throw Error('邮箱账号已切换，已停止收集');
+    const failure = fetched.find(x => x?.error);
+    if (failure) throw Error('读取目录 ' + failure.name + ' 邮件信息失败：' + failure.error);
+    await withKeyListLock(account, async () => {
+      const latest = await dbGet(db, STORE_KEYLISTS, accountKey(account));
+      const folders = Array.isArray(latest?.folders) ? latest.folders.slice() : keyFolders.slice();
+      const map = new Map(folders.map(f => [f.name, f]));
+      for (const item of fetched) if (item?.entry && !map.has(item.entry.name)) { folders.push(item.entry); map.set(item.entry.name, item.entry); }
+      folders.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      const rec = { ...(latest || {}), version: VERSION, account, syncedAt: Date.now(),
+        displayFolders: latest?.displayFolders ?? runtime()?.displayFolders ?? null, folders,
+        ...(latest?.hierarchy ? { hierarchy: latest.hierarchy } : {}),
+        totalMails: folders.reduce((n, f) => n + (f.mails?.length || 0), 0),
+        keys: folders.flatMap(f => (f.mails || []).map(m => m.key)) };
+      await dbPut(db, STORE_KEYLISTS, accountKey(account), rec);
+      keyRecord = rec; keyFolders = folders; keyMap = map;
+    });
+    return { keyRecord, keyFolders, keyMap };
   }
 
   async function syncKeyListInBackground(account, options = {}) {
@@ -608,29 +625,39 @@
       if (!isActive()) throw Error('邮箱账号已切换，已停止缓存');
       const tree = buildFolderTree(folders, display);
       const selectable = tree.nodes.filter(n => n.selectable !== false);
-      const keyFolders = [], errors = [];
-      let total = 0, done = 0;
-      emitStatus(account, { phase: 'syncing', text: '正在缓存邮件KEY索引 0/' + selectable.length + ' 个文件夹 · 不加载附件', title: '后台缓存邮件名、收件时间、发件人KEY列表（不加载附件）' }, true);
-      emitLog(account, '开始后台缓存邮件KEY列表 · ' + selectable.length + ' 个文件夹（仅邮件名/时间/发件人，不加载附件）', { kind: 'key-cache' });
-      for (const folder of selectable) {
-        if (!isActive()) throw Error('邮箱账号已切换，已停止缓存');
+      const results = new Array(selectable.length);
+      let done = 0, total = 0, aborted = false;
+      emitStatus(account, { phase: 'syncing', text: '正在并发缓存邮件KEY索引 0/' + selectable.length + ' 个文件夹 · 不加载附件', title: '后台并发缓存邮件名、收件时间、发件人KEY列表（不加载附件）' }, true);
+      emitLog(account, '开始后台并发缓存邮件KEY列表 · ' + selectable.length + ' 个文件夹 · 并发 ' + Math.min(KEY_CACHE_CONCURRENCY, selectable.length) + '（仅邮件名/时间/发件人，不加载附件）', { kind: 'key-cache' });
+      await runPool(selectable, KEY_CACHE_CONCURRENCY, async (folder, index) => {
+        if (!isActive()) { aborted = true; results[index] = { aborted: true }; return; }
+        let result;
         try {
           const rec = await fetchAllMails(account, folder.name);
           const mails = rec.items.map(keyMailEntry);
-          keyFolders.push({ name: folder.name, delimiter: folder.delimiter || '', selectable: true, mails });
-          total += mails.length;
+          result = { folder, mails };
           emitLog(account, '缓存邮件KEY列表 · ' + folder.name + ' · ' + mails.length + ' 封邮件（未加载附件）', { kind: 'key-cache', folder: folder.name });
         } catch (e) {
-          errors.push({ folder: folder.name, message: e.message });
+          result = { folder, error: e.message };
           emitLog(account, '缓存邮件KEY列表失败 · ' + folder.name + ' · ' + e.message, { kind: 'key-cache', status: 'error', folder: folder.name });
         }
+        results[index] = result;
         done++;
-        emitStatus(account, { phase: 'syncing', text: '正在缓存邮件KEY索引 ' + done + '/' + selectable.length + ' 个文件夹 · ' + total + ' 封邮件', title: '后台缓存邮件KEY列表，不加载附件' });
+        total += result.mails ? result.mails.length : 0;
+        emitStatus(account, { phase: 'syncing', text: '正在并发缓存邮件KEY索引 ' + done + '/' + selectable.length + ' 个文件夹 · ' + total + ' 封邮件', title: '后台并发缓存邮件KEY列表，不加载附件' });
+      });
+      if (aborted || !isActive()) throw Error('邮箱账号已切换，已停止缓存');
+      const keyFolders = [], errors = [];
+      for (let i = 0; i < selectable.length; i++) {
+        const folder = selectable[i], result = results[i];
+        if (!result) continue;
+        if (result.mails) keyFolders.push({ name: folder.name, delimiter: folder.delimiter || '', selectable: true, mails: result.mails });
+        else if (result.error) errors.push({ folder: folder.name, message: result.error });
       }
       const record = { version: VERSION, account, syncedAt: Date.now(), displayFolders: display, folders: keyFolders, hierarchy: tree.hierarchy, totalMails: total, keys: keyFolders.flatMap(f => f.mails.map(m => m.key)), errors };
-      await dbPut(db, STORE_KEYLISTS, accountKey(account), record);
+      await withKeyListLock(account, async () => { await dbPut(db, STORE_KEYLISTS, accountKey(account), record); });
       emitStatus(account, { phase: errors.length ? 'partial' : 'ready', text: (errors.length ? '邮件KEY索引部分完成' : '邮件KEY索引已就绪') + ' · ' + total + ' 封邮件（未加载附件）', title: '仅缓存邮件名、收件时间、发件人KEY列表，不加载附件；数据收集命中缓存时直接使用解析结果' }, true);
-      emitLog(account, '邮件KEY列表缓存完成 · ' + total + ' 封邮件' + (errors.length ? ' · ' + errors.length + ' 个文件夹失败' : ''), { kind: 'key-cache', status: errors.length ? 'error' : 'done' });
+      emitLog(account, '邮件KEY列表缓存完成 · ' + total + ' 封邮件' + (errors.length ? ' · ' + errors.length + ' 个文件夹失败' : '') + ' · 并发 ' + Math.min(KEY_CACHE_CONCURRENCY, selectable.length), { kind: 'key-cache', status: errors.length ? 'error' : 'done' });
       return record;
     })();
     keySyncs.set(account, promise);
@@ -639,66 +666,85 @@
   }
 
   async function collectSubtree(account, root, onProgress = () => {}, logistics = false) {
-    if (account !== runtime()?.active && runtime()?.active) throw Error('邮箱账号已切换，已停止收集');
+    const accountChanged = () => { const m = runtime(); return !!(m && m.active && m.active !== account); };
+    if (accountChanged()) throw Error('邮箱账号已切换，已停止收集');
     const roots = Array.isArray(root) ? root : [root];
     if (!roots.length) throw Error('请至少选择一个文件夹');
-    const allFolders = runtime()?.folders?.length ? runtime().folders : ((await readMeta(account))?.folders || []);
-    const scopeNodes = folderScope(allFolders, roots);
     const db = await openDb();
-    let keyRecord = await dbGet(db, STORE_KEYLISTS, accountKey(account));
-    const keyFolders = Array.isArray(keyRecord?.folders) ? keyRecord.folders.slice() : [];
-    const keyMap = new Map(keyFolders.map(f => [f.name, f]));
-    let keyChanged = !keyRecord;
-    for (const node of scopeNodes) {
-      if (node.selectable === false || keyMap.has(node.name)) continue;
-      onProgress('本地邮件KEY列表缺少目录，正在读取 '+node.name+' 邮件信息（不加载附件）…');
-      const rec = await fetchAllMails(account, node.name);
-      const mails = rec.items.map(keyMailEntry);
-      const entry = { name: node.name, delimiter: node.delimiter || '', selectable: true, mails };
-      keyFolders.push(entry); keyMap.set(node.name, entry); keyChanged = true;
-      emitLog(account, '补充邮件KEY列表 · ' + node.name + ' · ' + mails.length + ' 封（未加载附件）', { kind: 'key-cache', folder: node.name });
-    }
-    if (keyChanged) {
-      keyRecord = { version: VERSION, account, syncedAt: Date.now(), displayFolders: keyRecord?.displayFolders ?? runtime()?.displayFolders ?? null, folders: keyFolders, totalMails: keyFolders.reduce((n, f) => n + (f.mails?.length || 0), 0), keys: keyFolders.flatMap(f => (f.mails || []).map(m => m.key)) };
-      await dbPut(db, STORE_KEYLISTS, accountKey(account), keyRecord);
-    }
-    emitLog(account, '开始扫描所选文件夹 · ' + roots.join('、') + ' · 共 ' + scopeNodes.length + ' 个目录', { kind: 'scan', roots });
-    const parts = [], issues = [], attachments = [], bodyTables = [], folderReports = [];
-    let scanned = 0, excelFiles = 0, parsedFiles = 0, attachmentCount = 0;
-    for (const folder of scopeNodes) {
-      const name = folder.name;
-      if (folder.selectable === false) { folderReports.push({ folder: name, selectable: false, scanned_mail: 0, status: 'container' }); continue; }
-      let count = 0, bad = false;
-      const entry = keyMap.get(name);
-      if (!entry) { bad = true; issues.push(issueOf(name, null, '本地缓存', '该目录尚未缓存邮件信息')); folderReports.push({ folder: name, selectable: true, scanned_mail: 0, status: 'failed' }); continue; }
-      const items = Array.isArray(entry.mails) ? entry.mails : [];
-      for (const mail of items) {
-        if (account !== runtime()?.active && runtime()?.active) throw Error('邮箱账号已切换，已停止收集');
-        count++; scanned++;
-        const key = mail.key || mailKeyOf(mail);
-        const mailLog = { kind: 'scan-mail', folder: name, uid: mail.uid, subject: mail.subject || '', key };
-        let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
-        let bundle = parsedRecord?.generic;
-        const hit = !!bundle;
-        if (!bundle) {
-          bundle = await parseMailBundle(account, name, mail, 'generic', db, onProgress);
-          const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', generic: bundle };
-          await dbPut(db, STORE_PARSED, parsedKey(account, key), updated);
-        }
-        if (bundle.errors?.length) bad = true;
-        for (const part of bundle.parts || []) parts.push({ folder: name, data: part });
-        for (const bt of bundle.bodyTables || []) bodyTables.push({ ...bt, folder: name });
-        for (const diag of bundle.attachments || []) attachments.push({ ...diag, folder: name, uid: mail.uid, subject: mail.subject || '' });
-        for (const er of bundle.errors || []) issues.push(issueOf(name, mail, er.file || '邮件内容', er.message || '解析失败'));
-        const counts = bundle.counts || {};
-        excelFiles += Number(counts.excel_files) || 0; parsedFiles += Number(counts.parsed_files) || 0; attachmentCount += Number(counts.attachment_count) || 0;
-        const qualifying = (Number(counts.excel_files) || 0) > 0 || (Number(counts.body_table_count) || 0) > 0;
-        const outcome = hit ? '命中KEY缓存，直接返回解析结果' : 'KEY缓存不存在，已解析并更新缓存';
-        emitLog(account, '读取邮件 · ' + name + ' · UID ' + mail.uid + ' · ' + (mail.subject || '（无主题）') + ' · ' + outcome + ' · ' + (!qualifying ? '不符合（无 Excel/正文表格）' : '符合候选条件（Excel ' + (Number(counts.excel_files) || 0) + ' 个，正文表格 ' + (Number(counts.body_table_count) || 0) + ' 份）'), { ...mailLog, status: qualifying ? (bundle.errors?.length ? 'error' : 'candidate') : 'skip' });
+    let keyRecordInit = await dbGet(db, STORE_KEYLISTS, accountKey(account));
+    const allFolders = runtime()?.folders?.length ? runtime().folders : (keyRecordInit?.folders || (await readMeta(account))?.folders || []);
+    const scopeNodes = folderScope(allFolders, roots);
+    const { keyRecord, keyFolders, keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress);
+    emitLog(account, '开始并发扫描所选文件夹 · ' + roots.join('、') + ' · 共 ' + scopeNodes.length + ' 个目录 · 并发 ' + MAIL_COLLECT_CONCURRENCY, { kind: 'scan', roots });
+    const issues = [];
+    const scopeStates = scopeNodes.map(node => {
+      const state = { folder: node.name, selectable: node.selectable !== false, count: 0, bad: false, status: '', missing: false, items: [] };
+      if (node.selectable === false) { state.status = 'container'; return state; }
+      const entry = keyMap.get(node.name);
+      if (!entry) {
+        state.status = 'failed'; state.missing = true; state.bad = true;
+        issues.push(issueOf(node.name, null, '本地缓存', '该目录尚未缓存邮件信息'));
+        return state;
       }
-      folderReports.push({ folder: name, selectable: true, scanned_mail: count, status: bad ? 'partial' : 'scanned' });
+      state.items = Array.isArray(entry.mails) ? entry.mails : [];
+      return state;
+    });
+    const tasks = [];
+    for (const state of scopeStates) {
+      if (state.selectable === false || state.missing) continue;
+      for (const mail of state.items) tasks.push({ folder: state.folder, mail });
     }
-    if (account !== runtime()?.active && runtime()?.active) throw Error('邮件账号已切换，已停止收集');
+    const results = new Array(tasks.length);
+    let completed = 0, aborted = false;
+    await runPool(tasks, MAIL_COLLECT_CONCURRENCY, async (task, idx) => {
+      if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
+      const { folder: name, mail } = task;
+      const key = mail.key || mailKeyOf(mail);
+      const mailLog = { kind: 'scan-mail', folder: name, uid: mail.uid, subject: mail.subject || '', key };
+      let bundle, hit;
+      try {
+        const got = await withParsedKeyLock(account, key, async () => {
+          let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
+          let b = parsedRecord?.generic;
+          if (b) return { bundle: b, hit: true };
+          b = await parseMailBundle(account, name, mail, 'generic', db, onProgress);
+          const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', generic: b };
+          await dbPut(db, STORE_PARSED, parsedKey(account, key), updated);
+          return { bundle: b, hit: false };
+        });
+        bundle = got.bundle; hit = got.hit;
+      } catch (e) { throw e; }
+      if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
+      results[idx] = { folder: name, mail, bundle, hit, key, mailLog };
+      completed++;
+      const counts = bundle.counts || {};
+      const qualifying = (Number(counts.excel_files) || 0) > 0 || (Number(counts.body_table_count) || 0) > 0;
+      const outcome = hit ? '命中KEY缓存，直接返回解析结果' : 'KEY缓存不存在，已解析并更新缓存';
+      emitLog(account, '读取邮件 · ' + name + ' · UID ' + mail.uid + ' · ' + (mail.subject || '（无主题）') + ' · ' + outcome + ' · ' + (!qualifying ? '不符合（无 Excel/正文表格）' : '符合候选条件（Excel ' + (Number(counts.excel_files) || 0) + ' 个，正文表格 ' + (Number(counts.body_table_count) || 0) + ' 份）'), { ...mailLog, status: qualifying ? (bundle.errors?.length ? 'error' : 'candidate') : 'skip' });
+    });
+    if (aborted || accountChanged()) throw Error('邮箱账号已切换，已停止收集');
+    const parts = [], attachments = [], bodyTables = [];
+    let scanned = 0, excelFiles = 0, parsedFiles = 0, attachmentCount = 0;
+    const stateByName = new Map(scopeStates.map(st => [st.folder, st]));
+    for (const result of results) {
+      if (!result || result.aborted) continue;
+      const state = stateByName.get(result.folder);
+      if (state) state.count++;
+      scanned++;
+      const bundle = result.bundle;
+      if (bundle.errors?.length && state) state.bad = true;
+      for (const part of bundle.parts || []) parts.push({ folder: result.folder, data: part });
+      for (const bt of bundle.bodyTables || []) bodyTables.push({ ...bt, folder: result.folder });
+      for (const diag of bundle.attachments || []) attachments.push({ ...diag, folder: result.folder, uid: result.mail.uid, subject: result.mail.subject || '' });
+      for (const er of bundle.errors || []) issues.push(issueOf(result.folder, result.mail, er.file || '邮件内容', er.message || '解析失败'));
+      const counts = bundle.counts || {};
+      excelFiles += Number(counts.excel_files) || 0; parsedFiles += Number(counts.parsed_files) || 0; attachmentCount += Number(counts.attachment_count) || 0;
+    }
+    const folderReports = scopeStates.map(state => state.selectable === false
+      ? { folder: state.folder, selectable: false, scanned_mail: 0, status: 'container' }
+      : state.missing ? { folder: state.folder, selectable: true, scanned_mail: 0, status: 'failed' }
+      : { folder: state.folder, selectable: true, scanned_mail: state.count, status: state.bad ? 'partial' : 'scanned' });
+    if (accountChanged()) throw Error('邮件账号已切换，已停止收集');
     const merged = mlMergeCollections(parts);
     merged.scope = folderReports;
     merged.issues = issues;
@@ -718,72 +764,106 @@
 
   async function collectLingyun(account, roots, onProgress = () => {}, rawRange = null) {
     if (typeof MLLingyun === 'undefined') throw Error('凌云商务规则未加载，请刷新页面');
-    if (account !== runtime()?.active && runtime()?.active) throw Error('邮箱账号已切换');
+    const accountChanged = () => { const m = runtime(); return !!(m && m.active && m.active !== account); };
+    if (accountChanged()) throw Error('邮箱账号已切换');
     const range = mlNormalizeTimeRange(rawRange);
-    const allFolders = runtime()?.folders?.length ? runtime().folders : ((await readMeta(account))?.folders || []);
-    const scopeNodes = folderScope(allFolders, roots);
+    const rootList = Array.isArray(roots) ? roots : [roots];
     const db = await openDb();
-    let keyRecord = await dbGet(db, STORE_KEYLISTS, accountKey(account));
-    const keyFolders = Array.isArray(keyRecord?.folders) ? keyRecord.folders.slice() : [];
-    const keyMap = new Map(keyFolders.map(f => [f.name, f]));
-    let keyChanged = !keyRecord;
-    for (const node of scopeNodes) {
-      if (node.selectable === false || keyMap.has(node.name)) continue;
-      onProgress('本地邮件KEY列表缺少目录，正在读取 '+node.name+' 邮件信息（不加载附件）…');
-      const rec = await fetchAllMails(account, node.name);
-      const mails = rec.items.map(keyMailEntry);
-      const entry = { name: node.name, delimiter: node.delimiter || '', selectable: true, mails };
-      keyFolders.push(entry); keyMap.set(node.name, entry); keyChanged = true;
-      emitLog(account, '补充邮件KEY列表 · ' + node.name + ' · ' + mails.length + ' 封（未加载附件）', { kind: 'key-cache', folder: node.name });
-    }
-    if (keyChanged) {
-      keyRecord = { version: VERSION, account, syncedAt: Date.now(), displayFolders: keyRecord?.displayFolders ?? runtime()?.displayFolders ?? null, folders: keyFolders, totalMails: keyFolders.reduce((n, f) => n + (f.mails?.length || 0), 0), keys: keyFolders.flatMap(f => (f.mails || []).map(m => m.key)) };
-      await dbPut(db, STORE_KEYLISTS, accountKey(account), keyRecord);
-    }
-    const parts = [], issues = [], attachments = [], folderReports = [];
-    let scanned = 0, matched = 0, excelFiles = 0, parsedFiles = 0, metadataMissing = 0, attachmentCount = 0;
-    for (const folder of scopeNodes) {
-      const name = folder.name;
-      if (folder.selectable === false) { folderReports.push({ folder: name, selectable: false, scanned_mail: 0, status: 'container' }); continue; }
-      let count = 0, bad = false;
-      const problem = (mail, file, message) => { bad = true; issues.push(issueOf(name, mail, file, message)); };
-      const entry = keyMap.get(name);
-      if (!entry) { problem(null, '本地缓存', '该目录尚未缓存邮件信息'); folderReports.push({ folder: name, selectable: true, scanned_mail: 0, status: 'failed' }); continue; }
-      const mails = Array.isArray(entry.mails) ? entry.mails : [];
-      for (const mail of mails) {
-        if (account !== runtime()?.active && runtime()?.active) throw Error('邮箱账号已切换');
-        if (!Number.isSafeInteger(mail.uid) || mail.uid < 1) { problem(mail, '邮件信息', '缺少UID，未读取'); continue; }
-        count++; scanned++;
+    let keyRecordInit = await dbGet(db, STORE_KEYLISTS, accountKey(account));
+    const allFolders = runtime()?.folders?.length ? runtime().folders : (keyRecordInit?.folders || (await readMeta(account))?.folders || []);
+    const scopeNodes = folderScope(allFolders, rootList);
+    const { keyRecord, keyFolders, keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress);
+    const issues = [];
+    const scopeStates = scopeNodes.map(node => {
+      const state = { folder: node.name, selectable: node.selectable !== false, count: 0, bad: false, status: '', missing: false, items: [] };
+      if (node.selectable === false) { state.status = 'container'; return state; }
+      const entry = keyMap.get(node.name);
+      if (!entry) {
+        state.status = 'failed'; state.missing = true; state.bad = true;
+        issues.push(issueOf(node.name, null, '本地缓存', '该目录尚未缓存邮件信息'));
+        return state;
+      }
+      state.items = Array.isArray(entry.mails) ? entry.mails : [];
+      return state;
+    });
+    const tasks = [];
+    let scanned = 0, matched = 0;
+    for (const state of scopeStates) {
+      if (state.selectable === false || state.missing) continue;
+      const name = state.folder;
+      for (const mail of state.items) {
+        if (accountChanged()) throw Error('邮箱账号已切换');
+        if (!Number.isSafeInteger(mail.uid) || mail.uid < 1) {
+          state.bad = true; issues.push(issueOf(name, mail, '邮件信息', '缺少UID，未读取')); continue;
+        }
+        state.count++; scanned++;
         const lingLog = { kind: 'scan-mail', folder: name, uid: mail.uid, subject: mail.subject || '', key: mail.key || mailKeyOf(mail) };
-        onProgress('本地缓存 · 凌云商务 · 扫描 ' + name + ' · 已检查 ' + scanned + ' 封 · 标题匹配 ' + matched + ' 封');
-        if (range && !mlMailInTimeRange(mail.date, range)) { emitLog(account, '读取邮件 · '+name+' · UID '+mail.uid+' · '+(mail.subject || '（无主题）')+' · 不符合（时间筛选外）', { ...lingLog, status: 'skip' }); continue; }
-        if (!MLLingyun.matchesSubject(mail.subject)) { emitLog(account, '读取邮件 · '+name+' · UID '+mail.uid+' · '+(mail.subject || '（无主题）')+' · 不符合（标题不含“凌云光技术股份有限公司”）', { ...lingLog, status: 'skip' }); continue; }
+        if (range && !mlMailInTimeRange(mail.date, range)) {
+          emitLog(account, '读取邮件 · ' + name + ' · UID ' + mail.uid + ' · ' + (mail.subject || '（无主题）') + ' · 不符合（时间筛选外）', { ...lingLog, status: 'skip' }); continue;
+        }
+        if (!MLLingyun.matchesSubject(mail.subject)) {
+          emitLog(account, '读取邮件 · ' + name + ' · UID ' + mail.uid + ' · ' + (mail.subject || '（无主题）') + ' · 不符合（标题不含“凌云光技术股份有限公司”）', { ...lingLog, status: 'skip' }); continue;
+        }
         matched++;
-        let info = { folder: name, uid: mail.uid, subject: mail.subject || '', sent_at: normalizeSentAt(mail.date), from: mail.from || '',
+        onProgress('本地缓存 · 凌云商务 · 扫描 ' + name + ' · 已检查 ' + scanned + ' 封 · 标题匹配 ' + matched + ' 封');
+        const info = { folder: name, uid: mail.uid, subject: mail.subject || '', sent_at: normalizeSentAt(mail.date), from: mail.from || '',
           ...(Array.isArray(mail.to_addresses) ? { to_addresses: mail.to_addresses } : typeof mail.to === 'string' ? { to: mail.to } : {}),
           ...(Array.isArray(mail.cc_addresses) ? { cc_addresses: mail.cc_addresses } : typeof mail.cc === 'string' ? { cc: mail.cc } : {}) };
-        const key = mail.key || mailKeyOf(mail);
-        let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
-        let bundle = parsedRecord?.business;
-        const hit = !!bundle;
-        if (!bundle) {
-          bundle = await parseMailBundle(account, name, mail, 'business', db, onProgress);
-          const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', business: bundle };
-          await dbPut(db, STORE_PARSED, parsedKey(account, key), updated);
-        }
-        info = { ...info, ...(bundle.meta || {}) };
-        if (!(Array.isArray(info.to_addresses) || typeof info.to === 'string') || !(Array.isArray(info.cc_addresses) || typeof info.cc === 'string')) metadataMissing++;
-        if (bundle.errors?.length) for (const er of bundle.errors) problem(mail, er.file || '正文/附件扫描', er.message || '解析失败');
-        const mailRows = (bundle.parts || []).reduce((n, p) => n + (Array.isArray(p?.tables?.rows) ? p.tables.rows.length : 0), 0);
-        if (mailRows === 0) parts.push({ folder: name, data: { matching_mail: 1, excel_files: 0, parsed_files: 0, attachment_count: 0, issue_count: 0, issues: [], sources: [{ ...info }], sn: { fields: [], rows: [] }, shipping: { fields: [], rows: [] }, tables: { fields: [], rows: [{ source: 0, line: 1, cells: [] }] } } });
-        for (const part of bundle.parts || []) parts.push({ folder: name, data: part });
-        for (const diag of bundle.attachments || []) { attachments.push({ ...diag, folder: name, uid: mail.uid, subject: mail.subject || '', ...info }); }
-        const counts = bundle.counts || {};
-        excelFiles += Number(counts.excel_files) || 0; parsedFiles += Number(counts.parsed_files) || 0; attachmentCount += Number(counts.attachment_count) || 0;
-        emitLog(account, '读取邮件 · '+name+' · UID '+mail.uid+' · '+(mail.subject || '（无主题）')+' · '+(hit?'命中KEY缓存，直接返回解析结果':'KEY缓存不存在，已解析并更新缓存')+' · 符合（标题匹配）', { ...lingLog, status: 'candidate' });
+        tasks.push({ folder: name, mail, key: mail.key || mailKeyOf(mail), lingLog, info });
       }
-      folderReports.push({ folder: name, selectable: true, scanned_mail: count, status: bad ? 'partial' : 'scanned' });
     }
+    const results = new Array(tasks.length);
+    let aborted = false;
+    await runPool(tasks, MAIL_COLLECT_CONCURRENCY, async (task, idx) => {
+      if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
+      const { folder: name, mail, key, lingLog, info: baseInfo } = task;
+      let got;
+      try {
+        got = await withParsedKeyLock(account, key, async () => {
+          let parsedRecord = await dbGet(db, STORE_PARSED, parsedKey(account, key));
+          let b = parsedRecord?.business;
+          if (b) return { bundle: b, hit: true };
+          b = await parseMailBundle(account, name, mail, 'business', db, onProgress);
+          const updated = { ...(parsedRecord || {}), key, updatedAt: Date.now(), subject: mail.subject || '', date: mail.date || '', from: mail.from || '', business: b };
+          await dbPut(db, STORE_PARSED, parsedKey(account, key), updated);
+          return { bundle: b, hit: false };
+        });
+      } catch (e) { throw e; }
+      if (accountChanged()) { aborted = true; results[idx] = { aborted: true }; return; }
+      const bundle = got.bundle;
+      const info = { ...baseInfo, ...(bundle.meta || {}) };
+      const metadataMissing = !(Array.isArray(info.to_addresses) || typeof info.to === 'string') || !(Array.isArray(info.cc_addresses) || typeof info.cc === 'string');
+      const errs = bundle.errors || [];
+      const mailRows = (bundle.parts || []).reduce((n, part) => n + (Array.isArray(part?.tables?.rows) ? part.tables.rows.length : 0), 0);
+      const localParts = [];
+      if (mailRows === 0) localParts.push({ folder: name, data: { matching_mail: 1, excel_files: 0, parsed_files: 0, attachment_count: 0, issue_count: 0, issues: [], sources: [{ ...info }], sn: { fields: [], rows: [] }, shipping: { fields: [], rows: [] }, tables: { fields: [], rows: [{ source: 0, line: 1, cells: [] }] } } });
+      for (const part of bundle.parts || []) localParts.push({ folder: name, data: part });
+      const localAttachments = (bundle.attachments || []).map(diag => ({ ...diag, folder: name, uid: mail.uid, subject: mail.subject || '', ...info }));
+      const counts = bundle.counts || {};
+      results[idx] = { folder: name, mail, bundle, hit: got.hit, info, metadataMissing, errors: errs, parts: localParts, attachments: localAttachments, counts, lingLog };
+      emitLog(account, '读取邮件 · ' + name + ' · UID ' + mail.uid + ' · ' + (mail.subject || '（无主题）') + ' · ' + (got.hit ? '命中KEY缓存，直接返回解析结果' : 'KEY缓存不存在，已解析并更新缓存') + ' · 符合（标题匹配）', { ...lingLog, status: 'candidate' });
+    });
+    if (aborted || accountChanged()) throw Error('邮箱账号已切换');
+    const parts = [], attachments = [], folderStates = scopeStates;
+    let excelFiles = 0, parsedFiles = 0, metadataMissing = 0;
+    const stateByName = new Map(scopeStates.map(st => [st.folder, st]));
+    for (const result of results) {
+      if (!result || result.aborted) continue;
+      const state = stateByName.get(result.folder);
+      if (result.errors?.length) {
+        if (state) state.bad = true;
+        for (const er of result.errors) issues.push(issueOf(result.folder, result.mail, er.file || '正文/附件扫描', er.message || '解析失败'));
+      }
+      for (const part of result.parts || []) parts.push(part);
+      for (const diag of result.attachments || []) attachments.push(diag);
+      if (result.metadataMissing) metadataMissing++;
+      const counts = result.counts || {};
+      excelFiles += Number(counts.excel_files) || 0; parsedFiles += Number(counts.parsed_files) || 0;
+    }
+    const folderReports = folderStates.map(state => state.selectable === false
+      ? { folder: state.folder, selectable: false, scanned_mail: 0, status: 'container' }
+      : state.missing ? { folder: state.folder, selectable: true, scanned_mail: 0, status: 'failed' }
+      : { folder: state.folder, selectable: true, scanned_mail: state.count, status: state.bad ? 'partial' : 'scanned' });
     const merged = mlMergeCollections(parts);
     merged.scope = folderReports; merged.issues = issues; merged.issue_count = issues.length;
     const records = merged.tables.rows.map(row => {
