@@ -1425,7 +1425,7 @@ function mlMergeCollections(parts) {
 }
 function mlParseExcelInWorker(bytes,info) {
   return new Promise((resolve,reject)=>{
-    const worker=new Worker(new URL('js/mail-excel-worker.js?v=19',location.href));
+    const worker=new Worker(new URL('js/mail-excel-worker.js?v=20',location.href));
     const timer=setTimeout(()=>{worker.terminate();reject(Error('Excel解析超时，已停止该附件，未影响其他文件'));},45000);
     const done=()=>{clearTimeout(timer);worker.terminate();};
     worker.onmessage=e=>{done();if(e.data.success)resolve(e.data.data);else reject(Error(e.data.message||'Excel解析失败'));};
@@ -1670,6 +1670,37 @@ async function mlKyQueryWaybills(waybills,onProgress=()=>{}) {
   }
   return found;
 }
+const ML_SHIPPING_EXTRA_FIELDS=['CRM合同号','SAP订单号','签单客户名称','跨越运单号','跨越发出日期','跨越签收日期','邮件主题','主题','提货日期','签收单：Y/N','维护人','维护时间','签收单问题反馈与跟进','跟进人','是否已补直发','补直发日期'];
+function mlShippingLookupKey(account){return JSON.stringify(['shipping-excel-lookup-v1',String(account||'')]);}
+function mlShippingMatchKey(value){return String(value??'').trim();}
+function mlShippingSubject(value){const text=String(value??''),prefix=/回复\s*[:：]/.exec(text);return prefix?text.slice(prefix.index+prefix[0].length):text;}
+function mlBuildShippingLookup(records){
+  const pool=new Map();for(const r of records||[]){const key=mlShippingMatchKey(r.key);if(!key)continue;const values=(r.values||[]).map(String);if(values.length!==3)throw Error('关联数据必须有三个目标字段');if(!pool.has(key))pool.set(key,new Map());pool.get(key).set(JSON.stringify(values),values);}
+  const matches=new Map(),conflicts=new Set();for(const [key,values]of pool)if(values.size===1)matches.set(key,[...values.values()][0]);else conflicts.add(key);
+  return {matches,conflicts};
+}
+function mlEnrichShippingWithLookup(report,lookup){
+  const shipping=report?.shipping;if(!shipping||!Array.isArray(shipping.fields)||!Array.isArray(shipping.rows))return {report,stats:{matched:0,unmatched:0,conflict:0}};
+  const fields=shipping.fields.slice(),idx={},fieldKey=v=>String(v??'').normalize('NFKC').replace(/\s/g,'').toUpperCase();for(const name of ML_SHIPPING_EXTRA_FIELDS){let i=fields.findIndex(f=>fieldKey(f)===fieldKey(name));if(i<0){i=fields.length;fields.push(name);}else fields[i]=name;idx[name]=i;}
+  const npaCols=fields.map((f,i)=>String(f).replace(/\s/g,'').toUpperCase()==='NPA'?i:-1).filter(i=>i>=0);
+  const map=mlBuildShippingLookup(lookup?.records||[]);const stats={matched:0,unmatched:0,conflict:0,missingNpa:!npaCols.length};
+  const rows=shipping.rows.map(row=>{const cells=new Map(row.cells||[]),keys=[...new Set(npaCols.map(i=>mlShippingMatchKey(cells.get(i))).filter(Boolean))];const values=new Map();let conflict=false;
+    for(const key of keys){if(map.conflicts.has(key))conflict=true;const hit=map.matches.get(key);if(hit)values.set(JSON.stringify(hit),hit);}
+    if(values.size>1)conflict=true;
+    // Clear only values previously supplied by our lookup when the lookup is replaced.
+    for(const [name,previous]of Object.entries(row.lookup_values||{}))if(cells.get(idx[name])===previous)cells.delete(idx[name]);
+    const lookup_values={};if(!conflict&&values.size===1){const hit=[...values.values()][0];ML_SHIPPING_EXTRA_FIELDS.slice(0,3).forEach((name,i)=>{cells.set(idx[name],hit[i]);lookup_values[name]=hit[i];});stats.matched++;}else if(conflict)stats.conflict++;else stats.unmatched++;
+    const get=name=>String(cells.get(fields.indexOf(name))||'');
+    const source=report.sources?.[row.source]||{};
+    const billing=get('快递单号')||get('运单号'),sent=get('发货日期'),received=get('收件日期');
+    // Existing source metadata is authoritative only when it provides a value.
+    for(const [name,value]of [['跨越运单号',billing],['跨越发出日期',sent],['跨越签收日期',received],['邮件主题',source.subject||'']])if(value)cells.set(idx[name],value);
+    cells.set(idx['主题'],mlShippingSubject(source.subject??get('邮件主题')));
+    for(const name of ML_SHIPPING_EXTRA_FIELDS)if(!cells.has(idx[name]))cells.set(idx[name],'');
+    return {...row,lookup_values,lookup_status:conflict?'conflict':values.size===1?'matched':'unmatched',cells:[...cells].sort((a,b)=>a[0]-b[0])};
+  });return {report:{...report,shipping:{...shipping,fields,rows},shipping_lookup_stats:stats},stats};
+}
+function mlShippingLookupNote(stats,loaded){return ' · Excel关联'+(loaded?'：匹配 '+stats.matched+' 行、未匹配 '+stats.unmatched+' 行、冲突 '+stats.conflict+' 行'+(stats.missingNpa?'（未找到NPA列）':''):'：未上传关联Excel，CRM等字段保留原值或留空');}
 async function mlEnrichShippingWithKy(report,logisticsTable,onProgress=()=>{}) {
   const shipping=report?.shipping;
   if(!shipping||!Array.isArray(shipping.fields)||!Array.isArray(shipping.rows))return {report,stats:{logisticsAvailable:false,matched:0,queried:0,error:''}};
@@ -1721,16 +1752,35 @@ function mlKyEnrichStatusNote(st) {
   if(st.matched)return ' · 匹配快递单号 '+st.matched+' 行 · 已查询 '+st.queried+' 个单号并更新发货日期/收件日期/状态';
   return st.logisticsAvailable?' · 匹配快递单号 0 行':' · 匹配快递单号 0 行（未找到跨越物流截图结果，请先执行跨越物流截图）';
 }
+function mlShippingPickupDate(value){
+  const text=String(value??'').trim(),m=/^(\d{4})-(\d{2})-(\d{2})(?=$|[T\s])/.exec(text);if(!m)return '';
+  const y=Number(m[1]),month=Number(m[2]),day=Number(m[3]),date=new Date(Date.UTC(y,month-1,day));
+  return date.getUTCFullYear()===y&&date.getUTCMonth()===month-1&&date.getUTCDate()===day?m[0]:'';
+}
+function mlEnrichShippingPickup(report,logisticsTable,sources=[]){
+  const shipping=report?.shipping;if(!Array.isArray(shipping?.fields)||!Array.isArray(shipping?.rows))return {report,stats:{matched:0,unmatched:0,conflict:0}};
+  const fields=shipping.fields.slice();let col=fields.findIndex(f=>String(f).replace(/\s/g,'')==='提货日期');if(col<0){col=fields.length;fields.push('提货日期');}else fields[col]='提货日期';
+  const deliveryCols=fields.map((f,i)=>mlKyFieldKind(f)==='送货单号'?i:-1).filter(i=>i>=0),logFields=logisticsTable?.fields||[],logCols=logFields.map((f,i)=>mlKyFieldKind(f)==='送货单号'?i:-1).filter(i=>i>=0),dates=new Map();
+  for(const row of logisticsTable?.rows||[]){const cells=new Map(row.cells||[]),keys=logCols.flatMap(i=>mlKyTokens(cells.get(i))).map(v=>v.replace(/\s+/g,'').toUpperCase());
+    const refs=row.sources||[row.source],values=refs.map(i=>mlShippingPickupDate(sources[i]?.sent_at)).filter(Boolean);
+    for(const key of keys){if(!dates.has(key))dates.set(key,new Set());for(const date of values)dates.get(key).add(date);}
+  }
+  const stats={matched:0,unmatched:0,conflict:0};const rows=shipping.rows.map(row=>{const cells=new Map(row.cells||[]),keys=deliveryCols.flatMap(i=>mlKyTokens(cells.get(i))).map(v=>v.replace(/\s+/g,'').toUpperCase()),values=new Set(keys.flatMap(k=>[...(dates.get(k)||[])]));
+    let pickupDate='';if(values.size===1){pickupDate=[...values][0];cells.set(col,pickupDate);stats.matched++;}else{if(values.size>1)stats.conflict++;else stats.unmatched++;if(row.pickup_date&&cells.get(col)===row.pickup_date)cells.set(col,'');else if(!cells.has(col))cells.set(col,'');}
+    return {...row,pickup_date:pickupDate,pickup_status:values.size===1?'matched':values.size>1?'conflict':'unmatched',cells:[...cells].sort((a,b)=>a[0]-b[0])};
+  });return {report:{...report,shipping:{...shipping,fields,rows},shipping_pickup_stats:stats},stats};
+}
+function mlShippingPickupNote(stats){return ' · 提货日期：匹配 '+stats.matched+' 行、未匹配 '+stats.unmatched+' 行、日期冲突 '+stats.conflict+' 行';}
 async function mlFindLogisticsTableForShipping(states,account,roots,range) {
   const current=states?.logistics?.report;
-  if(current&&Array.isArray(current.logistics?.rows)&&current.logistics.rows.length)return {table:current.logistics,source:'current'};
+  if(current&&Array.isArray(current.logistics?.rows)&&current.logistics.rows.length)return {table:current.logistics,sources:current.sources||[],source:'current'};
   try{
     const cached=await mlCollectCacheGet(mlCollectCacheKey(account,'logistics'));
     if(!cached||!mlCollectCacheValid('logistics',cached.data)||!cached.data.logistics?.rows?.length)return null;
     const selectedRoots=mlCollectCacheRoots(roots||[]);
     const rootMatch=!selectedRoots.length||(Array.isArray(cached.roots)&&mlCollectCacheRoots(cached.roots).join('\n')===selectedRoots.join('\n'));
     const rangeMatch=mlTimeRangeKey(cached.range)===mlTimeRangeKey(range);
-    if(rootMatch&&(rangeMatch||!selectedRoots.length))return {table:cached.data.logistics,source:'cache'};
+    if(rootMatch&&(rangeMatch||!selectedRoots.length))return {table:cached.data.logistics,sources:cached.data.sources||[],source:'cache'};
     return null;
   }catch(e){return null;}
 }
@@ -1826,8 +1876,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.53';
-  dialog.title='邮件数据收集 6.53 · 三项目独立清缓存、双结果缓存与扫描明细';
+  dialog.dataset.collectVersion='6.56';
+  dialog.title='邮件数据收集 6.56 · 送货单号关联提货日期、关联Excel与扫描明细';
   const collectFolders = mlVisibleFolders();
   dialog.innerHTML = `
     <form class="ml-collect-form">
@@ -1836,7 +1886,7 @@ function mlCollectOpen() {
         <div class="ml-collect-head-actions"><button class="ml-btn ml-copy-log" type="button" data-copy-log-top disabled>复制 LOG</button><button class="ml-btn ml-ky-open" type="button" data-ky-query><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5 21 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>查询快递单号</span></button><button class="ml-btn ml-base-sync" type="button" data-base-sync><svg viewBox="0 0 28 28" width="20" height="20" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="6" fill="#7C5CFF"/><path d="M14 6.5 16.5 9 14 11.5 11.5 9zM14 16.5 16.5 19 14 21.5 11.5 19zM9 11.5 11.5 14 9 16.5 6.5 14zM19 11.5 21.5 14 19 16.5 16.5 14z" fill="#fff"/></svg><span>同步至多维表格</span></button><button class="ml-btn" type="button" data-close>关闭</button></div>
       </header>
       <div class="ml-collect-controls ml-collect-project-controls">
-        ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${collectFolders.map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${kind==='shipping_sn'&&f.name===ML.folder?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div></div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}">执行</button></div><button class="ml-btn ml-collect-clear-cache" type="button" data-project-clear="${kind}" aria-label="清空${mlEsc(label)}缓存" title="仅清空当前邮箱此项目的解析缓存与面板结果，不删除邮件或同步历史">清空缓存</button><div class="ml-time-filter" role="group" aria-label="${label}时间筛选" title="按邮件发送时间筛选，起止日期均包含当天；留空表示不限时间"><span class="ml-time-label">时间筛选</span><input type="date" data-time-from="${kind}" data-project="${kind}" aria-label="${label}开始日期" title="开始日期（含当天）"><span aria-hidden="true">至</span><input type="date" data-time-to="${kind}" data-project="${kind}" aria-label="${label}结束日期" title="结束日期（含当天）"><button class="ml-btn ml-time-clear" type="button" data-time-clear="${kind}" data-project="${kind}" aria-label="清空${label}时间筛选" title="清空${label}时间筛选">清空</button></div></div>`).join('')}
+        ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${collectFolders.map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${kind==='shipping_sn'&&f.name===ML.folder?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div></div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}">执行</button></div><button class="ml-btn ml-collect-clear-cache" type="button" data-project-clear="${kind}" aria-label="清空${mlEsc(label)}缓存" title="仅清空当前邮箱此项目的解析缓存与面板结果，不删除邮件或同步历史">清空缓存</button>${kind==='shipping_sn'?'<button class="ml-btn ml-shipping-lookup-upload" type="button" data-shipping-upload>上传 Excel</button><input type="file" data-shipping-file accept=".xlsx,.xls,.xlsm,.xlsb,.xltx,.xltm" hidden>':''}<div class="ml-time-filter" role="group" aria-label="${label}时间筛选" title="按邮件发送时间筛选，起止日期均包含当天；留空表示不限时间"><span class="ml-time-label">时间筛选</span><input type="date" data-time-from="${kind}" data-project="${kind}" aria-label="${label}开始日期" title="开始日期（含当天）"><span aria-hidden="true">至</span><input type="date" data-time-to="${kind}" data-project="${kind}" aria-label="${label}结束日期" title="结束日期（含当天）"><button class="ml-btn ml-time-clear" type="button" data-time-clear="${kind}" data-project="${kind}" aria-label="清空${label}时间筛选" title="清空${label}时间筛选">清空</button></div></div>`).join('')}
       </div>
       <div class="ml-collect-status-row"><p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "执行时按目录复用IMAP长连接，批量读取邮件信息；发货&SN按发件人、主题、邮件大小、完整发送时间组成KEY，符合或不符合条件的成功结果均缓存，命中不再解析正文和附件。"}</p><span class="ml-cache-option">按邮件KEY自动复用解析缓存（发货SN：发件人＋主题＋大小＋发送时间）</span></div>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
@@ -1901,7 +1951,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.53/cache15；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.56/cache15；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
@@ -1918,6 +1968,9 @@ function mlCollectOpen() {
   const lingyunTablist=dialog.querySelector('.ml-lingyun-tabs'),lingyunTabs=[...lingyunTablist.querySelectorAll('[role=tab]')];
   let lingyunFilter='contains';const lingyunPages={contains:0,other:0};
   const account = ML.active;
+  const shippingUpload=dialog.querySelector('[data-shipping-upload]'),shippingFile=dialog.querySelector('[data-shipping-file]');
+  let shippingLookup=null,lookupLoading=true;
+  const lookupReady=(demo?Promise.resolve(null):mlCollectCacheGet(mlShippingLookupKey(account))).then(value=>{shippingLookup=value;}).catch(e=>{shippingUpload.title='读取上次关联Excel失败：'+e.message;}).finally(()=>{lookupLoading=false;syncOptions();});
   const size = 40;
   const folderChoices=[...dialog.querySelectorAll('[data-collect-root]')];
   const timeInputs=[...dialog.querySelectorAll('[data-time-from],[data-time-to]')];
@@ -1932,7 +1985,7 @@ function mlCollectOpen() {
   const projectForKey=k=>k==='sn'||k==='shipping'?'shipping_sn':k;
   const projectTitle=p=>p==='shipping_sn'?'发货&SN表汇总':p==='logistics'?'跨越物流截图':'凌云商务';
   const pages = { sn: 0, shipping: 0,lingyun:0,logistics:0 };
-  const syncOptions=()=>{const selected=selectedOptions();for(const button of clearButtons)button.disabled=busy||clearing;for(const input of timeInputs)input.disabled=busy;for(const clear of dialog.querySelectorAll('[data-time-clear]'))clear.disabled=busy;for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||clearing||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
+  const syncOptions=()=>{shippingUpload.disabled=busy||clearing||lookupLoading;shippingUpload.textContent=lookupLoading?'加载 Excel…':shippingLookup?'更换 Excel':'上传 Excel';if(shippingLookup)shippingUpload.title='已保存关联表：'+shippingLookup.filename+' · '+shippingLookup.records.length+' 行（当前邮箱）';const selected=selectedOptions();for(const button of clearButtons)button.disabled=busy||clearing;for(const input of timeInputs)input.disabled=busy;for(const clear of dialog.querySelectorAll('[data-time-clear]'))clear.disabled=busy;for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||clearing||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
   function paintDiagnostics(){
     const state=states[projectForKey(key)],report=state?.report;
     status.textContent=state?.status||'当前任务：'+projectTitle(projectForKey(key))+'。执行时读取所选文件夹及全部子文件夹的最新邮件列表，按邮件KEY复用解析缓存；未命中才解析正文表格、普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式。仅更新当前任务，其他任务结果保留。';
@@ -1984,7 +2037,7 @@ function mlCollectOpen() {
       const tabData=states[projectForKey(tab.dataset.key)]?.report;
       tab.textContent = titles[tab.dataset.key] + (tabData ? `（${tabData[tab.dataset.key]?.record_count??tabData[tab.dataset.key]?.rows?.length??0}）` : "");
     });
-    exportArea.hidden=false;exportButton.disabled=busy||!table?.rows?.length;exportButton.textContent=key==='lingyun'?'导出当前面板 Excel（两个 Sheet）':'导出当前面板 Excel';exportButton.title=busy?'请等待归集完成':!table?.rows?.length?'当前面板没有可导出的数据':key==='lingyun'?'导出凌云商务两类全部记录（两个 Sheet），不限当前分类或页码':'导出当前面板的全部记录，不限当前分页'+(state?.warn?'；本次扫描未完成或保留上次结果':'');
+    exportArea.hidden=false;exportButton.disabled=busy||clearing||!table?.rows?.length;exportButton.textContent=key==='lingyun'?'导出当前面板 Excel（两个 Sheet）':'导出当前面板 Excel';exportButton.title=busy?'请等待归集完成':!table?.rows?.length?'当前面板没有可导出的数据':key==='lingyun'?'导出凌云商务两类全部记录（两个 Sheet），不限当前分类或页码':'导出当前面板的全部记录，不限当前分页'+(state?.warn?'；本次扫描未完成或保留上次结果':'');
     setPage(currentPage());jump.hidden=true;jumpInput.disabled=jumpButton.disabled=true;jumpInput.setCustomValidity('');
     lingyunTablist.hidden=key!=='lingyun';
     for(const tab of lingyunTabs){const selected=tab.dataset.lingyunFilter===lingyunFilter;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;const count=(states.lingyun?.report?.lingyun?.rows||[]).filter(row=>row.group===tab.dataset.lingyunFilter).length;tab.textContent=(tab.dataset.lingyunFilter==='contains'?'包含 ':'不包含 ')+'amyliang@tencent.com（'+count+'）';}
@@ -2023,7 +2076,7 @@ function mlCollectOpen() {
     paintPager(table.rows.length);
   }
 
-  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab=key;try{if(busy)throw Error('当前归集正在执行，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',source:titles[tab],cacheKey:mlBaseCacheKey(account,tab),snapshot:()=>mlBaseSnapshot(states[projectForKey(tab)]?.report,tab,titles[tab],demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
+  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab=key;try{if(busy||clearing)throw Error('正在执行或导入Excel，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',source:titles[tab],cacheKey:mlBaseCacheKey(account,tab),snapshot:()=>mlBaseSnapshot(states[projectForKey(tab)]?.report,tab,titles[tab],demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
   dialog.querySelector("[data-ky-query]").onclick = () => mlKyQueryOpen();
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
   dialog.addEventListener("close", () => { liveLogging=false;clearInterval(liveHeartbeat);unsubMailLog();dialog.remove(); }, { once: true });
@@ -2041,7 +2094,7 @@ function mlCollectOpen() {
   for(const tab of lingyunTabs){tab.onclick=()=>{lingyunFilter=tab.dataset.lingyunFilter;paint();};tab.onkeydown=event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const next=event.key==='Home'?lingyunTabs[0]:event.key==='End'?lingyunTabs[1]:lingyunTabs[1-lingyunTabs.indexOf(tab)];next.click();next.focus();};}
   function jumpToPage(){if(busy||!currentRows().length)return;const count=pageCount(),raw=jumpInput.value.trim(),page=Number(raw);if(!/^\d+$/.test(raw)||!Number.isSafeInteger(page)||page<1||page>count){jumpInput.setCustomValidity('请输入1到'+count+'之间的整数页码');jumpInput.reportValidity();return;}jumpInput.setCustomValidity('');setPage(page-1);paint();}
   jumpButton.onclick=jumpToPage;jumpInput.oninput=()=>jumpInput.setCustomValidity('');jumpInput.onkeydown=event=>{if(event.key==='Enter'){event.preventDefault();jumpToPage();}};
-  exportButton.onclick=()=>{if(busy)return;try{const tab=key,state=states[projectForKey(tab)],report=state?.report;if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开数据收集');const retained=!!state.warn&&!report?.issue_count;const name=tab==='lingyun'?mlDownloadLingyunExcel(report,!!demo,retained):mlDownloadPanelExcel(report,tab,!!demo,retained);const rows=report[tab]?.rows?.length||0;status.textContent='已发起下载：'+name+' · '+(tab==='lingyun'?'两个Sheet共 '+rows+' 条':'共 '+rows+' 行')+(state.warn?' · 仅已取得的数据或保留的上次结果，扫描未完整':'')+(tab==='lingyun'&&report.metadata_missing?' · 收件/抄送元数据未完整':'');status.classList.toggle('warn',!!state.warn||(tab==='lingyun'&&!!report.metadata_missing));}catch(e){status.textContent='导出失败：'+e.message;status.classList.add('warn');}};
+  exportButton.onclick=()=>{if(busy||clearing)return;try{const tab=key,state=states[projectForKey(tab)],report=state?.report;if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开数据收集');const retained=!!state.warn&&!report?.issue_count;const name=tab==='lingyun'?mlDownloadLingyunExcel(report,!!demo,retained):mlDownloadPanelExcel(report,tab,!!demo,retained);const rows=report[tab]?.rows?.length||0;status.textContent='已发起下载：'+name+' · '+(tab==='lingyun'?'两个Sheet共 '+rows+' 条':'共 '+rows+' 行')+(state.warn?' · 仅已取得的数据或保留的上次结果，扫描未完整':'')+(tab==='lingyun'&&report.metadata_missing?' · 收件/抄送元数据未完整':'');status.classList.toggle('warn',!!state.warn||(tab==='lingyun'&&!!report.metadata_missing));}catch(e){status.textContent='导出失败：'+e.message;status.classList.add('warn');}};
   pager.querySelectorAll("[data-step]").forEach((button) => {
     button.onclick = () => {if(busy||button.disabled||!currentRows().length)return;setPage(currentPage()+Number(button.dataset.step));paint();};
   });
@@ -2075,6 +2128,7 @@ function mlCollectOpen() {
       if(liveLogging){const brief=String(text||'').replace(/ · 已等待 .*$/,'');if(brief&&brief!==liveLastProgress){liveLastProgress=brief;appendLiveLog({at:Date.now(),message:'[进度] '+brief,status:brief.includes('等待')?'wait':'progress'});}}
     };
     try {
+      if(target==='shipping_sn')await lookupReady;
       let r,cacheNote='';
       // Always enumerate the selected folders again so new mail is not hidden by
       // an old whole-panel snapshot. Per-mail KEY/value cache avoids re-parsing.
@@ -2092,11 +2146,13 @@ function mlCollectOpen() {
         const found=await mlFindLogisticsTableForShipping(states,account,selections().logistics,mlNormalizeTimeRange(ranges.logistics));
         const enriched=await mlEnrichShippingWithKy(data,found?.table||null,reportProgress);
         data=enriched.report;kyNote=mlKyEnrichStatusNote(enriched.stats);
+        const pickup=mlEnrichShippingPickup(data,found?.table||null,found?.sources||[]);data=pickup.report;kyNote+=mlShippingPickupNote(pickup.stats);
         data=mlEnrichSnWithShippingPo(data).report;
       }
+      if(target==='shipping_sn'){await lookupReady;const linked=mlEnrichShippingWithLookup(data,shippingLookup);data=linked.report;kyNote+=mlShippingLookupNote(linked.stats,!!shippingLookup);}
       if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
       if(target==='shipping_sn')for(const row of data.mail_results||[])scannedMails.set(JSON.stringify([row.folder,row.uid]),row);
-      states[target]={report:data,warn:data.issue_count>0,status:''};
+      states[target]={report:data,warn:data.issue_count>0||(target==='shipping_sn'&&(data.shipping_lookup_stats?.conflict>0||data.shipping_pickup_stats?.conflict>0)),status:''};
       for(const tabKey of target==='shipping_sn'?['sn','shipping']:[target])pages[tabKey]=0;
       if(target==='lingyun'){lingyunPages.contains=lingyunPages.other=0;}
       let cacheOut='';
@@ -2106,6 +2162,11 @@ function mlCollectOpen() {
           try{await mlCollectCachePut(mlCollectCacheKey(account,target),{roots:mlCollectCacheRoots(chosen),range:range||{from:'',to:''},savedAt:Date.now(),data});cacheOut=' · 已保存到本地缓存';}
           catch(e){cacheOut=' · 本地缓存保存失败：'+e.message;}
         }else cacheOut=' · 本次未完整完成，未覆盖本地缓存';
+      }
+      if(target==='logistics'&&states.shipping_sn?.report){
+        const prev=states.shipping_sn,pickup=mlEnrichShippingPickup(prev.report,data.logistics,data.sources||[]);
+        states.shipping_sn={...prev,report:pickup.report,warn:!!prev.warn||pickup.stats.conflict>0,status:prev.status+mlShippingPickupNote(pickup.stats)};
+        if(!demo){try{const saved=await mlCollectCacheGet(mlCollectCacheKey(account,'shipping_sn'));if(saved&&!saved.data?.issue_count)await mlCollectCachePut(mlCollectCacheKey(account,'shipping_sn'),{...saved,data:mlEnrichShippingPickup(saved.data,data.logistics,data.sources||[]).report,savedAt:Date.now()});}catch(e){kyNote+=' · 提货日期面板缓存保存失败：'+e.message;}}
       }
       const failedDirs=(data.scope||[]).filter(s=>s.status==='failed').length;
       states[target].status = projectTitle(target)+' · '+`扫描 ${data.scope?.length||1} 个目录 · ${failedDirs?'已读取 ':''}${data.matching_mail} 封邮件${failedDirs?'（'+failedDirs+' 个目录读取失败，邮件总数未知）':''} · ${data.attachment_count??data.excel_files} 个附件 · 缓存命中 ${data.cache_hits||0} 封 · 本次解析 ${data.cache_misses||0} 封 · 找到 ${data.excel_files} 个 Excel · 成功读取 ${data.parsed_files} 个` +
@@ -2137,6 +2198,26 @@ function mlCollectOpen() {
       key=target==='shipping_sn'?'sn':target;paint();toast(projectTitle(target)+'缓存已清空');
     }catch(e){states[target]={...states[target],warn:true,status:'清空缓存未完整完成：'+e.message+'；请核对后再执行。'};key=target==='shipping_sn'?'sn':target;paint();}
     finally{clearing=false;button.textContent='清空缓存';syncOptions();}
+  };
+  shippingUpload.onclick=()=>{if(!busy&&!clearing&&!lookupLoading)shippingFile.click();};
+  shippingFile.onchange=async()=>{
+    const file=shippingFile.files?.[0];if(!file||busy||clearing)return;
+    clearing=true;syncOptions();
+    try{
+      if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开数据收集');
+      if(!mlIsExcelFile(file.name))throw Error('请选择Excel文件');if(!file.size||file.size>32*1024*1024)throw Error('Excel为空或超过32MiB');
+      const parsed=await mlParseExcelInWorker(await file.arrayBuffer(),{mode:'shipping-lookup',file:file.name});
+      const next={filename:file.name,records:parsed.records,tables:parsed.tables,savedAt:Date.now()};
+      if(account!==ML.active||demo!==ML.demo||!dialog.isConnected)throw Error('页面或邮箱账号已变化，未保存关联Excel');
+      const previous=states.shipping_sn||{},linked=previous.report?mlEnrichShippingWithLookup(previous.report,next):null;
+      if(!demo){await mlCollectCachePut(mlShippingLookupKey(account),next);}
+      shippingLookup=next;
+      if(linked){states.shipping_sn={...previous,report:linked.report,status:'已上传 '+file.name+mlShippingLookupNote(linked.stats,true),warn:!!previous.warn||linked.stats.conflict>0};pages.shipping=0;
+        if(!demo){const cached=await mlCollectCacheGet(mlCollectCacheKey(account,'shipping_sn'));if(cached&&!cached.data?.issue_count)await mlCollectCachePut(mlCollectCacheKey(account,'shipping_sn'),{...cached,data:mlEnrichShippingWithLookup(cached.data,next).report,savedAt:Date.now()});}
+      }else states.shipping_sn={...previous,status:'已上传 '+file.name+' · '+next.records.length+' 行关联数据，执行发货&SN表汇总后按NPA匹配。',warn:false};
+      key='shipping';paint();toast('关联Excel已加载并保存在当前邮箱的本地缓存');
+    }catch(e){states.shipping_sn={...states.shipping_sn,status:'关联Excel导入未完整完成：'+e.message,warn:true};key='shipping';paint();}
+    finally{clearing=false;shippingFile.value='';syncOptions();}
   };
   for(const button of runButtons)button.onclick=()=>executeProject(button.dataset.projectRun);
   dialog.querySelector('form').onsubmit=event=>event.preventDefault();

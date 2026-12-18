@@ -50,5 +50,15 @@ const report={sources:[],shipping:{fields:['DN','套号','IDC','送货单号','�
   assert.equal(poOut.stats.matched,2);assert.equal(poOut.stats.total,3);assert.equal(poOut.stats.shippingAvailable,true);n++;
   const poAgain=ctx.mlEnrichSnWithShippingPo(poOut.report);assert.equal(poAgain.report.sn.fields.length,3);assert.equal(cell(poAgain.report.sn.rows[0],poAgain.report.sn.fields,'LU-PO'),'450001');n++;
   const poNone=ctx.mlEnrichSnWithShippingPo({sn:snReport.sn});assert.deepEqual(poNone.report.sn.fields,['SN码','需求单号','LU-PO']);assert.equal(cell(poNone.report.sn.rows[0],poNone.report.sn.fields,'LU-PO'),'');n++;
-  console.log(`${n}/${n} 发货清单跨越快递关联与信息回填测试通过；无真实接口或文件写入`);
+  const datedSources=[{sent_at:'2026-12-10 15:25',subject:'主题中的旧日期2020-01-01'},{sent_at:'2026-12-11T23:40:00+08:00'}];
+  const dated={...logistics,rows:logistics.rows.map((r,i)=>({...r,source:i}))};
+  const pickup=ctx.mlEnrichShippingPickup(report,dated,datedSources),pf=pickup.report.shipping.fields;
+  assert.equal(cell(pickup.report.shipping.rows[0],pf,'提货日期'),'2026-12-10');assert.equal(cell(pickup.report.shipping.rows[1],pf,'提货日期'),'2026-12-11');assert.equal(cell(pickup.report.shipping.rows[2],pf,'提货日期'),'');assert.equal(pickup.stats.matched,2);n++;
+  const repeated=ctx.mlEnrichShippingPickup(pickup.report,dated,datedSources);assert.equal(repeated.report.shipping.fields.filter(f=>f==='提货日期').length,1);assert.equal(repeated.report.shipping.rows.length,3);n++;
+  for(const [raw,date]of [['2026-12-10 15:25','2026-12-10'],['2026-12-10T00:05:00+08:00','2026-12-10'],['2026-02-30 12:00',''],['无日期',''],['2026-12-10','2026-12-10']]){assert.equal(ctx.mlShippingPickupDate(raw),date);n++;}
+  const conflict={...dated,rows:[dated.rows[0],{...dated.rows[0],source:1}]},bad=ctx.mlEnrichShippingPickup(report,conflict,datedSources);assert.equal(cell(bad.report.shipping.rows[0],bad.report.shipping.fields,'提货日期'),'');assert.equal(bad.stats.conflict,1);n++;
+  const emptyPickup=ctx.mlEnrichShippingPickup(pickup.report,null,[]);assert.equal(cell(emptyPickup.report.shipping.rows[0],emptyPickup.report.shipping.fields,'提货日期'),'');n++;
+  const sameDate=ctx.mlEnrichShippingPickup(report,conflict,[datedSources[0],{sent_at:'2026-12-10 17:00'}]);assert.equal(cell(sameDate.report.shipping.rows[0],sameDate.report.shipping.fields,'提货日期'),'2026-12-10');n++;
+  const exportReport={...pickup.report,sources:[]};assert.ok(ctx.mlPanelExcelData(exportReport,'shipping').headers.includes('提货日期'));assert.ok(ctx.mlBaseSnapshot(exportReport,'shipping','发货清单总表',false).columns.some(c=>c.label==='提货日期'));n++;
+  console.log(`${n}/${n} 发货清单跨越关联、提货日期与信息回填测试通过；无真实接口或文件写入`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

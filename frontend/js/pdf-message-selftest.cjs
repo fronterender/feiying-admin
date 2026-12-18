@@ -53,7 +53,7 @@ r=await send(versionMessage('versions-meta',{versions:[{id:'v3',label:'批注版
 assert.equal(r.success,true);const extMeta=vm.runInContext('JSON.parse(JSON.stringify(PDFV.externalVersions))',context);assert.equal(extMeta[0].operator,'唐杨');assert.equal(extMeta[0].role,'审核人');assert.equal(extMeta[0].createdAt,'2026-12-18T13:51:00+08:00');assert.equal(extMeta[1].role,'AI 自动生成');assert.equal(typeof extMeta[2].createdAt,'string');n++;
 r=await send(versionMessage('versions-meta-bad',{versions:[{id:'v1',label:'A',createdAt:'bad\nvalue'}]}),'https://host.example');assert.equal(r.error.code,'INVALID_VERSION_TIME');n++;
 r=await send(versionMessage('versions-clear-meta',{versions:[]}),'https://host.example');assert.equal(r.success,true);n++;
-const aiMessage=(id,annotations,extra={})=>({channel:'platform.pdf',version:1,type:'addAiAnnotations',requestId:id,payload:{annotations,...extra}});
+const aiMessage=(id,annotations,extra={})=>({channel:'platform.pdf',version:1,type:'addAiAnnotations',requestId:id,payload:{batchId:'fixture-batch',annotations,...extra}});
  const aiPayload=[{page:1,rects:[{x:.1,y:.2,w:.3,h:.05}],note:'AI提示：请核对付款条件',text:'付款条件'},{page:2,rects:[{x:.2,y:.3,w:.2,h:.08}],note:'AI提示：补充签章',author:'AI审阅人'}];
  const annBefore=vm.runInContext('PDFV.annots.length',context),writesBeforeAi=writes;
  r=await send(aiMessage('ai-1',aiPayload,{author:'AI审阅'}),'https://host.example');
@@ -66,7 +66,7 @@ const aiMessage=(id,annotations,extra={})=>({channel:'platform.pdf',version:1,ty
  r=await send(aiMessage('ai-2',[{page:1,rects:[{x:.3,y:.3,w:.2,h:.05}],note:'第二条AI批注'}]),'https://host.example');assert.equal(r.success,true);assert.equal(r.data.currentVersion,1);assert.equal(vm.runInContext('PDFV.ver',context),1);n++;
  const wNet=writes,annNet=vm.runInContext('PDFV.annots.length',context);mode='network';r=await send(aiMessage('ai-offline',[{page:1,rects:[{x:.15,y:.15,w:.2,h:.05}],note:'离线批注'}]),'https://host.example');assert.equal(r.success,true);assert.equal(r.data.saved,false);assert.equal(writes,wNet);assert.equal(vm.runInContext('PDFV.annots.length',context),annNet+1);mode='ok';n++;
  vm.runInContext('PDFV.readonly=true',context);r=await send(aiMessage('ai-readonly',aiPayload),'https://host.example');assert.equal(r.error.code,'READONLY');assert.equal(writes,wNet);vm.runInContext('PDFV.readonly=false',context);n++;
- r=await send(message('status-meta',null,'getStatus'),'https://host.example');assert.equal(r.data.capabilities.autoSaveLocalVersion,false);assert.equal(r.data.capabilities.annotationTime,true);n++;
+ r=await send(message('status-meta',null,'getStatus'),'https://host.example');assert.equal(r.data.capabilities.autoSaveLocalVersion,true);assert.equal(r.data.capabilities.annotationTime,true);n++;
  const metadata=[{page:1,rects:[{x:.2,y:.2,w:.2,h:.05}],note:'元数据批注',author:'审阅员甲',time:'2026-12-18T16:22:33+08:00',role:'法务审阅'},{page:2,rects:[{x:.1,y:.1,w:.2,h:.05}],note:'使用默认人员与时间'}];
  r=await send(aiMessage('ai-metadata',metadata,{author:'默认审阅员',time:1797588000000,role:'合同审阅',coordinateSystem:'normalized'}),'https://host.example');
  assert.equal(r.success,true);assert.equal(r.data.annotations[0].time,'2026-12-18T08:22:33.000Z');assert.equal(r.data.annotations[0].author,'审阅员甲');assert.equal(r.data.annotations[0].role,'法务审阅');assert.equal(r.data.annotations[1].time,new Date(1797588000000).toISOString());assert.equal(writes,wNet);n++;

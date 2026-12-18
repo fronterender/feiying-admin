@@ -2738,6 +2738,35 @@ async function pdApplyAiAnnotationsAndSave(annotations,options={}){
   if(typeof pdToast==='function')pdToast('已添加 '+fresh.length+' 条AI批注，未自动保存或创建新版本');
   return {docId:id,saved:false,draft:true,added:fresh.length,previousVersion:base,currentVersion:base,version:base,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,source:'ai',role:a.role||'AI 审阅'}))};
 }
+/** Save one immutable snapshot after the message bridge has drained an AI batch. */
+async function pdCommitAiAnnotationBatch(job){
+  const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
+  if(job.result)return job.result;
+  if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)fail('DOCUMENT_CHANGED','批注批次对应文档已切换，未保存其他文档');
+  if(PDFV.revisionBusy||PDFV.pending||PDFV.readonly||PDFV.cmp||PDFV.annotsLoadError)fail('NOT_READY','当前文档不可保存批注批次，请先处理待定版本或退出比对');
+  if(PDFV.annots.some(a=>a.draft))fail('DRAFT_PENDING','存在未确认的手动批注，本批次未保存');
+  if(!job.payload)job.payload={...pdRevisionPayload(job.requestId),operator:job.operator||'AI 助手',role:'AI 批注汇总'};
+  if(PDFV.revisionRequest&&PDFV.revisionRequest.payload.request_id!==job.requestId)fail('SAVE_UNKNOWN','存在其他尚未确认的版本请求，未再次创建版本');
+  PDFV.revisionRequest={id:job.id,payload:job.payload};PDFV.revisionBusy=true;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);
+  try{
+    let response,result;
+    try{response=await fetch(API_BASE+'/api/modules/pdf/revision/'+encodeURIComponent(job.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(job.payload),cache:'no-store',signal:controller.signal});}
+    catch{fail('SAVE_UNKNOWN','整批批注保存结果未知；请重发同一批次结束消息核对，不要换批次编号');}
+    if(response.status===404||response.status===405)fail('BACKEND_UNSUPPORTED','当前后端不支持批次版本保存，请更新后端后重试同一批次');
+    try{result=await response.json();}catch{fail('SAVE_UNKNOWN','整批批注保存回执无法读取，请重试同一批次');}
+    if(!response.ok||result?.success!==true)fail(response.status>=500?'SAVE_UNKNOWN':'SAVE_FAILED',result?.message||'整批批注保存失败');
+    const data=result.data,v=data?.current;
+    if(data?.saved!==true||data.requestId!==job.requestId||!Number.isSafeInteger(v)||v!==job.base+1||data.version?.v!==v)fail('SAVE_UNKNOWN','未收到匹配的本机版本保存确认，请核对后重试同一批次');
+    if(data.latestCurrent!==undefined&&data.latestCurrent!==v)fail('SAVE_UNKNOWN','服务器已有其他更新版本，请先核对原批次');
+    if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)fail('DOCUMENT_CHANGED','本机批次已保存，但页面已切换，请重新打开原文档');
+    const file=PDFV.files.find(d=>d.id===job.id);if(file){file.current=v;file.versions=file.versions||[];if(!file.versions.some(x=>x.v===v))file.versions.push(data.version);}
+    PDFV.savedAnnots=JSON.parse(JSON.stringify(job.payload.annots));PDFV.savedFileDrop=[...job.payload.file_drop];
+    PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;pdVerBadge();
+    job.result={docId:job.id,saved:true,localSaved:true,parentSaved:false,saveScope:'local',draft:false,previousVersion:job.base,currentVersion:v,version:v,batchId:job.batchId,added:job.added,annotationCount:job.payload.annots.length};
+    return job.result;
+  }finally{clearTimeout(timer);PDFV.revisionBusy=false;}
+}
 async function pdSaveNewVersion(){
   const button=document.getElementById('pd-save-parent');if(PDFV.revisionBusy||button?.disabled)return;
   if(!PDFV.cur||!PDFV.doc||PDFV.kind!=='pdf'||PDFV.readonly||PDFV.cmp||PDFV.rendering||PDFV.unsaved){pdToast('请打开当前可编辑的已保存PDF版本');return;}

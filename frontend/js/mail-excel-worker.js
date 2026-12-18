@@ -70,9 +70,29 @@ function sheetData(name,sheet,budget,business=false){const rows=new Map();
  const allHeader=deliveryHeader??header;
  return {original_fields:flat?flat.original_fields:cols.map(col=>rows.get(allHeader).get(col)||'未命名列 '+(col+1)),name,sn,fields,delivery_table:!!flat,all_fields:flat?flat.fields:cols.map(col=>rows.get(allHeader).get(col)||'未命名列 '+(col+1)),all_rows:flat?flat.rows:sorted.filter(([r])=>deliveryHeader!==undefined?r>allHeader:r!==allHeader).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])})),rows:sorted.filter(([r])=>r!==header).map(([r,values])=>({source:0,line:r+1,cells:cols.flatMap((col,i)=>values.has(col)?[[i,values.get(col)]]:[])}))};
 }
+function shippingLookup(book){
+ const wanted=['需求单号','CRM合同号','SAP订单号','签单客户名称'],records=[],budget={cells:0,text:0};let tables=0;
+ for(const name of book.SheetNames){const sheet=book.Sheets[name],rows=new Map();
+  for(const [ref,cell]of Object.entries(sheet)){if(ref[0]==='!'||!cell||cell.t==='z')continue;const p=XLSX.utils.decode_cell(ref),value=String(cell.w??cell.v??'');if(!value)continue;
+   if(++budget.cells>MAX_CELLS||(budget.text+=new TextEncoder().encode(value).length)>MAX_TEXT)throw Error('关联Excel数据超过安全范围');
+   if(!rows.has(p.r))rows.set(p.r,new Map());rows.get(p.r).set(p.c,value);
+  }
+  const sorted=[...rows].sort((a,b)=>a[0]-b[0]);let header=null,cols;
+  for(const [r,cells]of sorted.slice(0,50)){const candidates=wanted.map(label=>[...cells].filter(([,v])=>String(v).replace(/\s/g,'').toUpperCase()===label.toUpperCase()));if(candidates.every(a=>a.length===1)){header=r;cols=candidates.map(a=>a[0][0]);break;}}
+  if(header===null)continue;tables++;
+  // Expand merges only in the four used columns, with bounded iteration.
+  for(const m of sheet['!merges']||[]){const value=rows.get(m.s.r)?.get(m.s.c);if(value===undefined)continue;const count=m.e.r-m.s.r+1;if(count<1||count>MAX_CELLS)throw Error('关联Excel合并范围无效');
+   for(const col of cols.filter(c=>c>=m.s.c&&c<=m.e.c))for(let r=Math.max(header+1,m.s.r);r<=m.e.r;r++){if(++budget.cells>MAX_CELLS)throw Error('关联Excel合并范围过大');if(!rows.has(r))rows.set(r,new Map());if(!rows.get(r).has(col))rows.get(r).set(col,value);}
+  }
+  for(const [r,cells]of [...rows].sort((a,b)=>a[0]-b[0])){if(r<=header)continue;const key=String(cells.get(cols[0])||'').trim();if(!key||key==='需求单号')continue;records.push({key,values:cols.slice(1).map(c=>String(cells.get(c)||'')),sheet:name,line:r+1});}
+ }
+ if(!tables)throw Error('未找到同时包含需求单号、CRM合同号、SAP订单号、签单客户名称的表头');
+ if(!records.length)throw Error('关联Excel没有有效需求单号数据');
+ return {records,tables};
+}
 self.onmessage=async event=>{try{const {bytes,file,uid,folder,subject,sent_at,business,to,to_addresses,cc,cc_addresses,cc_known}=event.data;
  if(bytes.byteLength>32*1024*1024)throw Error('附件超过32MiB');const raw=new Uint8Array(bytes);if(raw[0]===0x50&&raw[1]===0x4b)await verifyZip(bytes);
- const book=readExcel(bytes);const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget,business)).filter(Boolean),sn=sheets.some(s=>s.sn);
+ const book=readExcel(bytes);if(event.data.mode==='shipping-lookup'){self.postMessage({success:true,data:shippingLookup(book)});return;}const budget={cells:0,text:0};const sheets=book.SheetNames.map(name=>sheetData(name,book.Sheets[name],budget,business)).filter(Boolean),sn=sheets.some(s=>s.sn);
  const data={matching_mail:0,excel_files:0,parsed_files:1,attachment_count:0,issue_count:0,issues:[],sources:[],sn:{fields:[],rows:[]},shipping:{fields:[],rows:[]},tables:{fields:[],rows:[]},table_match_version:6};
  const table=data[sn?'sn':'shipping'],mapping=new Map();
  for(const sheet of sheets){const seen=new Map(),indices=sheet.fields.map(label=>{const n=(seen.get(label)||0)+1;seen.set(label,n);const key=JSON.stringify([label,n]);if(!mapping.has(key)){mapping.set(key,table.fields.length);table.fields.push(label);}return mapping.get(key);});

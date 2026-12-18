@@ -47,7 +47,13 @@ iframe 加载后发送 getStatus，每次使用新的 requestId；最多等待60
 
 ## 3. 整理AI结果并发送一批批注
 
-每次审阅作为一个批次发送，1–200条，一批自动保存一个新版本。不要逐条发送造成连续生成多个版本。不含批注时不发送。
+每次审阅使用同一 batchId。可用多条 addAiAnnotations 消息推送，每条1–200条批注；每条使用不同requestId。全部消息成功后，发送 completeAiAnnotations（payload.batchId相同），工作台只保存一个新版本。
+
+显式批次中的 addAiAnnotations 返回 saved=false、savePending=true，表示添加完成但整批尚未保存，不能当失败或立即重新发送。completeAiAnnotations 返回 saved=true/localSaved=true 才代表本机新版本已保存。示例结束包：
+
+{"channel":"platform.pdf","version":1,"type":"completeAiAnnotations","requestId":"finish_001","payload":{"batchId":"review_001"}}
+
+旧版未提供batchId的消息仍支持：收到消息且队列全部完成后等待1200ms没有新消息则合并保存一次，addAiAnnotations的最终回执返回本机保存结果。时间间隔不能证明全部消息到齐，推荐明确batchId+结束消息；不要逐条等待旧协议保存回执再继续发送。
 
 固定字段：channel='platform.pdf'，version=1（消息协议版本，不是PDF文件版本），type='addAiAnnotations'。requestId 使用 crypto.randomUUID()，必须为1–96位字母数字/下划线/连字符。
 
@@ -74,6 +80,7 @@ const packet = {
   type: 'addAiAnnotations',
   requestId,
   payload: {
+    batchId: 'review_001',
     coordinateSystem: 'normalized',
     author: '合同审阅助手',
     time: new Date().toISOString(),
@@ -98,7 +105,9 @@ iframe.contentWindow.postMessage(packet, viewerOrigin);
 
 ## 4. 收到回执后更新父容器UI
 
-接收 type='result'、action='addAiAnnotations'、requestId匹配的结果。success=true 且 data.saved=true 才显示“已添加并保存新版本”；以 data.currentVersion 更新展示，而不是本地猜测版本号。
+接收 type='result'、action='addAiAnnotations' 或 'completeAiAnnotations'、requestId匹配的结果。显式批次添加回执只表示已加入当前页面，全部成功后发送结束消息；结束回执 success=true 且 data.localSaved=true 时显示“本机已保存新版本”，以 data.currentVersion 更新展示。工作台还发送 type='aiAnnotationsSaved'（payload包含batchId、success、data/error）作为批次状态通知，父端按batchId去重。
+
+不要把 data.parentSaved=false 当成本机保存失败。本机成功、父存储未确认时，仅补偿原savePdf消息的父端上传，不能再次创建本机版本。批次保存失败重试同一batchId，工作台复用同一快照与保存请求编号。
 
 成功示例：
 
@@ -123,7 +132,7 @@ iframe.contentWindow.postMessage(packet, viewerOrigin);
 
 ## 5. 保存边界（重要）
 
-addAiAnnotations 的成功表示工作台本地新版本已保存，例如v1→v2，并展示批注，不代表文件已写入妙搭云存储。
+显式批次 completeAiAnnotations 的成功回执，或旧消息 addAiAnnotations 的最终成功回执，代表工作台本地新版本已保存，例如v1→v2；不代表文件已写入妙搭云存储。
 
 若需要在妙搭中保存PDF二进制，保留/实现工作台现有“保存”桥接：父容器先发送 registerParent，监听工作台 savePdf（payload.blob为PDF Blob，另有filename/mimeType/size/documentVersion），上传到妙搭存储成功后回传 savePdfResult，data.saved=true。不得在上传完成前确认成功；按requestId去重，收到重复包先查原任务结果。
 
@@ -143,11 +152,11 @@ addAiAnnotations 的成功表示工作台本地新版本已保存，例如v1→v
 {"channel":"platform.pdf","version":1,"type":"savePdfResult","requestId":"savePdf消息中的原requestId","success":false,"error":{"code":"PARENT_SAVE_FAILED","message":"云端保存失败说明"}}
 ```
 
-本次AI批注接口本身不自动发送savePdf二进制；工作台顶部保存按钮才使用这一桥接，不要把AI成功回执当作云端上传完成。
+整批本机保存成功后，如果父端已发送registerParent，工作台会自动发送savePdf二进制。妙搭上传成功后必须按原requestId回复savePdfResult。工作台回执分别包含localSaved和parentSaved；云端未确认时保留本机版本并提供parentError，不要在父端要求再次生成新版本。
 
 ## 6. 验收
 
-1. PDF就绪后，一次发送两条AI批注（不同页、不同人员/时间/角色），页面正确高亮区域并显示内容、作者、时间和角色，原文保留。
+1. PDF就绪后，以同一batchId用三条消息发送AI批注（不同页、人员/时间/角色），分别接收添加回执，最后completeAiAnnotations；只生成一个下一版本，页面显示完整批注，原文保留。
 2. 只创建一个下一版本；原样重发同requestId不增加批注、不增加版本。
 3. 越界区域、无效时间不保存版本，父项目显示具体错误。
 4. 同时阻止重复点击；若用户切换文件，旧请求不写入新文档。

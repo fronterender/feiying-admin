@@ -930,6 +930,7 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect-input-group .ml-collect-dropdown { min-width:0; }
 .ml-collect-input-group .ml-collect-dropdown>summary { border:0; border-radius:7px 0 0 7px; min-height:20px; }
 .ml-collect-input-group .ml-collect-project-run { flex-shrink:0; white-space:nowrap; margin:0; border:0; border-left:1px solid var(--line); border-radius:0 7px 7px 0; padding:8px 12px; font-size:12px; }
+.ml-shipping-lookup-upload{flex:none;white-space:nowrap;padding:8px 10px;font-size:12px}.ml-collect-project:has(.ml-shipping-lookup-upload){flex-basis:410px}
 .ml-collect-clear-cache{flex:none;white-space:nowrap;padding:8px 10px;font-size:12px}
 .ml-collect-input-group .ml-collect-dropdown-panel { right:-1px; }
 .ml-collect-project>span { flex-shrink:0; font-size:13px; color:var(--text); }
