@@ -37,7 +37,7 @@ async function runHanaBaseSelftest(){
  check('非法连接不请求后端并提示链接错误',()=>tableCalls.length===0&&el('base').value===''&&el('table').disabled&&el('base-detected').textContent.includes('请输入飞书多维表格链接')&&!!el('base-detected').classList.contains('bad'));
  el('base-input').value='https://example.feishu.cn/base/basefixture?table=tblfixture';el('base-input').dispatchEvent(new Event('input',{bubbles:true}));
  await settle(()=>!el('table').disabled&&el('base').value==='basefixture');
- check('输入连接后自动检测多维表格名称并加载数据表',()=>tableCalls.length===1&&tableCalls[0]==='basefixture'&&el('base').value==='basefixture'&&el('base-detected').textContent.includes('已识别多维表格：模拟SAP同步表')&&el('base-detected').classList.contains('ok')&&el('table').options.length===2&&el('status').textContent.includes('已检测到多维表格「模拟SAP同步表」')&&writes===0);
+ check('输入连接后自动检测多维表格名称并加载数据表',()=>tableCalls.length===1&&tableCalls[0]==='basefixture'&&el('base').value==='basefixture'&&el('base-detected').textContent.includes('已识别多维表格：模拟SAP同步表')&&el('base-detected').classList.contains('ok')&&!!el('base-detected').querySelector('.hb-base-found-icon svg')&&el('base-detected').querySelector('.hb-base-found-name')?.textContent==='模拟SAP同步表'&&el('table').options.length===2&&el('status').textContent.includes('已检测到多维表格「模拟SAP同步表」')&&writes===0);
  check('多维表格内必须选择目标数据表',()=>el('table').value===''&&el('start').disabled&&!el('base-input').disabled);
  el('table').value='tblfixture';el('table').onchange();await el('preview-button').onclick();
  check('预览匹配已有字段、展示新增字段，不自动写入',()=>previews===1&&writes===0&&!el('start').disabled&&el('preview').textContent.includes('新增字段'));

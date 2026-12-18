@@ -159,6 +159,12 @@
 .hb-base-connection input[type="text"]:disabled { background:#f7f8fa; color:#8f959e; cursor:not-allowed; }
 .hb-base-detected { font-size:12px; line-height:1.45; color:#646a73; overflow-wrap:anywhere; }
 .hb-base-detected.ok { color:#0b6b3a; }
+.hb-base-found { display:inline-flex; align-items:center; gap:8px; min-width:0; max-width:100%; padding:4px 10px 4px 6px; border:1px solid #e5e7ed; border-radius:8px; background:#fff; box-shadow:0 1px 2px rgba(31,35,41,.04); }
+.hb-base-found-icon { flex:none; width:22px; height:22px; display:inline-flex; align-items:center; justify-content:center; }
+.hb-base-found-icon svg { width:20px; height:20px; display:block; }
+.hb-base-found-copy { display:flex; align-items:baseline; flex-wrap:wrap; gap:2px; min-width:0; }
+.hb-base-found-label { font-size:12px; line-height:1.45; font-weight:400; color:#646a73; white-space:nowrap; }
+.hb-base-found-name { font-size:14px; line-height:1.45; font-weight:600; color:#1f2329; overflow-wrap:anywhere; }
 .hb-base-detected.bad { color:#d14343; }
 .hb-base-picker { position:relative; }
 .hb-base-control select[hidden] { display:none!important; }

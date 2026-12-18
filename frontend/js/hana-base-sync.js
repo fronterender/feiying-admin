@@ -86,7 +86,17 @@ async function hanaBaseOpen(options={}){
   const baseInput=el('base-input'),baseDetected=el('base-detected'),baseHidden=el('base');
   let baseLoading=false,baseTimer=null;
   const picker={refresh(){},close(){},destroy(){}};
-  const setBaseHint=(message,kind='')=>{baseDetected.hidden=!String(message||'').trim();baseDetected.className='hb-base-detected'+(kind?' '+kind:'');baseDetected.textContent=message||'';};
+  const setBaseHint=(message,kind='',title='')=>{baseDetected.hidden=!String(message||'').trim();baseDetected.className='hb-base-detected'+(kind?' '+kind:'');baseDetected.replaceChildren();
+    if(kind==='ok'&&title){
+      const row=document.createElement('span');row.className='hb-base-found';
+      const icon=document.createElement('span');icon.className='hb-base-found-icon';icon.innerHTML=hanaBaseIcon();
+      const copy=document.createElement('span');copy.className='hb-base-found-copy';
+      const label=document.createElement('span');label.className='hb-base-found-label';label.textContent='已识别多维表格：';
+      const name=document.createElement('strong');name.className='hb-base-found-name';name.textContent=title;
+      copy.append(label,name);row.append(icon,copy);baseDetected.append(row);return;
+    }
+    baseDetected.textContent=message||'';
+  };
   const placeholder=message=>{clearTimeout(baseTimer);baseInput.disabled=true;baseHidden.value='';bases=new Map();setBaseHint(message);paintStart();};
   let historySeq=0,historyOffset=0,historyBusy=false;
   const stateLabel={preview:'待开始（仅预览）',in_progress:'同步中',completed:'已完成',paused:'已停止后续批次',partial_failed:'部分成功/失败',failed:'失败',unknown:'结果待核对',ended:'已核对结束'};
@@ -154,7 +164,7 @@ async function hanaBaseOpen(options={}){
       const finalToken=String(app.app_token||token);
       bases=new Map([[finalToken,{token:finalToken,name,path:''}]]);
       baseHidden.value=finalToken;
-      setBaseHint('已识别多维表格：'+name,'ok');
+      setBaseHint('已识别多维表格：'+name,'ok',name);
       const items=Array.isArray(data.items)?data.items:[];
       el('table').innerHTML='<option value="">请选择数据表</option>'+items.map(v=>`<option value="${escapeHtml(v.table_id)}">${escapeHtml(v.name)}</option>`).join('');
       el('table').disabled=running||!items.length;
