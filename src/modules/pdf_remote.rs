@@ -18,7 +18,7 @@ fn persist_remote_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,key:&str,name:&s
     let file=format!("{id}.pdf");let path=dir.join(&file);use std::io::Write;
     let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|"来源文件路径已存在或不可写，导入状态需核对，未覆盖文件")?;
     f.write_all(bytes).and_then(|_|f.sync_all()).map_err(|_|"在线PDF写入未确认，请核对导入状态")?;
-    let at=now_iso();let doc=PdfDoc{id:id.clone(),source_key:key.into(),name:strip_ext(name),pdf_name:clean_name(name),kind:"pdf".into(),size:bytes.len() as u64,updated:at.clone(),versions:vec![PdfVersion{v:1,file,size:bytes.len() as u64,at,label:"初始版本".into()}],current:1,..Default::default()};
+    let at=now_iso();let doc=PdfDoc{id:id.clone(),source_key:key.into(),name:strip_ext(name),pdf_name:clean_name(name),kind:"pdf".into(),size:bytes.len() as u64,updated:at.clone(),versions:vec![PdfVersion{v:1,file,size:bytes.len() as u64,created_at:at.clone(),at,label:"初始版本".into(),operator:String::new(),role:"在线导入".into(),source:"local".into()}],current:1,..Default::default()};
     let mut updated=list.clone();updated.insert(0,doc);let temp=dir.join(format!("index-import-{id}.tmp"));
     let mut f=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|_|"导入索引不可写，状态需核对")?;
     f.write_all(serde_json::to_string_pretty(&updated).map_err(|e|e.to_string())?.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"导入索引写入未确认，请核对")?;

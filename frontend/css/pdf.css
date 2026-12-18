@@ -49,6 +49,8 @@
   white-space: nowrap;
 }
 .pd-tool:hover { background: #f2f3f5; }
+.pd-tool:is(label),label.pd-tool { font-family: inherit; user-select: none; -webkit-user-select: none; }
+.pd-file-input { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .pd-tool.on { background: #e8f0fe; border-color: #bcd3ff; color: #2f6bff; font-weight: 600; }
 .pd-tool.disabled { opacity: .4; pointer-events: none; }
 .pd-tool svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
@@ -1051,3 +1053,13 @@ h1.dx-p { font-size: 25px; letter-spacing: 3px; margin: 6px 0 16px; }
 .pd-bar.readonly #pd-t-cm,
 .pd-bar.readonly #pd-t-annot { display: none !important; }
 .pd-bar.readonly .pd-doc .dx-paper { caret-color: transparent; }
+
+/* 版本创建信息（人员/角色/时间） */
+.pd-ver { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pd-vermenu { min-width: 300px; max-width: 400px; }
+.pd-vermenu-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.pd-vermenu-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pd-vermenu-title .lb { max-width: 120px; }
+.pd-vermenu-meta { display: block; color: #8f959e; font-size: 11px; line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pd-vermenu-i { align-items: center; }
+.pd-vermenu-i .tag { flex: none; margin-left: auto; }

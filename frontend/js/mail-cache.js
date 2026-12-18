@@ -78,25 +78,47 @@
     });
   }
 
+  const JSON_TIMEOUT_MS = 60000, BLOB_TIMEOUT_MS = 120000;
+  async function withTimeout(task, ms, label) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer = 0;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { if (controller) controller.abort(); } catch (e) {}
+        reject(Error(label + '请求超时（' + Math.round(ms / 1000) + '秒）'));
+      }, ms);
+    });
+    try { return await Promise.race([task(controller ? controller.signal : undefined), timeout]); }
+    finally { clearTimeout(timer); }
+  }
+
   async function responseJson(url, label) {
-    const response = await fetch(url, { cache: 'no-store' });
+    let response = null, payload = null;
+    await withTimeout(async signal => {
+      response = await fetch(url, { cache: 'no-store', ...(signal ? { signal } : {}) });
+      if (response && response.ok === false) return;
+      try { payload = await response.json(); } catch (e) { throw Error(label + '返回内容无法解析'); }
+    }, JSON_TIMEOUT_MS, label);
     if (response && response.ok === false) throw Error(label + '失败（HTTP ' + (response.status || '错误') + '）');
-    let json;
-    try { json = await response.json(); } catch (e) { throw Error(label + '返回内容无法解析'); }
-    if (!json || !json.success) throw Error(json?.message || (label + '失败'));
-    return json.data;
+    if (!payload || !payload.success) throw Error(payload?.message || (label + '失败'));
+    return payload.data;
   }
 
   async function fetchBlob(url) {
-    const response = await fetch(url, { cache: 'no-store' });
+    let response = null, blob = null;
+    await withTimeout(async signal => {
+      response = await fetch(url, { cache: 'no-store', ...(signal ? { signal } : {}) });
+      if (response && response.ok === false) return;
+      if (typeof response.blob === 'function') blob = await response.blob();
+      else if (typeof response.arrayBuffer === 'function') blob = new Blob([await response.arrayBuffer()]);
+      else throw Error('附件响应不完整');
+    }, BLOB_TIMEOUT_MS, '附件下载');
     if (response && response.ok === false) {
       let message = '';
       try { message = await response.text(); } catch (e) {}
       throw Error(message || ('附件下载失败（HTTP ' + (response.status || '错误') + '）'));
     }
-    if (typeof response.blob === 'function') return await response.blob();
-    if (typeof response.arrayBuffer === 'function') return new Blob([await response.arrayBuffer()]);
-    throw Error('附件响应不完整');
+    return blob;
   }
 
   function absoluteUrl(path) {
@@ -478,7 +500,18 @@
   async function ensureSynced(account, options = {}) {
     const progress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
     const running = activeSyncs.get(account);
-    if (running) { progress('正在等待本地邮件缓存完成…'); try { await running; } catch (e) {} }
+    if (running) {
+      const started = Date.now();
+      const reportWait = () => {
+        const status = statuses.get(String(account || ''));
+        const sec = Math.max(0, Math.floor((Date.now() - started) / 1000));
+        const elapsed = sec >= 60 ? Math.floor(sec / 60) + '分' + (sec % 60) + '秒' : sec + '秒';
+        progress('正在等待本地邮件缓存完成…' + (status?.text ? ' · ' + status.text : '') + ' · 已等待 ' + elapsed);
+      };
+      reportWait();
+      const timer = setInterval(reportWait, 1000);
+      try { await running; } catch (e) {} finally { clearInterval(timer); }
+    }
     let meta = await readMeta(account);
     let wantFolders = Array.isArray(options.folders) ? options.folders.slice() : (Array.isArray(runtime()?.folders) ? runtime().folders.slice() : []);
     const wantDisplay = Array.isArray(options.displayFolders) ? options.displayFolders.slice() : (Array.isArray(runtime()?.displayFolders) ? runtime().displayFolders.slice() : null);

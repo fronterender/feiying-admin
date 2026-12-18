@@ -83,8 +83,18 @@ pub struct PdfVersion {
     pub size: u64,
     #[serde(default)]
     pub at: String,
+    /// 版本创建时间（与 at 同步保存，便于统一读取；老数据在 load_index 回填）
+    #[serde(default)]
+    pub created_at: String,
     #[serde(default)]
     pub label: String,
+    /// 本地模块创建版本时记录的人员、角色与来源
+    #[serde(default)]
+    pub operator: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub source: String,
 }
 
 /// 一份文档：一个 id 下挂多个版本，`current` 是当前生效的版本。
@@ -132,6 +142,14 @@ fn new_id() -> String {
 fn now_iso() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
+fn meta_text(raw: Option<&String>, max_chars: usize) -> String {
+    raw.map(|s| s.trim().chars().filter(|c| !c.is_control() && *c != '\u{7f}').take(max_chars).collect::<String>()).unwrap_or_default()
+}
+fn meta_from_query(q: &HashMap<String, String>, default_role: &str) -> (String, String) {
+    let operator = meta_text(q.get("operator").or_else(|| q.get("author")), 80);
+    let role = meta_text(q.get("role"), 40);
+    (operator, if role.is_empty() { default_role.to_string() } else { role })
+}
 
 /// 文件名只保留最后一段，去掉路径分隔符与控制字符。
 fn clean_name(raw: &str) -> String {
@@ -170,8 +188,26 @@ fn load_index() -> Vec<PdfDoc> {
                 file: format!("{}.pdf", d.id),
                 size: d.size,
                 at: d.updated.clone(),
+                created_at: d.updated.clone(),
                 label: String::new(),
+                operator: String::new(),
+                role: "历史版本".into(),
+                source: "local".into(),
             });
+        }
+        for v in &mut d.versions {
+            if v.created_at.is_empty() { v.created_at = v.at.clone(); }
+            if v.source.is_empty() { v.source = "local".to_string(); }
+            if v.role.is_empty() {
+                v.role = if v.v <= 1 || v.label.contains("初始") { "申请人".to_string() }
+                    else if v.label.contains("AI") { "AI 自动生成".to_string() }
+                    else { "审核人".to_string() };
+            }
+        }
+        if let Some(p) = &mut d.pending {
+            if p.created_at.is_empty() { p.created_at = p.at.clone(); }
+            if p.source.is_empty() { p.source = "local".to_string(); }
+            if p.role.is_empty() { p.role = if p.v <= 1 { "申请人".to_string() } else { "审核人".to_string() }; }
         }
         if !d.versions.is_empty() && d.current == 0 {
             d.current = d.versions.iter().map(|v| v.v).max().unwrap_or(1);
@@ -296,6 +332,8 @@ pub async fn upload(
         return ApiResponse::fail(format!("保存文件失败：{e}"));
     }
     let stem = strip_ext(&name);
+    let (operator, role) = meta_from_query(&q, "申请人");
+    let created = now_iso();
     let doc = PdfDoc {
         id: id.clone(),
         source_key:String::new(),
@@ -303,14 +341,18 @@ pub async fn upload(
         pdf_name: name.clone(),
         kind: kind.to_string(),
         size: body.len() as u64,
-        updated: now_iso(),
+        updated: created.clone(),
         annots: 0,
         versions: vec![PdfVersion {
             v: 1,
             file: format!("{id}.pdf"),
             size: body.len() as u64,
-            at: now_iso(),
+            at: created.clone(),
+            created_at: created,
             label: "初始版本".into(),
+            operator,
+            role,
+            source: "local".into(),
         }],
         current: 1,
         pending: None,
@@ -432,6 +474,7 @@ pub async fn upload_into(
         return ApiResponse::fail(format!("保存文件失败：{e}"));
     }
     let at = now_iso();
+    let (operator, role) = meta_from_query(&q, "申请人");
     d.pdf_name = name.clone();
     d.kind = kind.to_string();
     d.size = body.len() as u64;
@@ -443,7 +486,11 @@ pub async fn upload_into(
             .unwrap_or_default(),
         size: body.len() as u64,
         at: at.clone(),
+        created_at: at.clone(),
         label: "初始版本".into(),
+        operator,
+        role,
+        source: "local".into(),
     });
     d.updated = at;
     if let Err(e) = save_index(&list) {
@@ -609,7 +656,7 @@ pub async fn put_annots(
 /// New immutable PDF revision. Draft edits are supplied in this request only;
 /// neither the previous file nor its annotation sidecar is overwritten.
 #[derive(Deserialize)]
-pub struct SaveRevision {pub base_version:u32,pub request_id:String,pub annots:Value,#[serde(default)]pub file_drop:Vec<String>}
+pub struct SaveRevision {pub base_version:u32,pub request_id:String,pub annots:Value,#[serde(default)]pub file_drop:Vec<String>,#[serde(default,alias="author")]pub operator:String,#[serde(default)]pub role:String}
 fn validate_revision(q:&SaveRevision,raw:&[u8])->Result<(),String>{
     if !id_ok(&q.request_id)||q.base_version==0{return Err("保存请求编号或版本无效".into());}
     let annots:Vec<ExpAnnot>=serde_json::from_value(q.annots.clone()).map_err(|_|"批注数据格式无效")?;
@@ -652,7 +699,8 @@ fn saved_revision_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str,q:&SaveR
         let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&side).map_err(|_|"新版本批注路径不可写，保存状态需核对")?;
         file.write_all(data.to_string().as_bytes()).and_then(|_|file.sync_all()).map_err(|_|"批注写入未确认，请核对保存状态")?;
     }
-    let ver=PdfVersion{v:next,file:name,size:raw.len() as u64,at:now_iso(),label:"保存新版本".into()};
+    let created=now_iso();let operator=meta_text(Some(&q.operator),80);let role_raw=meta_text(Some(&q.role),40);
+    let ver=PdfVersion{v:next,file:name,size:raw.len() as u64,at:created.clone(),created_at:created,label:"保存新版本".into(),operator,role:if role_raw.is_empty(){"审核人".into()}else{role_raw},source:"local".into()};
     let mut updated=list.clone();let d=&mut updated[index];d.versions.push(ver.clone());d.current=next;d.size=ver.size;d.updated=ver.at.clone();d.annots=q.annots.as_array().map(|v|v.len() as u64).unwrap_or(0);
     let temp=dir.join(format!("index-save-{id}-{}.tmp",q.request_id));
     // If a prior attempt left a temp index, validate it and resume only the
@@ -763,6 +811,7 @@ pub async fn put_docx_edit(Path(id): Path<String>, body: Bytes) -> Json<ApiRespo
 /// 上传一个待确认的新版本。不覆盖当前版本，等用户确认后再提交。
 pub async fn upload_version(
     Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Json<ApiResponse<Value>> {
     if !id_ok(&id) {
@@ -802,6 +851,8 @@ pub async fn upload_version(
         .unwrap_or(0)
         .max(d.current)
         + 1;
+    let at = now_iso();
+    let (operator, role) = meta_from_query(&q, "审核人");
     let ver = PdfVersion {
         v: next,
         file: pending_path(&id)
@@ -809,8 +860,12 @@ pub async fn upload_version(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default(),
         size: body.len() as u64,
-        at: now_iso(),
+        at: at.clone(),
+        created_at: at,
         label: String::new(),
+        operator,
+        role,
+        source: "local".into(),
     };
     d.pending = Some(ver.clone());
     d.updated = now_iso();
@@ -896,6 +951,11 @@ pub async fn commit_version(
         }
         let _ = std::fs::copy(&prev_annot, annot_path_v(&id, new_v));
     }
+    let at = now_iso();
+    let (fallback_operator, fallback_role) = meta_from_query(&q, if new_v <= 1 { "申请人" } else { "审核人" });
+    let operator = if pending.operator.is_empty() { fallback_operator } else { pending.operator.clone() };
+    let role_input = if pending.role.is_empty() { fallback_role } else { pending.role.clone() };
+    let role = { let r = meta_text(Some(&role_input), 40); if r.is_empty() { if new_v <= 1 { "申请人".to_string() } else { "审核人".to_string() } } else { r } };
     let ver = PdfVersion {
         v: new_v,
         file: target
@@ -903,8 +963,12 @@ pub async fn commit_version(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default(),
         size: pending.size,
-        at: now_iso(),
+        at: at.clone(),
+        created_at: at.clone(),
         label: pending.label,
+        operator,
+        role,
+        source: "local".into(),
     };
     let d = &mut list[idx];
     d.versions.push(ver.clone());

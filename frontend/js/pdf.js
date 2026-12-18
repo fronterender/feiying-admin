@@ -57,16 +57,16 @@ function renderPdf() {
   content.classList.add("pdf-mode");
   content.innerHTML = `
   <div class="pd-root">
-    <input type="file" id="pd-first-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnFirstFile(this)">
+    <input type="file" id="pd-first-file" class="pd-file-input" accept=".pdf,.docx,application/pdf" onchange="pdOnFirstFile(this)">
     <div class="pd-work" id="pd-work">
     <div class="pd-bar">
       <button type="button" class="pd-tool" onclick="pdUploadFirst(null)" title="打开一份 PDF 或 Word 文档">打开文档</button>
       <select class="pd-doc-switch" id="pd-doc-switch" aria-label="切换文档" onchange="pdOpenProject(this.value)"><option value="">未打开文档</option></select>
-      <button class="pd-tool" id="pd-upload-version" onclick="pdPickVersion()" title="上传当前文档的新版本">
+      <label class="pd-tool" id="pd-upload-version" for="pd-first-file" title="上传第一份文档">
         <svg viewBox="0 0 24 24"><path d="M12 16.4V4.6"/><path d="M8 8.6l4-4 4 4"/><path d="M4.6 19.4h14.8"/></svg>
-        上传新版本
-      </button>
-      <input type="file" id="pd-ver-file" accept=".pdf,.docx,application/pdf" style="display:none" onchange="pdOnVersionFile(this)">
+        <span id="pd-upload-version-t">上传文档</span>
+      </label>
+      <input type="file" id="pd-ver-file" class="pd-file-input" accept=".pdf,.docx,application/pdf" onchange="pdOnVersionFile(this)">
       <span class="pd-ver" id="pd-ver" style="display:none" onclick="pdVerMenu()" title="切换版本查看">v1</span>
       <div class="pd-vermenu" id="pd-vermenu" style="display:none">
         <div class="pd-vermenu-hd">历史版本</div>
@@ -104,6 +104,7 @@ function renderPdf() {
         <svg viewBox="0 0 24 24"><path d="M4 5.6h16M4 12h10M4 18.4h7"/></svg>
         <span id="pd-side-lbl">批注管理</span> <b id="pd-count" style="font-weight:600">0</b>
       </button>
+      <button type="button" class="pd-tool" id="pd-t-cmp" onclick="pdCompare()" title="对比当前版本与待确认新版本" style="display:none">对比差异</button>
       <div class="pd-spacer"></div>
       <button class="pd-tool pd-who" id="pd-who" onclick="pdEditAuthor()" title="审阅人姓名：批注和删除修订都记在这个名字下，点击可改"></button>
       <button type="button" class="pd-tool" id="pd-save-parent" onclick="pdSaveNewVersion()" title="保存当前PDF为新版本，并传给已注册的父网页">
@@ -198,9 +199,20 @@ function pdBackHome() {
   PDFV.annots = [];
   PDFV.pages = {};
   PDFV.pending = null;
+  pdSyncUploadControl();const backCmp=document.getElementById('pd-t-cmp');if(backCmp)backCmp.style.display='none';
   pdShowWork();
   pdShowHome();
   pdLoadFiles().then(pdRenderHome);
+}
+
+function pdSyncUploadControl() {
+  const ctl = document.getElementById("pd-upload-version");
+  if (!ctl) return;
+  const hasDoc = !!PDFV.cur;
+  if (ctl.tagName === "LABEL") ctl.htmlFor = hasDoc ? "pd-ver-file" : "pd-first-file";
+  ctl.title = hasDoc ? "上传当前文档的新版本" : "上传第一份文档";
+  const label = document.getElementById("pd-upload-version-t");
+  if (label) label.textContent = hasDoc ? "上传新版本" : "上传文档";
 }
 
 function pdBlankDocument() {
@@ -212,7 +224,7 @@ function pdBlankDocument() {
   const bar=document.querySelector('.pd-bar');if(bar)bar.classList.remove('dx-mode','readonly');
   for(const id of ['pd-name','pd-fname','pd-list','pd-side-draft']) {const el=document.getElementById(id);if(el){el.textContent='';el.title='';}}
   const count=document.getElementById('pd-count');if(count)count.textContent='0';
-  const button=document.getElementById('pd-upload-version');if(button){button.textContent='上传文档';button.title='上传第一份文档';}
+  pdSyncUploadControl();const cmpBtn=document.getElementById('pd-t-cmp');if(cmpBtn)cmpBtn.style.display='none';
   const empty=document.getElementById('pd-empty');
   if(empty && PDFV.remoteError)empty.innerHTML=`<b>在线 PDF 加载失败</b><div class="sub">${escapeHtml(PDFV.remoteError)}</div><button type="button" class="pd-tool primary" onclick="pdLoadRemotePdf()">重新加载</button><button type="button" class="pd-tool" onclick="pdUploadFirst(null)">上传文档</button>`;
   else if(empty && PDFV.requestedId !== null)empty.innerHTML='<b>尚未上传文档</b><div class="sub">请上传 PDF 或 Word 文档。</div><button type="button" class="pd-tool primary" onclick="pdUploadFirst(null)">上传文档</button>';
@@ -337,7 +349,7 @@ async function pdOnFirstFile(input) {
   pdToast("上传中…");
   try {
     const r = await fetch(
-      API_BASE + (id && (PDFV.files||[]).some(d=>d.id===id) ? "/api/modules/pdf/doc/" + encodeURIComponent(id) + "/file" : "/api/modules/pdf/upload") + "?name=" + encodeURIComponent(f.name) + (id ? '&id='+encodeURIComponent(id) : ''),
+      API_BASE + (id && (PDFV.files||[]).some(d=>d.id===id) ? "/api/modules/pdf/doc/" + encodeURIComponent(id) + "/file" : "/api/modules/pdf/upload") + "?name=" + encodeURIComponent(f.name) + (id ? '&id='+encodeURIComponent(id) : '') + "&operator=" + encodeURIComponent(PDFV.author || "") + "&role=" + encodeURIComponent("申请人"),
       { method: "POST", headers: { "Content-Type": "application/pdf" }, body: f },
     );
     const j = await r.json();
@@ -457,7 +469,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   PDFV.pageNo = 1;
   PDFV.demoPlaced = false;
   localStorage.setItem("pd-last", id);
-  const upload=document.getElementById('pd-upload-version');if(upload){upload.textContent='上传新版本';upload.title='上传当前文档的新版本';}
+  pdSyncUploadControl();
   const nm = document.getElementById("pd-name");
   if (nm) { nm.textContent = name; nm.title = name; }
   pdRenderHome();
@@ -1247,6 +1259,28 @@ async function pdOpenDocxView() {
 /* ---------------- 版本徽标 / 待确认条 ---------------- */
 
 
+function pdVersionTimeText(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function pdVersionMetaText(v) {
+  if (!v) return "";
+  const role = String(v.role || "").trim();
+  const operator = String(v.operator || v.createdBy || "").trim();
+  const time = pdVersionTimeText(v.createdAt || v.created_at || v.at || "");
+  const parts = [];
+  if (role) parts.push(role);
+  if (operator && operator !== role) parts.push(operator);
+  if (time) parts.push(time);
+  return parts.join(" · ");
+}
+function pdVersionMetaHtml(v) {
+  const text = pdVersionMetaText(v);
+  return text ? '<span class="pd-vermenu-meta">' + escapeHtml(text) + '</span>' : "";
+}
 function pdExternalVersions() {
   return Array.isArray(PDFV.externalVersions) && PDFV.externalVersions.length ? PDFV.externalVersions : [];
 }
@@ -1255,7 +1289,11 @@ function pdExternalSelected() {
   return list.find((it) => String(it.id) === String(PDFV.externalVersionId)) || list[0] || null;
 }
 function pdSetExternalVersions(versions, currentId) {
-  const list = Array.isArray(versions) ? versions.map((it) => ({id: it.id, label: it.label})) : [];
+  const list = Array.isArray(versions) ? versions.map((it) => {
+    const v = {id: it.id, label: it.label};
+    for (const k of ['createdAt', 'operator', 'role']) if (it[k]) v[k] = it[k];
+    return v;
+  }) : [];
   if (!list.length) {
     PDFV.externalVersions = null; PDFV.externalVersionId = null;
     pdVerMenuClose(); pdVerBadge();
@@ -1300,8 +1338,9 @@ function pdVerMenu() {
     const active = pdExternalSelected();
     const rows = ext.map((it, index) => {
       const on = !!active && String(active.id) === String(it.id);
+      const metaHtml = pdVersionMetaHtml(it);
       return '<div class="pd-vermenu-i' + (on ? " on" : "") + '" data-ext-index="' + index + '" onclick="pdSelectExternalVersion(' + index + ')">' +
-        '<b>' + escapeHtml(it.label) + '</b>' +
+        '<span class="pd-vermenu-main"><span class="pd-vermenu-title"><b>' + escapeHtml(it.label) + '</b></span>' + metaHtml + '</span>' +
         '<span class="tag">' + (on ? "已选" : "") + '</span>' +
         '</div>';
     }).join("");
@@ -1321,10 +1360,9 @@ function pdVerMenu() {
   const rows = (meta.versions || []).slice().reverse().map((it) => {
     const on = it.v === view;
     const label = it.label ? '<span class="lb">' + escapeHtml(it.label) + "</span>" : "";
+    const metaHtml = pdVersionMetaHtml(it);
     return '<div class="pd-vermenu-i' + (on ? " on" : "") + '" onclick="pdViewVer(' + it.v + ')">' +
-      "<b>v" + it.v + "</b>" +
-      '<span class="t">' + escapeHtml(pdShortTime(it.at)) + "</span>" +
-      label +
+      '<span class="pd-vermenu-main"><span class="pd-vermenu-title"><b>v' + it.v + '</b>' + label + '</span>' + metaHtml + '</span>' +
       '<span class="tag">' + (it.v === curV ? "当前" : (on ? "正在查看" : "")) + "</span>" +
       "</div>";
   }).join("");
@@ -1360,30 +1398,34 @@ function pdVerBadge() {
   const ext = pdExternalVersions();
   if (ext.length) {
     const sel = pdExternalSelected();
+    const meta = pdVersionMetaText(sel);
     el.style.display = ""; el.classList.toggle("ro", !!PDFV.readonly);
-    el.textContent = (sel ? sel.label : "版本") + " ▾";
-    el.title = "切换外部容器提供的版本";
+    el.textContent = (sel ? sel.label : "版本") + (meta ? " · " + meta : "") + " ▾";
+    el.title = "切换外部容器提供的版本" + (meta ? "：" + meta : "");
     return;
   }
   if (!PDFV.cur) { el.style.display = "none"; return; }
   el.style.display = "";
   el.classList.toggle("ro", !!PDFV.readonly);
+  const meta = (PDFV.files || []).find((f) => f.id === (PDFV.cur || {}).id);
+  const verInfo = meta && (meta.versions || []).find((v) => v.v === PDFV.ver);
+  const metaText = pdVersionMetaText(verInfo);
   if (PDFV.unsaved) {
     el.textContent = "待保存";
     el.title = "新上传的文件，点「保存为 v1」才会成为一个版本";
   } else if (PDFV.readonly) {
-    el.textContent = "v" + PDFV.ver + " ▾";
-    el.title = "只读查看历史版本 v" + PDFV.ver + "，点此切换";
+    el.textContent = "v" + PDFV.ver + (metaText ? " · " + metaText : "") + " ▾";
+    el.title = "只读查看历史版本 v" + PDFV.ver + (metaText ? "（" + metaText + "）" : "") + "，点此切换";
   } else {
-    el.textContent = "v" + PDFV.ver + (pdPdfDirty()?" · 未保存":"") + " ▾";
-    el.title = "当前版本 v" + PDFV.ver + "；修改仅在本页，点击保存新版本才会持久保存";
+    el.textContent = "v" + PDFV.ver + (pdPdfDirty()?" · 未保存":"") + (metaText ? " · " + metaText : "") + " ▾";
+    el.title = "当前版本 v" + PDFV.ver + (metaText ? "（" + metaText + "）" : "") + "；修改仅在本页，点击保存新版本才会持久保存";
   }
 }
 
 function pdVerBar() {
   const bar = document.getElementById("pd-verbar");
   if (!bar) return;
-  if (!PDFV.pending || !PDFV.cur) { bar.style.display = "none"; return; }
+  if (!PDFV.pending || !PDFV.cur) { bar.style.display = "none"; const toolbarCmp = document.getElementById("pd-t-cmp"); if (toolbarCmp) toolbarCmp.style.display = "none"; return; }
   bar.style.display = "";
   const t = document.getElementById("pd-verbar-t");
   const s = document.getElementById("pd-verbar-s");
@@ -1397,6 +1439,8 @@ function pdVerBar() {
   if (saveBtn) saveBtn.textContent = first ? "保存为 v1" : "保存为新版本";
   const cmpBtn = document.getElementById("pd-b-cmp");
   if (cmpBtn) cmpBtn.style.display = first ? "none" : "";
+  const toolbarCmp = document.getElementById("pd-t-cmp");
+  if (toolbarCmp) toolbarCmp.style.display = first ? "none" : "";
 }
 
 function pdShortTime(iso) {
@@ -1418,31 +1462,32 @@ function pdPickVersion() {
 async function pdOnVersionFile(input) {
   const f = input && input.files && input.files[0];
   if (!f || !PDFV.cur) return;
+  if (input) input.value = "";
   if (!pdAcceptable(f)) {
     pdToast("只支持 PDF 和 Word（.docx）");
     return;
   }
-  if (PDFV.pending && !confirm("已有待确认的新版本，重新上传会覆盖它，继续？")) {
-    input.value = "";
-    return;
-  }
+  if (PDFV.pending && !confirm("已有待确认的新版本，重新上传会覆盖它，继续？")) return;
+  const control = document.getElementById("pd-upload-version");
+  if (control) control.classList.add("disabled");
   pdToast("上传新版本中…");
   try {
-    const r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id, {
+    const r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "?operator=" + encodeURIComponent(PDFV.author || "") + "&role=" + encodeURIComponent("审核人"), {
       method: "POST",
       headers: { "Content-Type": "application/pdf" },
       body: f,
     });
     const j = await r.json();
     if (!j.success) { pdToast(j.message || "上传失败"); return; }
-    input.value = "";
     await pdLoadFiles();
     const meta = (PDFV.files || []).find((x) => x.id === PDFV.cur.id);
     PDFV.pending = (meta && meta.pending) || j.data.pending;
     pdVerBar();
-    pdToast("新版本已就绪，点「比对差异」看看改了什么");
+    pdToast("新版本已就绪，点「对比差异」看看改了什么");
   } catch (e) {
     pdToast("上传失败：" + e.message);
+  } finally {
+    if (control) control.classList.remove("disabled");
   }
 }
 
@@ -1499,7 +1544,7 @@ async function pdSaveDocxAsVersion() {
   try {
     const buf = PDFV.docxBuf || (await pdFetchBytes(PDFV.cur.id, PDFV.ver));
     const name = (PDFV.cur.pdfName || "文档").replace(/\.pdf$/i, ".docx");
-    let r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "?name=" + encodeURIComponent(name), {
+    let r = await fetch(API_BASE + "/api/modules/pdf/version/" + PDFV.cur.id + "?name=" + encodeURIComponent(name) + "&operator=" + encodeURIComponent(PDFV.author || "") + "&role=" + encodeURIComponent("审核人"), {
       method: "POST",
       headers: { "Content-Type": "application/pdf" },
       body: buf,
@@ -2648,6 +2693,66 @@ async function pdCurrentPdfFile(snapshot=null) {
   if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==documentVersion)throw Error('文档或版本已切换，未发送文件');
   return {blob,filename,mimeType:'application/pdf',size:blob.size,docId,documentVersion,annotationCount};
 }
+function pdAiStableToken(seed){
+  const text=String(seed??'');let a=2166136261>>>0,b=5381>>>0;
+  for(let i=0;i<text.length;i++){const c=text.charCodeAt(i);a=Math.imul(a^c,16777619)>>>0;b=((Math.imul(b,33)>>>0)^c)>>>0;}
+  return a.toString(36)+b.toString(36);
+}
+async function pdApplyAiAnnotationsAndSave(annotations,options={}){
+  const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
+  if(!PDFV.cur||!PDFV.doc||PDFV.kind!=='pdf')fail('NOT_READY','请先打开PDF并等待加载完成');
+  if(PDFV.revisionBusy)fail('NOT_READY','当前正在保存新版本，请稍后重试');
+  if(PDFV.readonly)fail('READONLY','当前为只读历史版本，无法添加AI批注');
+  if(PDFV.cmp)fail('NOT_READY','当前处于版本比对视图，请退出比对后再添加AI批注');
+  if(PDFV.rendering||PDFV.remoteLoading)fail('NOT_READY','PDF仍在加载，请稍后重试');
+  if(PDFV.annotsLoadError)fail('NOT_READY',PDFV.annotsLoadError);
+  if(PDFV.unsaved)fail('NOT_READY','当前文档尚未保存正式版本，请先保存版本后再添加AI批注');
+  if(PDFV.pending)fail('PENDING_VERSION','请先确认或放弃待定版本后再添加AI批注');
+  if(PDFV.revisionRequest||PDFV.parentRevision)fail('SAVE_UNKNOWN','上次版本保存尚未确认，请先核对后再添加AI批注');
+  if((PDFV.annots||[]).some(a=>a.draft))fail('DRAFT_PENDING','当前有未确认的批注草稿，请先完成或取消后再添加AI批注');
+  if(!Array.isArray(annotations)||!annotations.length)fail('INVALID_ANNOTATIONS','缺少AI批注内容');
+  const id=PDFV.cur.id,base=PDFV.ver||1,openSeq=PDFV.openSeq,doc=PDFV.doc;
+  for(const a of annotations)if(!Number.isSafeInteger(a.page)||a.page<1||a.page>doc.numPages||!PDFV.pages[a.page])fail('INVALID_PAGE','批注页码不存在或页面尚未加载');
+  const seed=String(options.requestId||crypto.randomUUID());
+  const revisionId=('ai-'+pdAiStableToken(seed)).slice(0,64);
+  const now=pdNow();
+  const additions=annotations.map((it,index)=>({
+    id:('ai-'+pdAiStableToken(seed+':'+index)).slice(0,64),
+    page:it.page,rects:it.rects.map(r=>({x:r.x,y:r.y,w:r.w,h:r.h})),text:it.text||'',note:it.note,author:it.author||PDFV.author||'AI 助手',time:now
+  }));
+  const payload=pdRevisionPayload(revisionId);
+  payload.operator="";payload.role="AI 自动生成";
+  payload.annots=[...payload.annots,...additions.map(a=>({id:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time}))];
+  PDFV.revisionBusy=true;
+  try{
+    let response,result;
+    const controller=typeof AbortController!=='undefined'?new AbortController():null;
+    const timer=setTimeout(()=>{try{if(controller)controller.abort();}catch(_){}},30000);
+    try{
+      try{
+        response=await fetch(API_BASE+'/api/modules/pdf/revision/'+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store',...(controller?{signal:controller.signal}:{})});
+        if(response.status!==404&&response.status!==405)result=await response.json();
+      }catch(_){
+        if(controller&&controller.signal.aborted)fail('SAVE_UNKNOWN','AI批注保存请求超时（30秒），结果未知，请使用相同requestId重试核对');
+        fail('SAVE_UNKNOWN','AI批注保存结果未知，请使用相同requestId重试核对');
+      }
+    }finally{clearTimeout(timer);}
+    if(response.status===404||response.status===405)fail('BACKEND_UNSUPPORTED','当前后端不支持保存新版本，请手动运行新版程序');
+    if(!response.ok||!result||result.success!==true)fail('SAVE_FAILED',(result&&result.message)||'AI批注保存新版本失败');
+    const v=result.data?.current;
+    if(result.data?.saved!==true||result.data?.requestId!==revisionId||!Number.isSafeInteger(v)||v!==base+1||result.data.version?.v!==v)fail('SAVE_UNKNOWN','未收到有效版本确认，未把AI批注加入当前页面');
+    if(result.data.latestCurrent!==undefined&&result.data.latestCurrent!==v)fail('SAVE_UNKNOWN','服务器已有更新版本，未应用本次AI批注；请重新打开PDF后重试');
+    if(PDFV.cur?.id!==id||(PDFV.ver||1)!==base||PDFV.openSeq!==openSeq||PDFV.doc!==doc)fail('DOCUMENT_CHANGED','AI批注已保存为新版本，但页面文档已切换，请重新打开原文档查看');
+    const existing=PDFV.files.find(d=>d.id===id);if(existing){existing.current=v;existing.versions=existing.versions||[];if(!existing.versions.some(x=>x.v===v))existing.versions.push(result.data.version);}
+    PDFV.annots.push(...additions);PDFV.activeId=additions.at(-1).id;
+    for(const a of additions)pdPushHist({type:'add',a});
+    PDFV.savedAnnots=JSON.parse(JSON.stringify(payload.annots));PDFV.savedFileDrop=[...payload.file_drop];
+    PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;
+    pdDrawAllAnnots();if(PDFV.side)pdRenderSide();pdVerBadge();if(typeof pdVerBar==='function')pdVerBar();
+    if(typeof pdToast==='function')pdToast('已添加 '+additions.length+' 条AI批注，并自动保存为 v'+v);
+    return {docId:id,saved:true,added:additions.length,previousVersion:base,currentVersion:v,version:v,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time}))};
+  }finally{PDFV.revisionBusy=false;}
+}
 async function pdSaveNewVersion(){
   const button=document.getElementById('pd-save-parent');if(PDFV.revisionBusy||button?.disabled)return;
   if(!PDFV.cur||!PDFV.doc||PDFV.kind!=='pdf'||PDFV.readonly||PDFV.cmp||PDFV.rendering||PDFV.unsaved){pdToast('请打开当前可编辑的已保存PDF版本');return;}
@@ -2664,7 +2769,7 @@ async function pdSaveNewVersion(){
     if(PDFV.pending)throw Error('请先确认或放弃上传的待定版本');
     if(PDFV.annots.some(a=>a.draft))throw Error('请先完成或取消未确认批注');
     if(PDFV.annotsLoadError)throw Error(PDFV.annotsLoadError);
-    if(!PDFV.revisionRequest)PDFV.revisionRequest={id,payload:pdRevisionPayload()};
+    if(!PDFV.revisionRequest)PDFV.revisionRequest={id,payload:{...pdRevisionPayload(),operator:PDFV.author||'',role:'审核人'}};
     const request=PDFV.revisionRequest;if(request.id!==id||request.payload.base_version!==(PDFV.ver||1))throw Error('上次版本保存结果未确认，请核对后重新打开');
     let response,result;try{response=await fetch(API_BASE+'/api/modules/pdf/revision/'+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request.payload),cache:'no-store'});if(response.status!==404&&response.status!==405)result=await response.json();}catch{throw Error('新版本保存结果未知，请核对。再次点击只重发同一保存请求');}
     if(response.status===404||response.status===405){PDFV.revisionRequest=null;throw Error('当前后端不支持保存新版本，请手动运行新版程序');}

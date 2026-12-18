@@ -89,7 +89,7 @@ pub async fn tables(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(q
 #[derive(Clone,Serialize,Deserialize)]
 pub struct Column{name:String,label:String,#[serde(default)]hana_type:String}
 #[derive(Deserialize)]
-pub struct Preview{#[serde(flatten)]target:Target,columns:Vec<Column>,rows:Vec<Vec<Value>>,#[serde(default)]simulation:bool,#[serde(default)]context:Context,#[serde(default)]module:String}
+pub struct Preview{#[serde(flatten)]target:Target,columns:Vec<Column>,rows:Vec<Vec<Value>>,#[serde(default)]simulation:bool,#[serde(default)]context:Context,#[serde(default)]module:String,#[serde(default)]index_column:String}
 fn text(v:&Value)->Result<String,String>{match v{Value::String(s)=>Ok(s.clone()),Value::Number(n)=>Ok(n.to_string()),Value::Bool(b)=>Ok(b.to_string()),_=>Err("源值不是可转换的标量".into())}}
 fn number(s:&str)->Result<Value,String>{
     let s=s.trim();let n=s.parse::<f64>().map_err(|_|"无法转换为数字")?;
@@ -128,33 +128,64 @@ fn new_field(col:&Column,values:impl Iterator<Item=Value>)->Value{
     let mut f=json!({"field_name":col.label,"type":kind});if kind==2{f["property"]=json!({"formatter":if matches!(t.as_str(),"INTEGER"|"INT"|"SMALLINT"|"TINYINT"|"BIGINT"){"0"}else{"0.00"}});}if kind==5{f["property"]=json!({"date_formatter":if t=="DATE"{"yyyy/MM/dd"}else{"yyyy/MM/dd HH:mm"}});}f
 }
 #[derive(Clone,Serialize,Deserialize)]
-struct Mapping{column:Column,field:Value,create:bool}
-fn plan(cols:&[Column],rows:&[Vec<Value>],fields:&[Value])->Result<(Vec<Mapping>,Vec<Value>,Vec<String>),String>{
+struct Mapping{column:Column,field:Value,create:bool,#[serde(default)]index:bool}
+fn primary_pos(fields:&[Value])->Option<usize>{fields.iter().position(|f|f["is_primary"].as_bool()==Some(true)).or_else(||if fields.is_empty(){None}else{Some(0)})}
+fn plan(cols:&[Column],rows:&[Vec<Value>],fields:&[Value])->Result<(Vec<Mapping>,Vec<Value>,Vec<String>),String>{plan_indexed(cols,rows,fields,"")}
+fn plan_indexed(cols:&[Column],rows:&[Vec<Value>],fields:&[Value],index_column:&str)->Result<(Vec<Mapping>,Vec<Value>,Vec<String>),String>{
     if cols.is_empty()||rows.is_empty(){return Err("没有选中的查询数据或字段".into());}
     if rows.iter().any(|r|r.len()!=cols.len()){return Err("源数据列数与字段不一致".into());}
+    let index_name=index_column.trim();
+    let index_idx=if index_name.is_empty(){None}else{
+        let found:Vec<usize>=cols.iter().enumerate().filter(|(_,c)|c.name==index_name||c.name.eq_ignore_ascii_case(index_name)).map(|(i,_)|i).collect();
+        if found.len()!=1{return Err("索引列不在当前字段映射中，请重新选择".into());}
+        Some(found[0])
+    };
+    let mut effective=fields.to_vec();
+    if let Some(idx)=index_idx{
+        let pi=primary_pos(fields).ok_or("目标数据表缺少默认索引列，无法设置索引")?;
+        let desired=cols[idx].label.clone();
+        if desired.trim()!=desired||desired.is_empty()||desired.chars().count()>100||desired.contains(['\0','\r','\n']){return Err("索引列源字段别名为空或格式无效".into());}
+        if fields[pi]["field_id"].as_str().is_none_or(|id|id.is_empty()){return Err("目标默认索引列缺少字段标识，无法改名".into());}
+        let current=fields[pi]["field_name"].as_str().unwrap_or("");
+        if current!=desired{
+            if fields.iter().enumerate().any(|(j,f)|j!=pi&&f["field_name"].as_str()==Some(desired.as_str())){return Err(format!("目标表已存在同名字段「{desired}」，不能将默认索引列改为此名称，请先调整目标表或字段映射"));}
+            if let Some(o)=effective[pi].as_object_mut(){o.insert("field_name".into(),json!(desired));}
+        }
+    }
     let mut mappings=Vec::new();let mut errors=Vec::new();let mut names=HashSet::new();
-    for (i,col) in cols.iter().enumerate(){if col.label.trim()!=col.label||col.label.is_empty()||col.label.chars().count()>100||col.label.contains(['\0','\r','\n']){return Err("源字段别名为空或格式无效".into());}
-        let matches:Vec<_>=fields.iter().filter(|f|f["field_name"]==col.label||f["field_name"]==col.name).collect();
+    for (i,col) in cols.iter().enumerate(){
+        if col.label.trim()!=col.label||col.label.is_empty()||col.label.chars().count()>100||col.label.contains(['\0','\r','\n']){return Err("源字段别名为空或格式无效".into());}
+        if index_idx==Some(i){
+            let pi=primary_pos(fields).ok_or("目标数据表缺少默认索引列，无法设置索引")?;
+            let field=effective[pi].clone();
+            let name=field["field_name"].as_str().ok_or("目标缺少字段名称")?;if !names.insert(name.to_string()){errors.push(format!("多个源字段映射到同一目标字段 {name}"));}
+            mappings.push(Mapping{column:col.clone(),field,create:false,index:true});continue;
+        }
+        let matches:Vec<_>=effective.iter().filter(|f|f["field_name"]==col.label||f["field_name"]==col.name).collect();
         if matches.len()>1{errors.push(format!("{}：原字段名与显示别名匹配多个目标字段，请调整别名",col.name));continue;}
         let (field,create)=if let Some(f)=matches.first(){((*f).clone(),false)}else{(new_field(col,rows.iter().map(|r|r[i].clone())),true)};
         let name=field["field_name"].as_str().ok_or("目标缺少字段名称")?;if !names.insert(name.to_string()){errors.push(format!("多个源字段映射到同一目标字段 {name}"));}
-        mappings.push(Mapping{column:col.clone(),field,create});
+        mappings.push(Mapping{column:col.clone(),field,create,index:false});
     }
     if mappings.len()!=cols.len(){return Ok((mappings,Vec::new(),errors));}
-    let mut records=Vec::new();for (r,row) in rows.iter().enumerate(){let mut out=serde_json::Map::new();for (i,m) in mappings.iter().enumerate(){match convert(&row[i],&m.field){Ok(v)=>{out.insert(m.field["field_name"].as_str().ok_or("目标字段名称无效")?.into(),v);},Err(e)=>{if errors.len()<100{errors.push(format!("第{}行 · {}：{e}",r+1,m.column.label));}}}}
+    let mut records=Vec::new();for (r,row) in rows.iter().enumerate(){let mut out=serde_json::Map::new();for (i,m) in mappings.iter().enumerate(){match convert(&row[i],&m.field){Ok(v)=>{
+                if m.index&&index_placeholder_empty(&v){if errors.len()<100{errors.push(format!("第{}行 · {}：索引列值为空，无法判定是否已存在",r+1,m.column.label));}}
+                out.insert(m.field["field_name"].as_str().ok_or("目标字段名称无效")?.into(),v);},Err(e)=>{if errors.len()<100{errors.push(format!("第{}行 · {}：{e}",r+1,m.column.label));}}}}
         records.push(json!({"fields":out}));}
     Ok((mappings,records,errors))
 }
+fn index_placeholder_empty(v:&Value)->bool{match v{Value::Null=>true,Value::String(s)=>s.trim().is_empty(),_=>false}}
+fn index_value_text(v:&Value)->String{match v{Value::Null=>String::new(),Value::String(s)=>s.clone(),Value::Number(n)=>n.to_string(),Value::Bool(b)=>b.to_string(),Value::Array(a)=>a.iter().map(index_value_text).collect(),Value::Object(o)=>o.get("text").and_then(|x|x.as_str()).unwrap_or("").to_string()}}
 #[derive(Clone,Serialize,Deserialize)]
 struct Event{at:i64,kind:String,message:String,rows:usize,synced:usize}
 #[derive(Clone,Default,Serialize,Deserialize)]
 struct Context{#[serde(default)]credential_name:String,#[serde(default)]base_name:String,#[serde(default)]table_name:String,#[serde(default)]source:String}
 #[derive(Serialize,Deserialize)]
-struct Session{auth:Auth,base:String,table:String,mappings:Vec<Mapping>,records:Vec<Value>,created:i64,next:usize,new_fields:usize,started:bool,done:bool,inflight:bool,batch_key:String,error:Option<String>,ids:Vec<String>,#[serde(default)]events:Vec<Event>,#[serde(default)]context:Context,#[serde(default)]updated:i64,#[serde(default)]paused:bool,#[serde(default)]acknowledged:bool}
+struct Session{auth:Auth,base:String,table:String,mappings:Vec<Mapping>,records:Vec<Value>,created:i64,next:usize,new_fields:usize,started:bool,done:bool,inflight:bool,batch_key:String,error:Option<String>,ids:Vec<String>,#[serde(default)]events:Vec<Event>,#[serde(default)]context:Context,#[serde(default)]updated:i64,#[serde(default)]paused:bool,#[serde(default)]acknowledged:bool,#[serde(default)]index_column:String,#[serde(default)]index_target:String,#[serde(default)]filtered:bool,#[serde(default)]index_skipped:usize,#[serde(default)]index_total:usize}
 fn event(s:&mut Session,kind:&str,message:impl Into<String>,rows:usize){s.updated=chrono::Utc::now().timestamp();s.events.push(Event{at:s.updated,kind:kind.into(),message:message.into(),rows,synced:s.next});}
 fn summary(id:&str,s:&Session)->Value{
     let state=if s.acknowledged{"ended"}else if s.done{"completed"}else if s.inflight{"unknown"}else if s.error.is_some(){if s.next>0{"partial_failed"}else{"failed"}}else if s.paused{"paused"}else if s.started{"in_progress"}else{"preview"};
-    json!({"session":id,"created":s.created,"updated":if s.updated>0{s.updated}else{s.created},"base":s.base,"table":s.table,"context":s.context,"state":state,"total":s.records.len(),"synced":s.next,"remaining":s.records.len().saturating_sub(s.next),"new_fields":s.new_fields,"error":s.error,"unknown":s.inflight,"event_count":s.events.len()})
+    json!({"session":id,"created":s.created,"updated":if s.updated>0{s.updated}else{s.created},"base":s.base,"table":s.table,"context":s.context,"state":state,"total":s.records.len(),"synced":s.next,"remaining":s.records.len().saturating_sub(s.next),"new_fields":s.new_fields,"error":s.error,"unknown":s.inflight,"event_count":s.events.len(),"index_column":s.index_column,"index_target":s.index_target,"existing_skipped":s.index_skipped,"index_total":s.index_total})
 }
 fn sessions()->&'static Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>{static S:OnceLock<Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>>=OnceLock::new();S.get_or_init(||Mutex::new(HashMap::new()))}
 fn journal(id:&str)->std::path::PathBuf{crate::ws_relay::event_dir().join(if id.starts_with("mail-"){"mail-base-sync"}else{"hana-base-sync"}).join(format!("{id}.json"))}
@@ -175,28 +206,100 @@ pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用SAP同步");}
     wrapped(async{if q.simulation{return Err("模拟数据禁止写入真实多维表格".into());}if !valid(&q.target.base)||!valid(&q.target.table){return Err("请先选择多维表格和数据表".into());}
         let c=client()?;let t=access(&c,&q.target.auth).await?;let fields=list_all(&c,&t,&fields_url(&q.target.base,&q.target.table)).await?;
-        let (mappings,records,errors)=plan(&q.columns,&q.rows,&fields)?;
-        let response_maps:Vec<_>=mappings.iter().map(|m|json!({"source":m.column.name,"label":m.column.label,"target":m.field["field_name"],"type":m.field["type"],"action":if m.create{"create"}else{"match"}})).collect();
-        if !errors.is_empty(){return Ok(json!({"ready":false,"mappings":response_maps,"errors":errors,"row_count":q.rows.len()}));}
+        let index_column=q.index_column.trim().to_string();
+        let (mappings,records,errors)=plan_indexed(&q.columns,&q.rows,&fields,&index_column)?;
+        let index_target=mappings.iter().find(|m|m.index).and_then(|m|m.field["field_name"].as_str()).unwrap_or("").to_string();
+        let index_rename=if index_target.is_empty(){false}else{primary_pos(&fields).map(|pi|fields[pi]["field_name"].as_str()!=Some(index_target.as_str())).unwrap_or(false)};
+        let response_maps:Vec<_>=mappings.iter().map(|m|json!({"source":m.column.name,"label":m.column.label,"target":m.field["field_name"],"type":m.field["type"],"action":if m.create{"create"}else if m.index{"index"}else{"match"},"index":m.index})).collect();
+        if !errors.is_empty(){return Ok(json!({"ready":false,"mappings":response_maps,"errors":errors,"row_count":q.rows.len(),"index_column":index_column,"index_target":index_target,"index_rename":index_rename}));}
         let id=if q.module=="mail"{format!("mail-{}",uuid())}else{uuid()};let sample:Vec<_>=records.iter().take(5).cloned().collect();let new_fields=mappings.iter().filter(|m|m.create).count();
-        let mut s=Session{auth:q.target.auth,base:q.target.base,table:q.target.table,mappings,records,created:chrono::Utc::now().timestamp(),next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:q.context,updated:0,paused:false,acknowledged:false};
+        let mut s=Session{auth:q.target.auth,base:q.target.base,table:q.target.table,mappings,records,created:chrono::Utc::now().timestamp(),next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:q.context,updated:0,paused:false,acknowledged:false,index_column,index_target,filtered:false,index_skipped:0,index_total:0};
         event(&mut s,"preview","字段匹配和格式转换通过，等待用户开始同步（未写入）",0);
+        let reply_index_column=s.index_column.clone();let reply_index_target=s.index_target.clone();
         save(&id,&s)?;sessions().lock().map_err(|_|"会话不可用")?.insert(id.clone(),Arc::new(tokio::sync::Mutex::new(s)));
-        Ok(json!({"ready":true,"session":id,"mappings":response_maps,"sample":sample,"row_count":q.rows.len(),"new_fields":new_fields,"batch_size":BATCH}))}.await)
+        Ok(json!({"ready":true,"session":id,"mappings":response_maps,"sample":sample,"row_count":q.rows.len(),"new_fields":new_fields,"batch_size":BATCH,"index_column":reply_index_column,"index_target":reply_index_target,"index_rename":index_rename}))}.await)
 }
 #[derive(Deserialize)]
 pub struct Step{session:String,#[serde(default)]offset:usize,#[serde(default)]confirm:bool}
 static WRITES:tokio::sync::Semaphore=tokio::sync::Semaphore::const_new(1);
-fn status(id:&str,s:&Session)->Value{json!({"session":id,"synced":s.next,"total":s.records.len(),"new_fields":s.new_fields,"done":s.done,"error":s.error,"unknown":s.inflight,"started":s.started})}
+fn status(id:&str,s:&Session)->Value{json!({"session":id,"synced":s.next,"total":s.records.len(),"new_fields":s.new_fields,"done":s.done,"error":s.error,"unknown":s.inflight,"started":s.started,"existing_skipped":s.index_skipped,"index_target":s.index_target,"index_total":s.index_total})}
+async fn list_index_keys(c:&reqwest::Client,t:&str,api:&str,base:&str,table:&str,field_name:&str)->Result<HashSet<String>,String>{
+    let url=format!("{api}/open-apis/bitable/v1/apps/{base}/tables/{table}/records");
+    let mut keys=HashSet::new();let mut page=String::new();let mut seen=HashSet::new();
+    loop{
+        let mut q=vec![("page_size","500".to_string())];
+        if !page.is_empty(){q.push(("page_token",page.clone()));}
+        let d=call(c.get(&url).bearer_auth(t).query(&q)).await?;
+        let empty_shape=d["items"].is_null()&&d["has_more"].as_bool()!=Some(true)&&d.get("total").and_then(|v|v.as_u64()).unwrap_or(0)==0;
+        let items:Vec<Value>=match d["items"].as_array(){
+            Some(v)=>v.clone(),
+            None if empty_shape=>Vec::new(),
+            None=>return Err("多维表格记录列表缺少items，未按空表处理".into()),
+        };
+        for rec in items.iter(){
+            let value=rec["fields"].get(field_name).unwrap_or(&Value::Null);
+            let key=index_value_text(value).trim().to_string();
+            if !key.is_empty(){keys.insert(key);}
+        }
+        if d["has_more"]!=true{break;}
+        page=d["page_token"].as_str().unwrap_or("").into();
+        if page.is_empty()||!seen.insert(page.clone()){return Err("多维表格记录分页不完整，未更新".into());}
+    }
+    Ok(keys)
+}
+
 async fn advance<F:Fn(&Session)->Result<(),String>>(c:&reqwest::Client,t:&str,api:&str,s:&mut Session,persist:F)->Result<(),String>{
     let url=format!("{api}/open-apis/bitable/v1/apps/{}/tables/{}/fields",s.base,s.table);
-    let fields=list_all(c,t,&url).await?;
-    // Validate every existing field before the first schema mutation, preserving UI subtype too.
+    let mut fields=list_all(c,t,&url).await?;
+    let index_pos=s.mappings.iter().position(|m|m.index);
+    // Validate ordinary mappings before any schema mutation, including the primary rename.
+    for (i,m) in s.mappings.iter().enumerate(){
+        if Some(i)==index_pos{continue;}
+        let name=m.field["field_name"].as_str().ok_or("目标字段无名称")?;
+        let existing:Vec<_>=fields.iter().filter(|f|f["field_name"]==name).collect();
+        if existing.len()>1{return Err(format!("目标字段 {name} 重名，不能自动选择"));}
+        if let Some(f)=existing.first(){if f["type"]!=m.field["type"]||f["property"]!=m.field["property"]||(!m.create&&(f["field_id"]!=m.field["field_id"]||f["ui_type"]!=m.field["ui_type"])){return Err(format!("目标字段 {name} 已改变，请重新预览；未更改目标字段类型"));}}
+        else if !m.create{return Err(format!("目标字段 {name} 已被删除，未自动重建已有字段"));}
+    }
+    if let Some(mi)=index_pos{
+        let pi=primary_pos(&fields).ok_or("目标数据表缺少默认索引列，无法设置索引")?;
+        let target=s.mappings[mi].field["field_name"].as_str().ok_or("索引列目标字段名称无效")?.to_string();
+        let primary_id=fields[pi]["field_id"].as_str().ok_or("目标默认索引列缺少字段标识")?.to_string();
+        if s.mappings[mi].field["field_id"].as_str()!=Some(primary_id.as_str()){return Err("目标默认索引列已改变，请重新预览后再同步".into());}
+        if fields[pi]["field_name"].as_str()!=Some(target.as_str()){
+            if fields.iter().enumerate().any(|(j,f)|j!=pi&&f["field_name"].as_str()==Some(target.as_str())){return Err(format!("目标表已存在同名字段「{target}」，不能将默认索引列改为此名称，请先调整目标表或字段映射"));}
+            if fields[pi]["type"]!=s.mappings[mi].field["type"]||fields[pi]["property"]!=s.mappings[mi].field["property"]||fields[pi]["ui_type"]!=s.mappings[mi].field["ui_type"]{return Err("目标默认索引列类型已改变，请重新预览".into());}
+            s.started=true;s.inflight=true;event(s,"index_start",format!("正在把默认索引列改名为：{target}"),0);persist(s)?;
+            let field_url=format!("{url}/{primary_id}");
+            let mut rename_body=json!({"field_name":target,"type":s.mappings[mi].field["type"]});
+            if let Some(prop)=s.mappings[mi].field.get("property"){if !prop.is_null(){rename_body["property"]=prop.clone();}}
+            let d=call(c.put(&field_url).bearer_auth(t).query(&[("client_token",s.batch_key.clone())]).json(&rename_body)).await?;
+            let fd=d["field"].clone();
+            if fd["field_id"].as_str()!=Some(primary_id.as_str())||fd["field_name"].as_str()!=Some(target.as_str())||fd["type"]!=s.mappings[mi].field["type"]{return Err("默认索引列改名结果不明确，请核对目标表".into());}
+            fields[pi]=fd.clone();s.mappings[mi].field=fd.clone();s.inflight=false;s.batch_key=uuid();event(s,"index_renamed",format!("默认索引列已改为：{target}"),0);persist(s)?;tokio::time::sleep(Duration::from_millis(160)).await;
+        } else {s.mappings[mi].field=fields[pi].clone();}
+    }
+    // Validate every existing field after any primary rename, preserving UI subtype too.
     for m in &s.mappings{let name=m.field["field_name"].as_str().ok_or("目标字段无名称")?;
         let existing:Vec<_>=fields.iter().filter(|f|f["field_name"]==name).collect();
         if existing.len()>1{return Err(format!("目标字段 {name} 重名，不能自动选择"));}
         if let Some(f)=existing.first(){if f["type"]!=m.field["type"]||f["property"]!=m.field["property"]||(!m.create&&(f["field_id"]!=m.field["field_id"]||f["ui_type"]!=m.field["ui_type"])){return Err(format!("目标字段 {name} 已改变，请重新预览；未更改目标字段类型"));}}
         else if !m.create{return Err(format!("目标字段 {name} 已被删除，未自动重建已有字段"));}
+    }
+    if let Some(mi)=index_pos{
+        if !s.filtered{
+            let target=s.mappings[mi].field["field_name"].as_str().ok_or("索引列目标字段名称无效")?.to_string();
+            let mut seen=list_index_keys(c,t,api,&s.base,&s.table,&target).await?;
+            let total=s.records.len();let mut filtered=Vec::new();let mut skipped=0usize;
+            for rec in &s.records{
+                let key=rec["fields"].get(&target).map(index_value_text).unwrap_or_default().trim().to_string();
+                if key.is_empty(){return Err(format!("索引列「{target}」存在空值，无法判定是否已存在，请更换索引列"));}
+                if !seen.insert(key){skipped+=1;}else{filtered.push(rec.clone());}
+            }
+            s.index_total=total;s.index_skipped=skipped;s.records=filtered;s.filtered=true;
+            event(s,"index_filtered",format!("已查询目标索引列「{target}」的已有记录，忽略 {skipped} 条重复，待新增 {} 条",s.records.len()),s.records.len());persist(s)?;
+            if s.records.is_empty(){s.started=true;s.done=true;s.inflight=false;event(s,"completed","索引列过滤后没有需要新增的记录",0);persist(s)?;return Ok(());}
+        }
     }
     for i in 0..s.mappings.len(){let m=s.mappings[i].clone();if !m.create{continue;}
         if let Some(f)=fields.iter().find(|f|f["field_name"]==m.field["field_name"]){s.mappings[i].field=f.clone();s.mappings[i].create=false;continue;}
@@ -205,6 +308,7 @@ async fn advance<F:Fn(&Session)->Result<(),String>>(c:&reqwest::Client,t:&str,ap
         if d["field"]["field_name"]!=m.field["field_name"]||d["field"]["type"]!=m.field["type"]||d["field"]["field_id"].as_str().is_none(){return Err("新增字段结果不明确，请核对目标表".into());}
         s.mappings[i].field=d["field"].clone();s.mappings[i].create=false;s.new_fields+=1;s.batch_key=uuid();s.inflight=false;event(s,"field_created",format!("字段已新增：{}",m.field["field_name"].as_str().unwrap_or("")),0);persist(s)?;tokio::time::sleep(Duration::from_millis(160)).await;
     }
+    if s.records.is_empty(){s.started=true;s.done=true;s.inflight=false;event(s,"completed","没有需要新增的记录",0);persist(s)?;return Ok(());}
     let end=(s.next+BATCH).min(s.records.len());s.started=true;s.inflight=true;event(s,"batch_start",format!("开始追加第{}–{}行（尚未确认写入）",s.next+1,end),end-s.next);persist(s)?;
     let d=call(c.post(format!("{api}/open-apis/bitable/v1/apps/{}/tables/{}/records/batch_create",s.base,s.table)).bearer_auth(t).query(&[("client_token",s.batch_key.clone())]).json(&json!({"records":s.records[s.next..end]}))).await?;
     let records=d["records"].as_array().ok_or("新增记录结果缺失，结果未知")?;
@@ -296,7 +400,7 @@ pub async fn mail_cache(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Js
         let app=Router::new().route("/open-apis/bitable/v1/apps/base/tables/table/fields",get(fields).post(create)).route("/open-apis/bitable/v1/apps/base/tables/table/records/batch_create",post(batch)).with_state(shared.clone());
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
         let cols=[col("BELNR","编号","NVARCHAR"),col("AMOUNT","金额","DECIMAL")];let rows:Vec<_>=(0..501).map(|i|vec![json!(format!("{i:08}")),json!("12.25")]).collect();let (mappings,records,errors)=plan(&cols,&rows,&[]).unwrap();assert!(errors.is_empty());
-        let mut s=Session{auth:Auth{credential:"mock".into(),state:"mock".into()},base:"base".into(),table:"table".into(),mappings,records,created:0,next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:Context::default(),updated:0,paused:false,acknowledged:false};
+        let mut s=Session{auth:Auth{credential:"mock".into(),state:"mock".into()},base:"base".into(),table:"table".into(),mappings,records,created:0,next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:Context::default(),updated:0,paused:false,acknowledged:false,index_column:String::new(),index_target:String::new(),filtered:false,index_skipped:0,index_total:0};
         let c=reqwest::Client::builder().no_proxy().build().unwrap();while !s.done{advance(&c,"mock",&format!("http://{addr}"),&mut s,|_|Ok(())).await.unwrap();}
         assert_eq!(shared.lock().unwrap().batches,vec![200,200,101]);assert_eq!(s.next,501);assert_eq!(s.ids.len(),501);assert_eq!(s.new_fields,2);assert_eq!(s.events.iter().filter(|e|e.kind=="field_created").count(),2);assert_eq!(s.events.iter().filter(|e|e.kind=="batch_completed").map(|e|e.rows).sum::<usize>(),501);assert_eq!(s.events.last().unwrap().kind,"completed");assert_eq!(summary("fixture",&s)["state"],"completed");task.abort();
     }
@@ -307,15 +411,42 @@ pub async fn mail_cache(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Js
         let app=Router::new().route("/open-apis/bitable/v1/apps/base/tables/table/fields",get(fields).post(write)).route("/open-apis/bitable/v1/apps/base/tables/table/records/batch_create",post(write)).with_state(writes.clone());
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
         let cols=[col("NEW","新字段","NVARCHAR"),col("A","既有字段","NVARCHAR")];let fields=[json!({"field_name":"既有字段","type":1,"field_id":"fldA"})];let (mappings,records,_)=plan(&cols,&[vec![json!("x"),json!("y")]],&fields).unwrap();
-        let mut s=Session{auth:Auth{credential:"mock".into(),state:"mock".into()},base:"base".into(),table:"table".into(),mappings,records,created:0,next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:Context::default(),updated:0,paused:false,acknowledged:false};
+        let mut s=Session{auth:Auth{credential:"mock".into(),state:"mock".into()},base:"base".into(),table:"table".into(),mappings,records,created:0,next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:Context::default(),updated:0,paused:false,acknowledged:false,index_column:String::new(),index_target:String::new(),filtered:false,index_skipped:0,index_total:0};
         assert!(advance(&reqwest::Client::builder().no_proxy().build().unwrap(),"mock",&format!("http://{addr}"),&mut s,|_|Ok(())).await.is_err());assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst),0);assert_eq!(s.next,0);task.abort();
     }
     #[test]fn history_paging_and_summary_do_not_expose_records(){
         let rows:Vec<_>=(0..25).map(|i|json!({"session":format!("fixture{i}"),"created":i})).collect();let page=history_rows(rows.clone(),0);assert_eq!(page["items"].as_array().unwrap().len(),20);assert_eq!(page["items"][0]["created"],24);assert_eq!(page["total"],25);assert_eq!(page["has_more"],true);let page2=history_rows(rows,20);assert_eq!(page2["items"].as_array().unwrap().len(),5);assert_eq!(page2["has_more"],false);
-        let s=Session{auth:Auth{credential:"mock".into(),state:"private-state".into()},base:"base".into(),table:"table".into(),mappings:vec![],records:vec![json!({"sensitive":"never-return"})],created:1,next:0,new_fields:0,started:true,done:false,inflight:true,batch_key:uuid(),error:None,ids:vec![],events:vec![],context:Context::default(),updated:0,paused:false,acknowledged:false};let row=summary("fixture",&s);assert_eq!(row["state"],"unknown");assert_eq!(row["synced"],0);assert_eq!(row["remaining"],1);assert!(!row.to_string().contains("never-return"));assert!(!row.to_string().contains("private-state"));
+        let s=Session{auth:Auth{credential:"mock".into(),state:"private-state".into()},base:"base".into(),table:"table".into(),mappings:vec![],records:vec![json!({"sensitive":"never-return"})],created:1,next:0,new_fields:0,started:true,done:false,inflight:true,batch_key:uuid(),error:None,ids:vec![],events:vec![],context:Context::default(),updated:0,paused:false,acknowledged:false,index_column:String::new(),index_target:String::new(),filtered:false,index_skipped:0,index_total:0};let row=summary("fixture",&s);assert_eq!(row["state"],"unknown");assert_eq!(row["synced"],0);assert_eq!(row["remaining"],1);assert!(!row.to_string().contains("never-return"));assert!(!row.to_string().contains("private-state"));
         let mut old=serde_json::to_value(&s).unwrap();for name in ["events","context","updated","paused","acknowledged"]{old.as_object_mut().unwrap().remove(name);}let restored:Session=serde_json::from_value(old).unwrap();assert!(restored.events.is_empty());assert_eq!(restored.next,0);
     }
     #[test]fn mail_and_sap_journals_are_separate(){let mail=journal("mail-fixture");let sap=journal("fixture");assert_eq!(mail.parent().unwrap().file_name().unwrap(),"mail-base-sync");assert_eq!(sap.parent().unwrap().file_name().unwrap(),"hana-base-sync");assert!(valid("mail-fixture"));assert!(!valid("../../escape"));}
     #[test]fn mail_scalar_fields_preserve_ids_and_extra_columns(){let cols=[col("送货单号","送货单号","NVARCHAR"),col("电话","电话","NVARCHAR"),col("地址","地址","NVARCHAR")];let rows=[vec![json!("00001"),json!("13800000001"),json!(" 原始地址\n第二行")]];let(m,r,e)=plan(&cols,&rows,&[]).unwrap();assert!(e.is_empty());assert!(m.iter().all(|x|x.field["type"]==1));assert_eq!(r[0]["fields"]["送货单号"],"00001");assert_eq!(r[0]["fields"]["地址"]," 原始地址\n第二行");}
     #[test]fn no_network_or_malicious_targets(){assert!(!valid("a/../../x"));assert!(!valid(""));let mut h=HeaderMap::new();h.insert("host","127.0.0.1:8899".parse().unwrap());assert!(local("127.0.0.1:1".parse().unwrap(),&h));h.insert("origin","https://evil.example".parse().unwrap());assert!(!local("127.0.0.1:1".parse().unwrap(),&h));}
+    #[tokio::test]async fn index_column_renames_primary_and_skips_existing_records(){
+        use axum::{routing::{get,post,put},Router,extract::State};
+        #[derive(Default)]struct Mock{name:String,added:Vec<Value>,field_calls:usize,record_calls:usize}
+        let shared=Arc::new(Mutex::new(Mock{name:"默认索引".into(),..Default::default()}));
+        async fn fields(State(s):State<Arc<Mutex<Mock>>>)->Json<Value>{let m=s.lock().unwrap();Json(json!({"code":0,"data":{"items":[{"field_name":m.name,"field_id":"fld0","type":1,"ui_type":"Text","property":null}],"has_more":false}}))}
+        async fn rename(State(s):State<Arc<Mutex<Mock>>>,Json(body):Json<Value>)->Json<Value>{let mut m=s.lock().unwrap();m.field_calls+=1;m.name=body["field_name"].as_str().unwrap().to_string();Json(json!({"code":0,"data":{"field":{"field_name":m.name,"field_id":"fld0","type":1,"ui_type":"Text","property":null}}}))}
+        async fn records_get(State(s):State<Arc<Mutex<Mock>>>)->Json<Value>{let mut m=s.lock().unwrap();m.record_calls+=1;Json(json!({"code":0,"data":{"items":[{"record_id":"r1","fields":{"编号":"001"}},{"record_id":"r2","fields":{"编号":"003"}}],"has_more":false}}))}
+        async fn batch(State(s):State<Arc<Mutex<Mock>>>,Json(body):Json<Value>)->Json<Value>{let mut m=s.lock().unwrap();let rows=body["records"].as_array().unwrap().clone();assert_eq!(rows.len(),2);m.added=rows.clone();let out:Vec<_>=rows.iter().enumerate().map(|(i,r)|json!({"record_id":format!("new{i}"),"fields":r["fields"]})).collect();Json(json!({"code":0,"data":{"records":out}}))}
+        let app=Router::new().route("/open-apis/bitable/v1/apps/base/tables/table/fields",get(fields)).route("/open-apis/bitable/v1/apps/base/tables/table/fields/fld0",put(rename)).route("/open-apis/bitable/v1/apps/base/tables/table/records",get(records_get)).route("/open-apis/bitable/v1/apps/base/tables/table/records/batch_create",post(batch)).with_state(shared.clone());
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        let cols=[col("BELNR","编号","NVARCHAR")];let rows=[vec![json!("001")],vec![json!("002")],vec![json!("002")],vec![json!("003")],vec![json!("004")]];
+        let fields=[json!({"field_name":"默认索引","field_id":"fld0","type":1,"ui_type":"Text","property":null})];
+        let (mappings,records,errors)=plan_indexed(&cols,&rows,&fields,"BELNR").unwrap();assert!(errors.is_empty());assert!(mappings[0].index);assert_eq!(mappings[0].field["field_name"],"编号");
+        let mut s=Session{auth:Auth{credential:"mock".into(),state:"mock".into()},base:"base".into(),table:"table".into(),mappings,records,created:0,next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:Context::default(),updated:0,paused:false,acknowledged:false,index_column:"BELNR".into(),index_target:"编号".into(),filtered:false,index_skipped:0,index_total:0};
+        advance(&reqwest::Client::builder().no_proxy().build().unwrap(),"mock",&format!("http://{addr}"),&mut s,|_|Ok(())).await.unwrap();
+        let m=shared.lock().unwrap();assert_eq!(m.name,"编号");assert_eq!(m.field_calls,1);assert_eq!(m.record_calls,1);assert_eq!(m.added.len(),2);assert_eq!(m.added[0]["fields"]["编号"],"002");assert_eq!(m.added[1]["fields"]["编号"],"004");drop(m);
+        assert!(s.done);assert_eq!(s.next,2);assert_eq!(s.index_total,5);assert_eq!(s.index_skipped,3);assert_eq!(s.ids.len(),2);task.abort();
+    }
+    #[tokio::test]async fn empty_record_list_without_items_is_treated_as_empty(){
+        use axum::{routing::get,Router};
+        async fn records_get()->Json<Value>{Json(json!({"code":0,"data":{"has_more":false,"total":0}}))}
+        let app=Router::new().route("/open-apis/bitable/v1/apps/base/tables/table/records",get(records_get));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        let keys=list_index_keys(&reqwest::Client::builder().no_proxy().build().unwrap(),"mock",&format!("http://{addr}"),"base","table","会计凭证编号").await.unwrap();
+        assert!(keys.is_empty());task.abort();
+    }
+
 }

@@ -56,6 +56,27 @@
     setInput(d,'COL1','泄漏值');
     check('弹窗打开期间连接或表变化时阻止写入其他表并提示',()=>d.querySelector('[data-error]').textContent.includes('当前连接或表已改变')&&localStorage.getItem(keyA1())===beforeA1&&localStorage.getItem(keyA2())===beforeA2);
     HANA_TABLE='T1';d.querySelector('[data-cancel]').click();await waitClosed();
+    const indexKeyA1=()=>JSON.stringify(['hana-index-v1','connA','S1','T1']);
+    const indexKeyA2=()=>JSON.stringify(['hana-index-v1','connA','S1','T2']);
+    d=open();
+    check('字段映射弹窗提供索引设置下拉且默认未设置',()=>!!d.querySelector('select[data-index]')&&d.querySelector('select[data-index]').value===''&&d.textContent.includes('不设置索引列'));
+    const sel=d.querySelector('select[data-index]');sel.value='COL1';sel.dispatchEvent(new Event('change',{bubbles:true}));
+    check('选择索引列后立即保存到当前连接当前表',()=>JSON.parse(localStorage.getItem(indexKeyA1())||'null')==='COL1'&&hanaIndexColumn()==='COL1'&&d.querySelector('[data-saved]').textContent.includes('已设置索引列 COL1'));
+    await saveDialog(d);
+    setContext('connA','测试连接A','hostA','S1','T2',cols);
+    d=open();
+    check('切换到另一张表时不继承其他表索引设置',()=>d.querySelector('select[data-index]').value==='');
+    const sel2=d.querySelector('select[data-index]');sel2.value='COL2';sel2.dispatchEvent(new Event('change',{bubbles:true}));await saveDialog(d);
+    check('不同表的索引设置隔离保存',()=>JSON.parse(localStorage.getItem(indexKeyA1())||'null')==='COL1'&&JSON.parse(localStorage.getItem(indexKeyA2())||'null')==='COL2');
+    setContext('connA','测试连接A','hostA','S1','T1',cols);
+    d=open();
+    check('切回原表恢复已保存的索引列',()=>d.querySelector('select[data-index]').value==='COL1'&&hanaIndexColumn()==='COL1');
+    const sel3=d.querySelector('select[data-index]');sel3.value='COL2';sel3.dispatchEvent(new Event('change',{bubbles:true}));
+    check('取消前索引临时修改已自动写入',()=>JSON.parse(localStorage.getItem(indexKeyA1())||'null')==='COL2');
+    d.querySelector('[data-cancel]').click();await waitClosed();
+    check('取消后恢复打开前的索引设置且保留其他表',()=>JSON.parse(localStorage.getItem(indexKeyA1())||'null')==='COL1'&&JSON.parse(localStorage.getItem(indexKeyA2())||'null')==='COL2'&&hanaIndexColumn()==='COL1');
+    d=open();d.querySelector('[data-reset]').click();await saveDialog(d);
+    check('恢复默认映射会同时清除当前表索引设置',()=>localStorage.getItem(indexKeyA1())===null&&hanaIndexColumn()===''&&JSON.parse(localStorage.getItem(indexKeyA2())||'null')==='COL2');
     document.getElementById('summary').textContent=pass+' / '+total+' 项通过';
   }catch(e){document.getElementById('summary').textContent='自测未完成：'+e.message;}
 })();

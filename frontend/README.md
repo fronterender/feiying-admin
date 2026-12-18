@@ -261,6 +261,49 @@ POST revision以request_id和base_version校验；同请求同快照重发返回
 
 离线回归使用独立临时目录和mock I/O，不改生产PDF；本轮19项版本前端、12项草稿导出、18项父页面、17项消息通过；后端21项通过、1项原网络测试跳过，覆盖删除全部系统/原PDF批注、保存新版本、旧文件保护及导出后实际注解为空，cargo build成功。前端pdf5.49/message4，新增接口需手动运行新后端，构建和刷新前端不等于部署；未重启现有服务、未对真实妙搭项目或用户文档写入。
 
+## PDF上传新版本与版本对比入口恢复（pdf5.53 / pdf.css5.38）
+
+问题：PDF工具栏「上传新版本」原先是隐藏的 `input[type=file]` 通过JS `el.click()` 触发，嵌入式iframe/部分浏览器会忽略程序化文件选择；且上传按钮文案更新会覆盖内部结构。修复：将「上传新版本」改为原生 `<label for="pd-ver-file">`（无文档时 `for="pd-first-file"`，打开文档后自动切到 `pd-ver-file`，不再依赖 `.click()`），文件输入改为离屏透明而非 `display:none`；选择文件后立即重置输入以支持重选同一文件，上传期间按钮置灰防止重复点击。上传成功产生 `PDFV.pending` 后待确认版本条以及工具栏「对比差异」按钮同时显示（`pd-t-cmp` 与 `pd-b-cmp`）；确认/放弃/比对逻辑沿用原流程。浏览器 iframe 自测 `pdf-upload-ui-selftest.html` 7/7通过（模拟上传接口，不写入真实文档）；PDF消息45/45、外部版本UI4/4、显式版本20/20、导出12/12通过。
+
+## 邮件缓存等待卡住与 PDF AI 保存超时排查（mail-cache2 / pdf5.52）
+
+- 邮件数据收集卡在「正在等待本地邮件缓存完成…」的原因：登录/刷新邮箱会启动显示文件夹全量后台缓存，数据收集流程 `ensureSynced` 会先无条件等待该后台 Promise；原界面只写入一句等待文案，不转发后台缓存的实际进度，用户看起来像一直无响应。后台缓存逐封读取每个邮件内容及全部附件，缓存请求 `fetch` 没有超时/中止，单个邮件或附件接口长时间无响应时，4 个并发 worker 会在 `Promise.all` 处一直挂起，后台同步永不 settle，后续数据收集也永远等待。
+- 修复：`mail-cache2` 为所有缓存 JSON 接口增加 60 秒、附件接口增加 120 秒的 AbortController 超时；超时的邮件/附件作为该项失败记录并继续后续队列，使后台缓存最终结束并写入 partial/ready 元数据。数据收集等待后台缓存时每秒转发缓存状态（正在缓存邮件 X/Y、附件数）和已等待时长，不再显示静态无反馈文案。PDF `pdf5.52` 的 AI 批注自动保存 revision 请求增加 30 秒超时，超时返回 `SAVE_UNKNOWN` 且不重复应用，父容器可用原 requestId 重试核对。
+- 回归：邮件本地缓存自测 130/130、邮件同步 16/16、PDF 消息 45/45 通过。若邮箱首次缓存邮件量/附件量很大，仍会按进度逐封完成（首轮耗时取决于邮箱大小），但现在可观察进度且单个请求不会无限卡住。
+
+## SAP同步弹窗按连接恢复历史目标（hana-base-sync19）
+
+SAP模式下打开「同步多维表格」弹窗时，按当前 SAP HANA 连接ID读取本机历史目标缓存（localStorage key `platform.sap.base.target.v1:<连接ID>`，演示测试数据使用 `platform.sap.base.target.v1:demo`），自动填充上次使用的应用凭证、多维表格连接输入/识别名称与数据表；历史目标保存在该连接名下，不同连接互不串用。检测到多维表格、选择数据表及同步执行时自动更新该连接缓存；恢复流程重新校验凭证授权并读取数据表列表，目标不存在或授权失效时停留在明确提示，不自动写入。SAP同步自测38项、邮件同步16项通过。
+
+## PDF AI批注自动保存新版本（pdf5.51 / message6）
+
+父容器通过 postMessage 向 PDF iframe 发送 `addAiAnnotations`，PDF 会校验全部批注、等待当前 PDF 加载完成、把批注追加到当前文档并向服务器创建新版本（base_version + 1，例如 v1 → v2），最后更新当前页面版本、徽标和批注列表并返回 `result` 回执。请求格式：
+
+```json
+{
+  "channel": "platform.pdf",
+  "version": 1,
+  "type": "addAiAnnotations",
+  "requestId": "ai-batch-001",
+  "payload": {
+    "author": "AI 助手",
+    "annotations": [
+      {
+        "page": 1,
+        "rects": [{ "x": 0.12, "y": 0.22, "w": 0.3, "h": 0.05 }],
+        "text": "被批注原文（可选）",
+        "note": "AI 批注内容（必填）",
+        "author": "AI 审阅人（可选，覆盖全局author）"
+      }
+    ]
+  }
+}
+```
+
+- `requestId` 必填（1–96位字母数字下划线连字符），同一requestId同内容重试会返回同一结果，不重复追加/创建版本；同requestId不同内容返回 `REQUEST_ID_CONFLICT`。`payload.annotations` 1–200条；每条 `page` 为正整数，`rects` 1–200个归一化区域（0–1页内坐标），`note` 1–10000字符。`payload.docId`/`documentVersion`可选，提供时必须匹配当前打开文档/版本。跨源仍需 iframe URL 的 `postMessageOrigin=父页面origin`。
+- 成功结果 `type:"result", action:"addAiAnnotations", success:true, data:{docId,saved:true,added,previousVersion,currentVersion,version,annotations:[{annotationId,page,rects,text,note,author,time}]}`；例如原当前版本1时返回 `previousVersion:1,currentVersion:2,version:2`。保存失败不会把AI批注留到当前页面；网络结果未知时可使用相同requestId重试（同样内容会按服务端幂等重放核对），服务端已有更新版本时不会覆盖。只读历史版本、版本比对视图、未保存新上传文档、待确认上传版本、存在未确认批注草稿或上次保存未确认时返回明确错误代码。
+- 验证：`pdf-message-selftest.cjs` 45/45（含AI批注 v1→v2、重复幂等、冲突、非法区域/页码、保存网络失败重试、只读拒绝）；无真实文件或网络写入。
+
 ## SAP同步弹窗立即同步改造（hana-base-sync17）
 
 SAP页选择模式与表后，无需手工先点查询或「同步前预览」；点击「同步多维表格」后在弹窗中选择凭证、输入多维表格连接并选择数据表，点击唯一主按钮「立即同步」即自动执行：未查询或切表后自动读取当前SAP表全部字段数据，随后内部完成字段/格式校验并直接创建缺失字段、逐批追加记录。原「同步前预览」按钮已从界面隐藏（仅保留内部校验动作和兼容测试入口），同步结束后同一弹窗按钮禁用，防止重复追加同一批数据；同步中关闭、后台继续、同步历史、测试数据确认与字段映射规则均保持不变。SAP离线自测35项、邮件同步回归16项全部通过，无真实SAP或飞书写入。

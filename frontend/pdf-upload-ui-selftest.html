@@ -1,0 +1,37 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>PDF 上传新版本与对比入口自测</title>
+<style>body{font:14px/1.6 system-ui;margin:20px}pre{background:#f5f7fa;padding:10px;border-radius:8px}iframe{width:100%;height:520px;border:1px solid #ccc}</style>
+<h1>PDF 上传新版本与对比入口自测</h1><p>仅模拟新版本上传接口，不写入真实文档或网络。</p><pre id="log">准备中…</pre><iframe id="frame"></iframe>
+<script>
+(async()=>{try{
+  const frame=document.getElementById('frame'),log=document.getElementById('log'),lines=[],checks=[];
+  window.addEventListener('message',()=>{});
+  const loaded=new Promise(r=>frame.addEventListener('load',r,{once:true}));
+  frame.src='/?page=pdf&mode=content&postMessageOrigin='+encodeURIComponent(location.origin);
+  await loaded;
+  const win=frame.contentWindow,doc=frame.contentDocument;
+  const wait=async fn=>{for(let i=0;i<100;i++){if(fn())return true;await new Promise(r=>setTimeout(r,100));}return !!fn();};
+  await wait(()=>doc.getElementById('pd-upload-version')&&doc.getElementById('pd-ver')?.style.display!=='none'&&doc.getElementById('pd-pagetotal')?.textContent>0);
+  const ctl=doc.getElementById('pd-upload-version');
+  checks.push([ctl&&ctl.tagName==='LABEL'&&ctl.htmlFor==='pd-ver-file'&&doc.getElementById('pd-upload-version-t')?.textContent==='上传新版本','上传新版本为原生文件选择标签并指向版本文件输入']);
+  const inp=doc.getElementById('pd-ver-file');
+  checks.push([inp&&inp.tagName==='INPUT'&&inp.type==='file'&&inp.style.display!=='none'&&doc.querySelector('#pd-ver-file.pd-file-input'),'版本文件输入存在且非 display:none']);
+  const realFetch=win.fetch;let posted=null;
+  win.fetch=async function(url,opts){
+    if(String(url).includes('/api/modules/pdf/version/')){
+      posted={url:String(url),method:opts.method,size:opts.body&&opts.body.size,type:opts.body&&opts.body.type};
+      return {ok:true,status:200,json:async()=>({success:true,data:{pending:{v:2,size:12345,at:new Date().toISOString()},name:'fixture'}})};
+    }
+    return realFetch.call(this,url,opts);
+  };
+  const file=new File([new Uint8Array([37,80,68,70,45,49,46,55])],'v2.pdf',{type:'application/pdf'});
+  const input={files:[file],value:'selected'};
+  await win.pdOnVersionFile(input);
+  checks.push([posted&&posted.method==='POST'&&posted.size===file.size&&posted.url.includes('/api/modules/pdf/version/'),'选择本地文件后调用新版本上传接口']);
+  checks.push([input.value==='','上传后重置文件输入以便再次选择同一文件']);
+  checks.push([win.eval('JSON.stringify({pending:PDFV.pending&&PDFV.pending.v,bar:document.getElementById("pd-verbar")?.style.display})').includes('"pending":2')&&doc.getElementById('pd-verbar')?.style.display!=='none','上传后出现待确认版本条']);
+  checks.push([doc.getElementById('pd-t-cmp')?.style.display!=='none'&&doc.getElementById('pd-b-cmp')?.style.display!=='none'&&doc.getElementById('pd-t-cmp')?.textContent.includes('对比差异'),'工具栏与待确认条展示对比差异入口']);
+  checks.push([typeof win.pdCompare==='function'&&typeof win.pdCommitVersion==='function','版本对比与确认新版本功能入口仍存在']);
+  lines.push(...checks.map(([ok,t])=>(ok?'通过':'失败')+' · '+t));
+  log.textContent=lines.join('\n');
+}catch(e){document.getElementById('log').textContent='ERR '+e.message+'\n'+e.stack;}})();
+</script></html>
