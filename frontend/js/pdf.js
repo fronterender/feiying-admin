@@ -2723,44 +2723,20 @@ async function pdApplyAiAnnotationsAndSave(annotations,options={}){
   const id=PDFV.cur.id,base=PDFV.ver||1,openSeq=PDFV.openSeq,doc=PDFV.doc;
   for(const a of annotations)if(!Number.isSafeInteger(a.page)||a.page<1||a.page>doc.numPages||!PDFV.pages[a.page])fail('INVALID_PAGE','批注页码不存在或页面尚未加载');
   const seed=String(options.requestId||crypto.randomUUID());
-  const revisionId=('ai-'+pdAiStableToken(seed)).slice(0,64);
   const now=pdNow();
   const additions=annotations.map((it,index)=>({
     id:('ai-'+pdAiStableToken(seed+':'+index)).slice(0,64),
     page:it.page,rects:it.rects.map(r=>({x:r.x,y:r.y,w:r.w,h:r.h})),text:it.text||'',note:it.note,author:it.author||PDFV.author||'AI 助手',time:it.time||now,source:'ai',role:it.role||'AI 审阅'
   }));
-  const payload=pdRevisionPayload(revisionId);
-  payload.operator=additions[0].author;payload.role="AI 自动生成";
-  payload.annots=[...payload.annots,...additions.map(a=>({id:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,...(a.source==='ai'?{source:'ai',role:a.role||'AI 审阅'}:{})}))];
-  PDFV.revisionBusy=true;
-  try{
-    let response,result;
-    const controller=typeof AbortController!=='undefined'?new AbortController():null;
-    const timer=setTimeout(()=>{try{if(controller)controller.abort();}catch(_){}},30000);
-    try{
-      try{
-        response=await fetch(API_BASE+'/api/modules/pdf/revision/'+encodeURIComponent(id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),cache:'no-store',...(controller?{signal:controller.signal}:{})});
-        if(response.status!==404&&response.status!==405)result=await response.json();
-      }catch(_){
-        if(controller&&controller.signal.aborted)fail('SAVE_UNKNOWN','AI批注保存请求超时（30秒），结果未知，请使用相同requestId重试核对');
-        fail('SAVE_UNKNOWN','AI批注保存结果未知，请使用相同requestId重试核对');
-      }
-    }finally{clearTimeout(timer);}
-    if(response.status===404||response.status===405)fail('BACKEND_UNSUPPORTED','当前后端不支持保存新版本，请手动运行新版程序');
-    if(!response.ok||!result||result.success!==true)fail('SAVE_FAILED',(result&&result.message)||'AI批注保存新版本失败');
-    const v=result.data?.current;
-    if(result.data?.saved!==true||result.data?.requestId!==revisionId||!Number.isSafeInteger(v)||v!==base+1||result.data.version?.v!==v)fail('SAVE_UNKNOWN','未收到有效版本确认，未把AI批注加入当前页面');
-    if(result.data.latestCurrent!==undefined&&result.data.latestCurrent!==v)fail('SAVE_UNKNOWN','服务器已有更新版本，未应用本次AI批注；请重新打开PDF后重试');
-    if(PDFV.cur?.id!==id||(PDFV.ver||1)!==base||PDFV.openSeq!==openSeq||PDFV.doc!==doc)fail('DOCUMENT_CHANGED','AI批注已保存为新版本，但页面文档已切换，请重新打开原文档查看');
-    const existing=PDFV.files.find(d=>d.id===id);if(existing){existing.current=v;existing.versions=existing.versions||[];if(!existing.versions.some(x=>x.v===v))existing.versions.push(result.data.version);}
-    PDFV.annots.push(...additions);PDFV.activeId=additions.at(-1).id;
-    for(const a of additions)pdPushHist({type:'add',a});
-    PDFV.savedAnnots=JSON.parse(JSON.stringify(payload.annots));PDFV.savedFileDrop=[...payload.file_drop];
-    PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;
-    pdDrawAllAnnots();if(PDFV.side)pdRenderSide();pdVerBadge();if(typeof pdVerBar==='function')pdVerBar();
-    if(typeof pdToast==='function')pdToast('已添加 '+additions.length+' 条AI批注，并自动保存为 v'+v);
-    return {docId:id,saved:true,added:additions.length,previousVersion:base,currentVersion:v,version:v,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,...(a.source==='ai'?{source:'ai',role:a.role||'AI 审阅'}:{})}))};
-  }finally{PDFV.revisionBusy=false;}
+  // Compatibility name retained; incoming AI annotations never create a revision.
+  const existing=new Map((PDFV.annots||[]).map(a=>[a.id,a]));
+  const fresh=[];for(const a of additions){const old=existing.get(a.id);if(old){if(JSON.stringify(old.rects)!==JSON.stringify(a.rects)||old.note!==a.note||old.page!==a.page)fail('REQUEST_ID_CONFLICT','同一批注请求已用于不同内容');}else fresh.push(a);}
+  if(PDFV.cur?.id!==id||(PDFV.ver||1)!==base||PDFV.openSeq!==openSeq||PDFV.doc!==doc)fail('DOCUMENT_CHANGED','当前文档已变化，未添加批注');
+  PDFV.annots.push(...fresh);if(fresh.length)PDFV.activeId=fresh.at(-1).id;
+  for(const a of fresh)pdPushHist({type:'add',a});
+  pdDrawAllAnnots();if(PDFV.side)pdRenderSide();pdVerBadge();
+  if(typeof pdToast==='function')pdToast('已添加 '+fresh.length+' 条AI批注，未自动保存或创建新版本');
+  return {docId:id,saved:false,draft:true,added:fresh.length,previousVersion:base,currentVersion:base,version:base,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,source:'ai',role:a.role||'AI 审阅'}))};
 }
 async function pdSaveNewVersion(){
   const button=document.getElementById('pd-save-parent');if(PDFV.revisionBusy||button?.disabled)return;

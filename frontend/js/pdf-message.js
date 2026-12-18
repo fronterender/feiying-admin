@@ -62,7 +62,7 @@
     return event.origin===location.origin||origins.includes(event.origin);
   }
   function ready(){return !!(document.querySelector('.pd-root')&&PDFV.kind!=='docx'&&PDFV.cur?.id&&PDFV.doc&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
-  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,annotationCount:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{addAiAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:true}};}
+  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,annotationCount:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{addAiAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:false}};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
     if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
@@ -254,7 +254,7 @@
           const docId=PDFV.cur?.id,version=PDFV.ver||1;
           if(!receipt.hadDocument||PDFV.openSeq!==receipt.seq||(receipt.id&&receipt.id!==docId)||(receipt.doc&&receipt.doc!==PDFV.doc)||version!==receipt.version)throw error('DOCUMENT_CHANGED','AI消息接收后文档或版本已切换，请重新核对当前文档');
           if((parsed.docId!==undefined&&parsed.docId!==docId)||(parsed.documentVersion!==undefined&&parsed.documentVersion!==version))throw error('DOCUMENT_MISMATCH','指定ID/版本不是当前打开的文档');
-          if(typeof pdApplyAiAnnotationsAndSave!=='function')throw error('NOT_READY','PDF自动批注保存功能尚未加载');
+          if(typeof pdApplyAiAnnotationsAndSave!=='function')throw error('NOT_READY','PDF批注接收功能尚未加载');
           const result=await pdApplyAiAnnotationsAndSave(annotations,{requestId:data.requestId});
           return {success:true,data:result};
         }catch(e){return {success:false,error:{code:e.code||'INTERNAL_ERROR',message:e.message||'AI批注自动保存失败'}};}
