@@ -19,11 +19,14 @@ function hanaBaseToken(raw){
   if(!/^https:$/.test(u.protocol)||!(u.hostname==='feishu.cn'||u.hostname.endsWith('.feishu.cn')||u.hostname==='larksuite.com'||u.hostname.endsWith('.larksuite.com')))throw Error('请输入飞书多维表格链接');
   if(!['base','bitable'].includes(p[0])||!/^[A-Za-z0-9_-]{1,256}$/.test(p[1]||''))throw Error('请使用多维表格/base/或/bitable/链接（不是知识库节点链接）');return p[1];
 }
-async function hanaBaseRequest(path,body){
-  const r=await fetch(API_BASE+'/api/tools/hana/base/'+path,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(body)});
+async function hanaBaseRequest(path,body,timeoutMs=0){
+  const controller=timeoutMs?new AbortController():null,timer=timeoutMs?setTimeout(()=>controller.abort(),timeoutMs):null;
+  try{
+  const r=await fetch(API_BASE+'/api/tools/hana/base/'+path,{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',body:JSON.stringify(body),...(controller?{signal:controller.signal}:{})});
   if(r.status===404||r.status===405)throw Error('当前运行服务未启用多维表格同步接口，需要运行更新后的后端程序；刷新页面不能替代后端更新');
   if(!r.ok)throw Error('多维表格同步接口失败（HTTP '+r.status+'），请核对本次同步状态后再继续');
   const v=await r.json();if(!v.success)throw Error(v.message||'多维表格同步失败');return v.data;
+  }catch(e){if(e.name==='AbortError')throw Error('同步接口超时，已保留原会话，下次只核对原会话，不能重新追加');throw e;}finally{if(timer)clearTimeout(timer);}
 }
 /* White, accessible Base picker. Keep the hidden select as the existing value/cache contract. */
 function hanaBaseIcon(){return '<svg viewBox="0 0 28 28" width="24" height="24" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="6" fill="#7C5CFF"/><path d="M14 6.5 16.5 9 14 11.5 11.5 9zM14 16.5 16.5 19 14 21.5 11.5 19zM9 11.5 11.5 14 9 16.5 6.5 14zM19 11.5 21.5 14 19 16.5 16.5 14z" fill="#fff"/></svg>';}
@@ -75,6 +78,55 @@ function hanaBaseMailConfigValue(saved,target){
   const value={...target,source:'发货清单总表',sync_mode:'append',savedAt:Date.now()};
   if(saved?.pending)value.pending=saved.pending;
   return value;
+}
+// Headless mail sync: saved target + immutable report; never edits target config.
+async function hanaBaseRunMailSaved(options){
+  const {cacheKey,snapshot,onProgress=()=>{},check=()=>{},persist=async()=>{}}=options;
+  if(!navigator.locks?.request)throw Error('当前浏览器不支持安全任务锁，未启动自动同步');
+  return navigator.locks.request('platform.mail.base.'+cacheKey,{ifAvailable:true},async lock=>{
+    if(!lock)throw Error('该邮箱已有多维表格同步或配置保存，请稍后重试');
+    check();
+    if(HANA_MAIL_BASE_ACTIVE.get(cacheKey)?.running)throw Error('该邮箱已有同步进行中');
+    const request=(path,body)=>hanaBaseRequest(path,{...body,module:'mail'},120000);
+    const active={running:true,offset:0,total:snapshot.rows.length,message:'正在读取保存的多维表格配置'};
+    HANA_MAIL_BASE_ACTIVE.set(cacheKey,active);
+    let job=options.job||{};
+    try{
+      if(!job.session){
+        const saved=(await request('cache',{key:cacheKey})).value;
+        if(!saved?.credential||!saved.base||!saved.table)throw Error('请先打开多维表格同步配置，选择凭证、链接和数据表并保存');
+        if(saved.sync_mode&&saved.sync_mode!=='append')throw Error('保存的同步模式不支持，未自行改写配置');
+        if(saved.pending){const old=await request('status',{session:saved.pending});if(!old.done||old.unknown||old.error)throw Error('之前的同步尚未核对，自动流程不会重新追加');}
+        const synced=await credSync();if(synced===false)throw Error('无法读取所选凭证');
+        const credential=credAll().find(c=>c.id===saved.credential&&c.hasSecret);
+        if(!credential)throw Error('保存的应用凭证不可用，未改用其他凭证');
+        const auth=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(credential.appId));
+        if(!auth.success||auth.data?.status!=='ok'||!auth.data.state)throw Error('所选凭证用户授权不可用，请在配置中补充授权');
+        check();onProgress('字段匹配与数据转换检查中…');
+        const plan=await request('preview',{credential:saved.credential,state:auth.data.state,base:saved.base,table:saved.table,...snapshot,index_column:'',sync_mode:'append',context:{source:'发货清单总表 · 新邮件自动归集',credential_name:credential.name||'',base_name:saved.bases?.find(b=>b.token===saved.base)?.name||'',table_name:saved.table}});
+        if(!plan.ready||!plan.session||plan.index_column)throw Error(plan.errors?.join('；')||'同步字段检查失败，未写入多维表格');
+        job={session:plan.session,target:{credential:saved.credential,base:saved.base,table:saved.table},offset:0,newFields:0};
+        await persist(job); // The session is durable before any record/schema write.
+      }
+      active.session=job.session;
+      let state=await request('status',{session:job.session});
+      if(state.unknown||state.error)throw Error('上次同步结果待核对，未重放写入：'+(state.error||'结果未知'));
+      let offset=Number(state.synced)||0,newFields=Number(state.new_fields)||0;
+      while(!state.done){
+        check();onProgress('同步进度：已确认 '+offset+' / '+snapshot.rows.length+' 行');
+        state=await request('execute',{session:job.session,offset,confirm:true});
+        const next=Number(state.synced),fields=Number(state.new_fields)||0;
+        if(!Number.isSafeInteger(next)||next<offset||next>snapshot.rows.length)throw Error('同步回执数量无效，已停止，需核对目标表');
+        if(state.unknown||state.error)throw Error('同步未完成：'+(state.error||'本批结果未知'));
+        active.offset=next;active.total=Number(state.total)||snapshot.rows.length;active.message='已确认 '+next+' / '+active.total+' 行 · 新增字段 '+fields;
+        onProgress(active.message);await persist({...job,offset:next,newFields:fields});
+        if(!state.done&&next===offset&&fields<=newFields)throw Error('同步无进展，已停止，未重复开启');
+        offset=next;newFields=fields;
+      }
+      if(Number(state.synced)!==snapshot.rows.length||Number(state.total)!==snapshot.rows.length)throw Error('最终同步数量与发货清单不一致，需核对');
+      active.done=true;active.message='自动同步完成 · 已确认 '+offset+' 行';onProgress(active.message);return state;
+    }catch(e){active.error=e.message;active.message=e.message;throw e;}finally{active.running=false;}
+  });
 }
 async function hanaBaseOpen(options={}){
   if(document.querySelector('.hana-base-dialog'))return;
@@ -323,10 +375,14 @@ async function hanaBaseOpen(options={}){
         for(const name of ['credential','auth','base-input','table'])el(name).disabled=true;
         try{
           // Read only the config record; preserve an existing unfinished sync marker.
-          const previous=await request('cache',{key:cacheKey});const value=hanaBaseMailConfigValue(previous.value,chosen);
-          const result=await request('cache',{key:cacheKey,value});if(result.saved!==true)throw Error('未收到配置保存确认');
+          if(!navigator.locks?.request)throw Error('当前浏览器不支持安全配置锁，未保存');
+          const result=await navigator.locks.request('platform.mail.base.'+cacheKey,{ifAvailable:true},async lock=>{
+            if(!lock)throw Error('自动同步正在使用配置，请完成后再保存');
+            const previous=await request('cache',{key:cacheKey});const value=hanaBaseMailConfigValue(previous.value,chosen);
+            const response=await request('cache',{key:cacheKey,value});if(response.saved!==true)throw Error('未收到配置保存确认');return value;
+          });
           if(revision!==seq||closed)throw Error('配置已保存，但页面已变化，请重新打开查看');
-          savedChoice=value;text('status','配置已保存，后续可复用；本次没有启动同步或写入多维表格');
+          savedChoice=result;text('status','配置已保存，后续可复用；本次没有启动同步或写入多维表格');
           if(typeof toast==='function')toast('多维表格同步配置已保存');
         }finally{for(const name of ['credential','auth','base-input','table'])el(name).disabled=false;el('close').disabled=false;el('history-close').disabled=false;}
         return;

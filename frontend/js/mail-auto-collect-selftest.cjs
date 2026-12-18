@@ -1,0 +1,30 @@
+const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');const auto=fs.readFileSync(__dirname+'/mail-auto-collect.js','utf8'),base=fs.readFileSync(__dirname+'/hana-base-sync.js','utf8');
+const db=new Map(),order=[],logs=[],lockSet=new Set();let mode='ok',executions=0,current='acct';
+const locks={request:async(name,options,fn)=>{if(typeof options==='function'){fn=options;options={};}if(lockSet.has(name))return fn(null);lockSet.add(name);try{return await fn({});}finally{lockSet.delete(name);}}};
+const report={sources:[],scope:[{status:'scanned'}],issue_count:0,sn:{fields:['SN'],rows:[]},shipping:{fields:['送货单号'],rows:[{cells:[[0,'DN1']]}]}};
+const c=vm.createContext({console,TextEncoder,CustomEvent:function(t,o){this.detail=o.detail;},window:{dispatchEvent(){}},document:{getElementById:()=>null},navigator:{locks},ML:{active:'acct',demo:null},MLMailCache:{log:(a,s)=>logs.push(s)},mlFolderLabel:s=>s,mlAllFolders:()=>[{name:'INBOX/A-A项目发货',delimiter:'/'}],mlCollectCacheGet:async key=>db.get(key)||null,mlCollectCachePut:async(key,value)=>db.set(key,structuredClone(value)),mlCollectCacheKey:(a,p)=>p,mlReadCollectFolderPreference:(a,p)=>[p],mlIsFolderVisible:()=>true,mlCollectScopes:()=>[],mlShippingLookupKey:()=> 'lookup',mlCollectCacheRoots:r=>r,mlCollectCacheValid:(p,d)=>d?.issue_count===0,mlCollectProjects:async(a,s)=>{const p=s.shipping_sn.length?'shipping':'logistics';order.push(p);await new Promise(r=>setTimeout(r,3));if(mode==='parse-fail'&&p==='shipping')return {...report,issue_count:1};return p==='shipping'?structuredClone(report):{...structuredClone(report),logistics:{fields:['运单号'],rows:[]}};},mlEnrichShippingWithLookup:r=>({report:r}),mlEnrichSnWithShippingPo:r=>({report:r}),mlNormalizeSnShipDates:r=>r,mlNormalizeShippingOrderDates:r=>r,mlEnrichShippingWithKy:async r=>({report:r,stats:{}}),mlEnrichShippingPickup:r=>({report:r,stats:{}}),mlShippingAppendSnapshot:r=>({rows:r.shipping.rows,columns:[],index_column:'',sync_mode:'append'}),mlBaseCacheKey:()=> 'base-key',hanaBaseRequest:async()=>({value:{credential:'cred',base:'base',table:'table'}}),hanaBaseRunMailSaved:async({job,persist})=>{order.push('sync');executions++;await persist({session:job?.session||'same-session'});if(mode==='write-unknown')throw Error('结果未知');},toast(){}});
+vm.runInContext(auto,c);const run=s=>vm.runInContext(s,c),event=uid=>({type:'new-mail',folder:'INBOX/A-A项目发货',uid_validity:7,items:[{uid}]}),settle=async()=>{for(let i=0;i<100;i++){await new Promise(r=>setTimeout(r,2));if(!run('ML_AUTO_DRAINING'))return;}throw Error('did not settle');};
+(async()=>{let n=0;
+for(const folder of ['INBOX','other','INBOX/A-A项目发货/子文件夹','INBOX/A-A项目发货备份','INBOX/其他/A-A项目发货']){
+  c.event={...event(1),folder};run('mlAutoOnNewMail("acct",event)');await settle();assert.equal(executions,0);n++;
+}
+assert.throws(()=>run('mlAutoValidateTriggerKeys("acct",[JSON.stringify(["acct","other",7,1])])'),/其他目录/);n++;
+const originalFolders=c.mlAllFolders;c.mlAllFolders=()=>[{name:'INBOX/A-A项目发货',delimiter:'/'},{name:'other/A-A项目发货',delimiter:'/'}];
+assert.equal(run('mlAutoFolderMatches("INBOX/A-A项目发货")'),false);c.mlAllFolders=originalFolders;n++;
+const originalLabel=c.mlFolderLabel;c.mlAllFolders=()=>[{name:'INBOX/&encoded-',delimiter:'/'}];c.mlFolderLabel=s=>s==='INBOX/&encoded-'?'INBOX/A-A项目发货':s;
+assert.equal(run('mlAutoFolderMatches("INBOX/&encoded-")'),true);assert.equal(run('mlAutoFolderMatches("INBOX/&encoded-/child")'),false);c.mlAllFolders=originalFolders;c.mlFolderLabel=originalLabel;n++;
+c.event=event(1);run('mlAutoOnNewMail("acct",event);mlAutoOnNewMail("acct",event)');await settle();assert.deepEqual(order,['shipping','logistics','sync']);n++;
+run('mlAutoOnNewMail("acct",event)');await settle();assert.equal(executions,1);n++;
+c.event={...event(2),folder:'other'};run('mlAutoOnNewMail("acct",event)');await settle();assert.equal(executions,1);n++;
+c.event={...event(3),uid_validity:null};run('mlAutoOnNewMail("acct",event)');await settle();assert.equal(executions,1);assert.ok(logs.some(s=>s.includes('UIDVALIDITY')));n++;
+mode='parse-fail';c.event=event(2);run('mlAutoOnNewMail("acct",event)');await settle();assert.equal(executions,1);assert.ok(logs.some(s=>s.includes('归集未完整')));n++;
+mode='write-unknown';run('mlAutoRetry()');await settle();const job=db.get(run('mlAutoTaskKey("acct")')).job;assert.equal(job.sync.session,'same-session');n++;
+mode='ok';const before=order.filter(s=>s==='shipping').length;await run('mlAutoRetry()');await settle();assert.equal(order.filter(s=>s==='shipping').length,before);assert.equal(db.get(run('mlAutoTaskKey("acct")')).job,null);n++;
+// Actual headless sync: source immutability and existing session resume.
+const fn=base.slice(base.indexOf('async function hanaBaseRunMailSaved'),base.indexOf('async function hanaBaseOpen'));let req=[],saved=[],steps=0;
+c.HANA_MAIL_BASE_ACTIVE=new Map();c.credSync=async()=>true;c.credAll=()=>[{id:'cred',hasSecret:true,appId:'app'}];c.apiGet=async()=>({success:true,data:{status:'ok',state:'auth'}});c.hanaBaseRequest=async(path,b)=>{req.push(path);if(path==='cache')return {value:{credential:'cred',base:'base',table:'table',sync_mode:'append'}};if(path==='preview')return {ready:true,session:'session',index_column:''};if(path==='status')return {synced:0,new_fields:0,total:2};if(path==='execute'){steps++;return {synced:2,total:2,new_fields:0,done:true};}};vm.runInContext(fn,c);c.options={cacheKey:'base-key',snapshot:{rows:[[],[]],columns:[]},persist:async j=>saved.push(j)};
+await run('hanaBaseRunMailSaved(options)');assert.deepEqual(req,['cache','preview','status','execute']);assert.equal(saved[0].session,'session');n++;
+req=[];c.options.job={session:'session'};await run('hanaBaseRunMailSaved(options)');assert.deepEqual(req,['status','execute']);n++;
+req=[];c.hanaBaseRequest=async path=>{req.push(path);return {unknown:true,synced:0};};await assert.rejects(()=>run('hanaBaseRunMailSaved(options)'),/待核对/);assert.deepEqual(req,['status']);n++;
+console.log(`${n}/${n} new-mail pipeline + saved-target sync tests passed; mock only, no user mail/cloud writes`);
+})().catch(e=>{console.error(e);process.exitCode=1});
