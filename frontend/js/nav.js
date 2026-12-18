@@ -14,6 +14,7 @@ const SI_PATHS = {
   power: '<path d="M12 3.5v8.5"/><path d="M6.6 6.9a7.4 7.4 0 1 0 10.8 0"/>',
   terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2.4"/><path d="M7.4 9.6l2.8 2.4-2.8 2.4"/><path d="M12.4 14.6h4.2"/>',
   folder: '<path d="M3.5 7.2A1.7 1.7 0 0 1 5.2 5.5h3.9l1.9 2.1h7.8a1.7 1.7 0 0 1 1.7 1.7v7.5a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7V7.2z"/>',
+  database: '<ellipse cx="12" cy="5.5" rx="7" ry="2.8"/><path d="M5 5.5v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/><path d="M5 11.5v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/>',
 };
 
 function siSvg(name) {
@@ -64,6 +65,8 @@ function renderSideNav() {
     sys.innerHTML = `
       <div class="side-item ${view === "credentials" ? "active" : ""}" onclick="openCredentials()">
         ${siIcon("key")} 凭证管理</div>
+      <div class="side-item ${view === "connections" ? "active" : ""}" onclick="openConnections()">
+        ${siIcon("database")} 连接管理</div>
       <div class="side-item ${view === "authz" ? "active" : ""}" onclick="openAuthz()">
         ${siIcon("shield")} 授权管理</div>`;
   }
@@ -113,6 +116,7 @@ const NAV_PAGE_ALIAS = {
   pdf: "pdf",
   tools: "tools",
   credentials: "credentials",
+  connections: "connections",
 };
 
 /** 只改地址栏，不新增浏览历史；内嵌窗口不允许改地址时静默跳过。 */

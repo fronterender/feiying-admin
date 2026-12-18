@@ -12,6 +12,7 @@ window.onload = async () => {
   try { if (await credSync()) await credMigrateLocal(); } catch (e) { /* 服务未起时忽略 */ }
   const page = new URLSearchParams(location.search).get("page");
   if (page === "credentials") { openCredentials(); return; }
+  if (page === "connections") { openConnections(); return; }
   if (page === "tools") { openTools(new URLSearchParams(location.search).get("tab")); return; }
   if (page === "audit") { openModule("audit_app"); return; }
   if (page === "files") { openModule("file_view"); return; }

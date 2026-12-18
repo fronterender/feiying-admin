@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<title>连接管理自测</title>
+<link rel="stylesheet" href="css/base.css"><link rel="stylesheet" href="css/layout.css?v=5.36"><link rel="stylesheet" href="css/credentials.css?v=5.36"><link rel="stylesheet" href="css/tools.css?v=5.47"><link rel="stylesheet" href="css/connections.css?v=1">
+<style>body{height:auto;overflow:auto;padding:20px}.selftest-head{max-width:1000px;margin:0 auto}.selftest-ui{max-width:1000px;margin:16px auto;border:1px solid var(--line);border-radius:12px;padding:18px;background:#f7f8fa}.selftest-ui .conn-page{padding-top:0}.pass{color:#176737}.fail{color:#b42318}</style>
+</head><body>
+<div class="selftest-head"><h2>连接管理自测</h2><p>离线模拟接口；不读取、不修改真实数据库连接。</p><p id="summary">正在测试…</p><ol id="results"></ol></div>
+<div class="selftest-ui">
+  <div id="hana-self-fixture" hidden><select id="hana-conn-select"></select><button id="hana-test-btn"></button><span id="hana-test-result"></span><input type="hidden" id="hana-name"><input type="hidden" id="hana-host"><input type="hidden" id="hana-port"><input type="hidden" id="hana-user"><input type="hidden" id="hana-pwd"><input type="hidden" id="hana-tls"><input type="hidden" id="hana-note"><select id="hana-schema" onchange="hanaLoadTables()"></select><div id="hana-status"></div><div id="hana-tables"></div><span id="hana-tbl-count"></span><div id="hana-tbl-head"></div><div id="hana-result"></div><input id="hana-tbl-filter"><input id="hana-row-limit" value="100"><input id="hana-month" type="month"><button id="hana-field-map"></button><button id="hana-field-filter"></button><button id="hana-table-query"></button><span id="hana-filter-summary"></span><textarea id="hana-sql-text"></textarea></div>
+  <div id="title-page"></div><div id="main-top"></div><div id="content"></div>
+</div>
+<script src="js/connections.js?v=4"></script>
+<script src="js/tools.js?v=5.53"></script>
+<script>
+let view = 'square', currentModule = null;
+function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function toast(text){window.__toastText=text;}
+function navSetPath(){}
+function renderSideNav(){}
+function switchSquare(){}
+function openTools(tab){window.__openedTools=tab;}
+let mockItems=[];
+let mockCalls=[];
+let nextId='hana-new';
+const listPayload=()=>mockItems.map(({password,createdAt,...rest})=>({...rest,hasPassword:!!password,createdAt:createdAt||1700000000000}));
+async function apiGet(url){
+  if(url==='/api/tools/hana/conns')return {success:true,data:{items:listPayload(),dir:'/tmp/test-data/hana_conns.json'}};
+  throw Error('未知 GET '+url);
+}
+async function apiSend(method,url,body){
+  mockCalls.push({method,url,body:body&&JSON.parse(JSON.stringify(body))});
+  if(url==='/api/tools/hana/conns'&&method==='POST'){
+    if(!body.host||!body.user)return {success:false,error:'缺少连接信息'};
+    if(body.id){
+      const hit=mockItems.find(x=>x.id===body.id);if(!hit)return {success:false,error:'没有这条连接配置'};
+      Object.assign(hit,{name:body.name||hit.name,host:body.host,port:body.port||30015,user:body.user,tls:body.tls||'off',note:body.note||''});
+      if(body.password)hit.password=body.password;
+      return {success:true,data:listPayload().find(x=>x.id===hit.id)};
+    }
+    if(!body.password)return {success:false,error:'请填写密码'};
+    const item={id:nextId,name:body.name||body.host,host:body.host,port:body.port||30015,user:body.user,password:body.password,tls:body.tls||'off',note:body.note||'',createdAt:1700000000000};
+    mockItems.unshift(item);
+    const {password,...safe}=item;return {success:true,data:safe};
+  }
+  if(url==='/api/tools/hana/tables'&&method==='POST')return {success:true,data:{ok:true,items:[{name:'ZBSEGAI',type:'TABLE'},{name:'OTHER',type:'TABLE'}],ms:3}};
+  if(url==='/api/tools/hana/columns'&&method==='POST')return {success:true,data:{ok:true,columns:[{name:'BELNR',type:'NVARCHAR',length:10},{name:'BUKRS',type:'NVARCHAR',length:4}]}};
+  if(url==='/api/tools/hana/test'&&method==='POST'){
+    const id=body.id;const saved=id&&mockItems.find(x=>x.id===id);const host=body.host||saved?.host;
+    if(host==='bad-host')return {success:true,data:{ok:false,error:'连接被拒绝',ms:8}};
+    return {success:true,data:{ok:true,version:'2.20.01',schemas:['SYS','TEST_SCHEMA'],currentSchema:'SYS',ms:12}};
+  }
+  if(url.startsWith('/api/tools/hana/conns/')&&method==='DELETE'){
+    const id=decodeURIComponent(url.split('/').pop());mockItems=mockItems.filter(x=>x.id!==id);return {success:true,data:{id}};
+  }
+  throw Error('未知请求 '+method+' '+url);
+}
+function resetMock(){
+  mockItems=[{id:'h1',name:'生产 HANA',host:'10.0.0.5',port:30015,user:'SYSTEM',password:'saved-secret',tls:'off',note:'财务库',createdAt:1700000000000}];
+  mockCalls=[];nextId='hana-new';window.__openedTools='';window.__toastText='';
+  try{localStorage.removeItem('platform.connections.hana.active');sessionStorage.removeItem('platform.connections.hana.connect');}catch{}
+}
+const el=id=>document.getElementById(id);
+const nextTurn=()=>new Promise(r=>setTimeout(r,0));
+async function run(){
+  resetMock();
+  const pass=[];
+  let total=0;
+  async function check(name,fn){
+    total++;
+    try{const ok=await fn();pass.push(ok);const li=document.createElement('li');li.className=ok?'pass':'fail';li.textContent=(ok?'通过':'失败')+' · '+name;el('results').append(li);}
+    catch(e){pass.push(false);const li=document.createElement('li');li.className='fail';li.textContent='失败 · '+name+'：'+e.message;el('results').append(li);}
+  }
+  await check('连接管理页面展示已有 SAP 连接且不暴露密码明文',async()=>{
+    await openConnections();
+    const row=document.querySelector('.conn-row[data-conn-id="h1"]');
+    return view==='connections'&&el('title-page').textContent==='连接管理'&&row&&row.textContent.includes('生产 HANA')&&row.textContent.includes('SAP HANA')&&row.textContent.includes('10.0.0.5:30015')&&row.textContent.includes('密码已保存')&&!row.innerHTML.includes('saved-secret')&&el('conn-count').textContent.includes('1');
+  });
+  await check('表单校验拦截空服务器并允许测试连接',async()=>{
+    connNew();
+    const before=mockCalls.length;
+    await connSave();
+    const blocked=mockCalls.length===before&&el('conn-form-result').textContent.includes('请填写服务器地址');
+    el('conn-host').value='10.0.0.9';el('conn-port').value='30015';el('conn-user').value='ADMIN';el('conn-pwd').value='new-secret';
+    await connTestForm();
+    const ok=el('conn-form-result').textContent.includes('连接成功')&&el('conn-form-result').textContent.includes('HANA 2.20.01')&&el('conn-form-result').textContent.includes('模式 2 个')&&mockCalls.some(c=>c.url==='/api/tools/hana/test'&&c.body.host==='10.0.0.9'&&c.body.password==='new-secret');
+    return blocked&&ok;
+  });
+  await check('新增连接保存后刷新列表且进入编辑态',async()=>{
+    el('conn-name').value='测试 HANA';el('conn-host').value='10.0.0.9';el('conn-port').value='30015';el('conn-user').value='ADMIN';el('conn-pwd').value='new-secret';el('conn-tls').value='insecure';el('conn-note').value='新增自测';
+    const before=mockCalls.length;
+    await connSave();
+    await nextTurn();
+    const post=mockCalls.slice(before).find(c=>c.method==='POST'&&c.url==='/api/tools/hana/conns');
+    const row=document.querySelector('.conn-row[data-conn-id="hana-new"]');
+    return !!post&&post.body.tls==='insecure'&&post.body.name==='测试 HANA'&&el('conn-list').querySelectorAll('.conn-row').length===2&&row&&row.textContent.includes('测试 HANA')&&!el('conn-list').innerHTML.includes('new-secret')&&el('conn-form-title').textContent.includes('编辑数据库连接')&&el('conn-save-btn').textContent==='保存修改'&&CONN_EDIT_ID==='hana-new';
+  });
+  await check('编辑已有连接留空密码不覆盖旧密码',async()=>{
+    connEdit('h1');
+    const blank=el('conn-pwd').value===''&&el('conn-pwd').placeholder.includes('留空不修改');
+    el('conn-name').value='生产 HANA 已更新';
+    await connSave();await nextTurn();
+    const hit=mockItems.find(x=>x.id==='h1');
+    const post=mockCalls.filter(c=>c.method==='POST'&&c.url==='/api/tools/hana/conns').pop();
+    return blank&&hit.name==='生产 HANA 已更新'&&hit.password==='saved-secret'&&post.body.password===''&&el('conn-list').textContent.includes('生产 HANA 已更新');
+  });
+  await check('列表行测试连接显示成功结果',async()=>{
+    await connTestRow('h1');
+    const result=document.querySelector('.conn-row[data-conn-id="h1"] [data-conn-result]');
+    const call=mockCalls.filter(c=>c.url==='/api/tools/hana/test').pop();
+    return result&&result.textContent.includes('连接成功')&&result.textContent.includes('模式 2 个')&&call.body.id==='h1';
+  });
+  await check('点击连接记录当前连接并跳转 SAP HANA 工具页',async()=>{
+    connUse('h1');
+    return window.__openedTools==='hana'&&localStorage.getItem('platform.connections.hana.active')==='h1'&&sessionStorage.getItem('platform.connections.hana.connect')==='h1';
+  });
+  await check('SAP 工具页连接选择器复用连接管理数据并正确切换当前连接',async()=>{
+    sessionStorage.removeItem('platform.connections.hana.connect');
+    await hanaConnSync();
+    const options=[...el('hana-conn-select').options].map(o=>o.value);
+    const first=options.length===2&&options.includes('h1')&&options.includes('hana-new')&&HANA_EDIT_ID==='h1'&&el('hana-host').value==='10.0.0.5'&&el('hana-user').value==='SYSTEM'&&!el('hana-test-btn').disabled;
+    hanaConnPick('hana-new');
+    const switched=HANA_EDIT_ID==='hana-new'&&el('hana-host').value==='10.0.0.9'&&el('hana-user').value==='ADMIN'&&localStorage.getItem('platform.connections.hana.active')==='hana-new';
+    HANA_EDIT_ID='';sessionStorage.removeItem('platform.connections.hana.connect');await hanaConnSync();
+    const remembered=HANA_EDIT_ID==='hana-new'&&el('hana-conn-select').value==='hana-new'&&el('hana-host').value==='10.0.0.9'&&localStorage.getItem('platform.connections.hana.active')==='hana-new';
+    mockItems.push({id:'foreign-db',name:'其他数据库',host:'db.example',port:3306,user:'root',password:'secret',tls:'off',note:'',createdAt:1700000000000});
+    localStorage.setItem('platform.connections.types.v1',JSON.stringify({ 'foreign-db':'mysql' }));
+    await hanaConnSync();
+    const shown=[...el('hana-conn-select').options].map(o=>o.value);
+    const filtered=shown.length===2&&shown.includes('h1')&&shown.includes('hana-new')&&!shown.includes('foreign-db')&&HANA_CONNS.length===2;
+    mockItems=mockItems.filter(x=>x.id!=='foreign-db');
+    return first&&switched&&remembered&&filtered;
+  });
+  await check('每个连接记住上次模式与表并在选择连接后自动恢复',async()=>{
+    localStorage.setItem('platform.sap.browse.v1:h1',JSON.stringify({schema:'TEST_SCHEMA',table:'ZBSEGAI'}));
+    hanaConnPick('h1',true);
+    for(let i=0;i<60&&!(HANA_SCHEMA==='TEST_SCHEMA'&&HANA_TABLE==='ZBSEGAI'&&HANA_COLUMNS.length===2);i++)await new Promise(r=>setTimeout(r,25));
+    const restored=HANA_EDIT_ID==='h1'&&localStorage.getItem('platform.connections.hana.active')==='h1'&&el('hana-schema').value==='TEST_SCHEMA'&&HANA_SCHEMA==='TEST_SCHEMA'&&HANA_TABLE==='ZBSEGAI'&&HANA_COLUMNS.length===2&&el('hana-tbl-head').textContent.includes('TEST_SCHEMA.ZBSEGAI')&&el('hana-tables').querySelector('.hana-tbl-item.active')?.textContent.includes('ZBSEGAI');
+    const saved=JSON.parse(localStorage.getItem('platform.sap.browse.v1:h1')||'{}');
+    el('hana-schema').value='SYS';await hanaLoadTables();
+    const afterSchema=JSON.parse(localStorage.getItem('platform.sap.browse.v1:h1')||'{}');
+    const cleared=HANA_SCHEMA==='SYS'&&HANA_TABLE===''&&afterSchema.schema==='SYS'&&afterSchema.table==='';
+    await hanaOpenTable(0);
+    const afterTable=JSON.parse(localStorage.getItem('platform.sap.browse.v1:h1')||'{}');
+    const remembered=HANA_TABLE==='ZBSEGAI'&&afterTable.schema==='SYS'&&afterTable.table==='ZBSEGAI';
+    return restored&&saved.schema==='TEST_SCHEMA'&&saved.table==='ZBSEGAI'&&cleared&&remembered;
+  });
+  await check('删除连接后列表更新并清除当前连接',async()=>{
+    window.confirm=()=>true;
+    connUse('hana-new');
+    await connDelete('hana-new');await nextTurn();
+    return el('conn-list').querySelectorAll('.conn-row').length===1&&!document.querySelector('.conn-row[data-conn-id="hana-new"]')&&localStorage.getItem('platform.connections.hana.active')===null&&mockCalls.some(c=>c.method==='DELETE'&&c.url==='/api/tools/hana/conns/hana-new');
+  });
+  const ok=pass.every(Boolean);
+  el('summary').textContent=ok?`${total} / ${total} 项通过`:`失败 ${pass.filter(x=>!x).length} / ${total}`;
+}
+run().catch(e=>{el('summary').textContent='自测异常：'+e.message;});
+</script>
+</body></html>

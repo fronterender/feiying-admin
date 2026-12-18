@@ -152,7 +152,14 @@
 .hb-field select,.hb-buttons input { min-width:0; height:36px; border:1px solid var(--line); border-radius:7px; padding:0 10px; background:white; color:var(--text); }
 /* White Base list, used by SAP and mail sync dialogs. */
 .hana-base-dialog { background:#fff; color:#1f2329; }
-.hb-base-control,.hb-base-picker { min-width:0; width:100%; }
+.hb-base-control,.hb-base-picker,.hb-base-connection { min-width:0; width:100%; }
+.hb-base-connection { display:flex; flex-direction:column; gap:6px; }
+.hb-base-connection input[type="text"] { width:100%; min-width:0; height:36px; border:1px solid var(--line); border-radius:7px; padding:0 10px; background:#fff; color:var(--text); font:inherit; outline:none; }
+.hb-base-connection input[type="text"]:focus { border-color:#7c5cff; box-shadow:0 0 0 2px rgba(124,92,255,.12); }
+.hb-base-connection input[type="text"]:disabled { background:#f7f8fa; color:#8f959e; cursor:not-allowed; }
+.hb-base-detected { font-size:12px; line-height:1.45; color:#646a73; overflow-wrap:anywhere; }
+.hb-base-detected.ok { color:#0b6b3a; }
+.hb-base-detected.bad { color:#d14343; }
 .hb-base-picker { position:relative; }
 .hb-base-control select[hidden] { display:none!important; }
 .hb-base-trigger { width:100%; min-height:40px; display:flex; align-items:center; gap:12px; padding:8px 12px; border:1px solid #dfe3eb; border-radius:8px; background:#fff; color:#1f2329; font:inherit; cursor:pointer; text-align:left; }
@@ -239,3 +246,12 @@
 .hana-sql-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; color: #8f959e; }
 .hana-sql textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; line-height: 1.55; color: #1f2329; background: #fff; outline: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .hana-sql textarea:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+/* SAP HANA 连接选择：连接增删改与测试统一在「连接管理」 */
+.hana-conn-card { padding-bottom: 14px; }
+.hana-conn-picker { display:flex; align-items:flex-end; gap:10px; flex-wrap:wrap; }
+.hana-conn-select-f { flex:1 1 320px; max-width:560px; }
+.hana-conn-select-f select { height:36px; }
+.hana-conn-picker .btn { height:36px; min-width:86px; flex:none; }
+.hana-conn-result { padding-bottom:8px; min-height:18px; }
+.hana-conn-hidden { display:none; }
+@media (max-width: 720px) { .hana-conn-select-f { max-width:none; flex-basis:100%; } }

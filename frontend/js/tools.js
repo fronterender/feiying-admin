@@ -100,35 +100,17 @@ function openTools(tab) {
       </div>
   
       <div id="tool-panel-hana" style="display:none">
-        <div class="log-card tools-card">
-          <div class="tools-form tools-grid">
-            <label class="tool-field"><span>名称</span><input id="hana-name" placeholder="如 生产 HANA" /></label>
-            <label class="tool-field"><span>服务器地址</span><input id="hana-host" placeholder="10.1.1.100 或 hostname" /></label>
-            <label class="tool-field"><span>端口</span><input id="hana-port" value="30015" placeholder="30015" /></label>
-            <label class="tool-field"><span>用户名</span><input id="hana-user" placeholder="如 SYSTEM" /></label>
-            <label class="tool-field"><span>密码</span><input id="hana-pwd" type="password" placeholder="留空表示不改动" /></label>
-            <label class="tool-field"><span>加密方式</span>
-              <select id="hana-tls">
-                <option value="off">不加密（默认）</option>
-                <option value="insecure">TLS（跳过证书校验）</option>
-              </select>
+        <div class="log-card tools-card hana-conn-card">
+          <div class="hana-conn-picker">
+            <label class="tool-field hana-conn-select-f"><span>数据库连接（来自「连接管理」）</span>
+              <select id="hana-conn-select" onchange="hanaConnPick(this.value, true)"><option value="">正在读取连接…</option></select>
             </label>
-            <label class="tool-field span2"><span>备注</span><input id="hana-note" placeholder="选填" /></label>
-            <div class="tools-acts">
-              <button class="btn btn-primary" onclick="hanaConnSave()" id="hana-save-btn">保存连接</button>
-              <button class="btn btn-light" onclick="hanaConnTest()" id="hana-test-btn">测试连接</button>
-              <button class="btn btn-light" onclick="hanaConnReset()">清空</button>
-            </div>
-            <div id="hana-test-result" class="miao-test"></div>
+            <button class="btn btn-primary" type="button" onclick="hanaConnTest()" id="hana-test-btn" disabled>连接</button>
+            <span id="hana-test-result" class="miao-test hana-conn-result"></span>
           </div>
-        </div>
-
-        <div class="log-card tools-card">
-          <div class="log-list-head">
-            <span class="log-list-title">已保存连接 <span class="log-count" id="hana-conn-count"></span></span>
-            <span class="log-dir" id="hana-dir"></span>
+          <div class="hana-conn-hidden" aria-hidden="true">
+            <input type="hidden" id="hana-name"><input type="hidden" id="hana-host"><input type="hidden" id="hana-port" value="30015"><input type="hidden" id="hana-user"><input type="hidden" id="hana-pwd"><input type="hidden" id="hana-tls" value="off"><input type="hidden" id="hana-note">
           </div>
-          <div id="hana-list"><div class="log-empty">正在读取…</div></div>
         </div>
 
         <div class="log-card tools-card">
@@ -137,7 +119,6 @@ function openTools(tab) {
               <select id="hana-schema" onchange="hanaLoadTables()"><option value="">先测试连接</option></select>
             </label>
             <button class="btn btn-light" onclick="hanaReloadSchemas()">刷新</button>
-            <button class="btn btn-light" id="hana-demo-toggle" type="button" onclick="hanaToggleDemo()">加载测试数据</button>
             <button class="btn btn-light" id="hana-base-sync" onclick="hanaBaseOpen()">同步多维表格</button>
             <span class="hana-status" id="hana-status"></span>
           </div>
@@ -154,7 +135,7 @@ function openTools(tab) {
               <div class="hana-query-actions">
                 <div class="hana-query-controls">
                 <label for="hana-row-limit">查询条数</label>
-                <input id="hana-row-limit" type="number" min="1" step="1" value="100" list="hana-row-presets" aria-label="查询条数">
+                <input id="hana-row-limit" type="number" min="1" step="1" value="10000" list="hana-row-presets" aria-label="查询条数">
                 <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"><option value="5000"><option value="10000"></datalist>
                 <label for="hana-month">月份</label>
                 <input id="hana-month" type="month" aria-label="查询月份" onchange="hanaFiltersChanged()">
@@ -166,13 +147,6 @@ function openTools(tab) {
                 <span class="hana-filter-summary" id="hana-filter-summary" role="status"></span>
               </div>
               <div id="hana-result" class="hana-result"></div>
-              <div class="hana-sql">
-                <div class="hana-sql-h">
-                  <span>SQL 查询（只读：SELECT / WITH，手工 SQL 不自动追加月份）</span>
-                  <button class="tool-btn" onclick="hanaRunSql()" id="hana-sql-btn">执行</button>
-                </div>
-                <textarea id="hana-sql-text" rows="2" placeholder="SELECT TOP 100 * FROM &quot;SCHEMA&quot;.&quot;TABLE&quot;"></textarea>
-              </div>
             </div>
           </div>
         </div>
@@ -345,7 +319,7 @@ async function toolsMcpProbe() {
   } catch (e) {
     res = { success: false, error: String((e && e.message) || e) };
   } finally {
-    if (btn) { btn.disabled = false; btn.innerText = "测试连接"; }
+    if (btn) { btn.disabled = false; btn.innerText = "连接"; }
   }
   if (!out) return;
   if (!res || res.success === false) {
@@ -557,7 +531,7 @@ async function toolsConnTest(id) {
   } catch (e) {
     res = { success: false, error: String((e && e.message) || e) };
   } finally {
-    if (btn) { btn.disabled = false; btn.innerText = "测试连接"; }
+    if (btn) { btn.disabled = false; btn.innerText = "连接"; }
   }
   if (!box) return;
   if (!res || res.success === false) {
@@ -1036,7 +1010,8 @@ function hanaCred() {
 
 function hanaCheckForm() {
   const c = hanaCred();
-  if (!c.host) { toast("请填写服务器地址"); return null; }
+  if (!c.id) { toast("请先在「连接管理」添加并选择数据库连接"); return null; }
+  if (!c.host) { toast("所选连接缺少服务器地址，请在连接管理中编辑"); return null; }
   if (!c.port) c.port = 30015;
   if (c.port < 1 || c.port > 65535) { toast("端口要在 1–65535 之间"); return null; }
   if (!c.user) { toast("请填写用户名"); return null; }
@@ -1044,39 +1019,24 @@ function hanaCheckForm() {
   return c;
 }
 
-async function hanaConnSync() {
-  let res;
-  try { res = await apiGet("/api/tools/hana/conns"); } catch (e) { return; }
-  const d = (res && res.data) || {};
-  HANA_CONNS = d.items || [];
-  const cnt = document.getElementById("hana-conn-count");
-  if (cnt) cnt.innerText = HANA_CONNS.length ? "· " + HANA_CONNS.length : "";
-  const dir = document.getElementById("hana-dir");
-  if (dir) dir.innerText = d.dir ? "数据目录 " + d.dir : "";
-  hanaConnRender();
-}
+const HANA_ACTIVE_KEY = 'platform.connections.hana.active';
+const HANA_BROWSE_CACHE_PREFIX = 'platform.sap.browse.v1:';
 
-function hanaConnRender() {
-  const box = document.getElementById("hana-list");
-  if (!box) return;
-  if (!HANA_CONNS.length) {
-    box.innerHTML = `<div class="log-empty">还没有 HANA 连接配置，填好上面的服务器地址、用户名、密码保存即可。</div>`;
-    return;
-  }
-  box.innerHTML = HANA_CONNS.map((c) => `
-    <div class="miao-row">
-      <div class="miao-name">${escapeHtml(c.name || c.host)}<span class="miao-kind">SAP HANA</span></div>
-      <div class="miao-addr" title="${escapeHtml(`${c.host}:${c.port}`)}">${escapeHtml(`${c.host}:${c.port}`)}</div>
-      <div class="miao-user">${escapeHtml(c.user || "—")}</div>
-      <div class="miao-pwd">${c.hasPassword ? "已保存" : "未设置"}</div>
-      <div class="miao-note">${escapeHtml(c.note || "")}</div>
-      <div class="miao-acts">
-        <button class="tool-btn" onclick="hanaConnUse('${c.id}')">连接</button>
-        <button class="tool-btn" onclick="hanaConnEdit('${c.id}')">编辑</button>
-        <button class="tool-btn cred-del" onclick="hanaConnDel('${c.id}')">删除</button>
-      </div>
-    </div>`).join("");
+function hanaBrowseCacheKey(id = HANA_EDIT_ID) { return HANA_BROWSE_CACHE_PREFIX + String(id || ''); }
+function hanaCachedBrowse(id = HANA_EDIT_ID) {
+  if (!id || HANA_DEMO) return { schema: '', table: '' };
+  try {
+    const saved = JSON.parse(localStorage.getItem(hanaBrowseCacheKey(id)) || 'null');
+    if (saved && typeof saved === 'object') return { schema: String(saved.schema || ''), table: String(saved.table || '') };
+  } catch (e) {}
+  return { schema: '', table: '' };
 }
+function hanaSaveBrowse(patch = {}) {
+  if (!HANA_EDIT_ID || HANA_DEMO) return;
+  const next = { ...hanaCachedBrowse(), ...patch };
+  try { localStorage.setItem(hanaBrowseCacheKey(), JSON.stringify(next)); } catch (e) {}
+}
+const HANA_CONNECT_REQUEST = 'platform.connections.hana.connect';
 
 function hanaFillForm(c) {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
@@ -1085,12 +1045,8 @@ function hanaFillForm(c) {
   set("hana-port", String(c.port || 30015));
   set("hana-user", c.user || "");
   set("hana-pwd", "");
-  const pwd = document.getElementById("hana-pwd");
-  if (pwd) pwd.placeholder = c.id ? "已保存，留空不改动" : "请填写密码";
   set("hana-tls", c.tls === "insecure" ? "insecure" : "off");
   set("hana-note", c.note || "");
-  const btn = document.getElementById("hana-save-btn");
-  if (btn) btn.innerText = c.id ? "保存修改" : "保存连接";
 }
 
 function hanaResetBrowse() {
@@ -1120,78 +1076,62 @@ function hanaResetBrowse() {
   hanaUpdateActions();
 }
 
-function hanaConnReset() {
-  HANA_EDIT_ID = "";
-  hanaFillForm({});
-  const res = document.getElementById("hana-test-result");
-  if (res) res.innerHTML = "";
-  hanaResetBrowse();
-}
-
-function hanaConnEdit(id) {
-  const c = HANA_CONNS.find((x) => x.id === id);
-  if (!c) return;
-  HANA_EDIT_ID = id;
-  hanaFillForm(c);
-  hanaResetBrowse();
-}
-
-function hanaConnUse(id) {
-  const c = HANA_CONNS.find((x) => x.id === id);
-  if (!c) return;
-  HANA_EDIT_ID = id;
-  hanaFillForm(c);
-  hanaResetBrowse();
-  hanaConnTest();
-}
-
-async function hanaConnSave() {
-  const c = hanaCred();
-  if (!c.host) return toast("请填写服务器地址");
-  if (!c.port) c.port = 30015;
-  if (c.port < 1 || c.port > 65535) return toast("端口要在 1–65535 之间");
-  if (!c.user) return toast("请填写用户名");
-  if (!c.password && !HANA_EDIT_ID) return toast("请填写密码");
-  const body = {
-    id: HANA_EDIT_ID,
-    name: hanaField("hana-name").trim(),
-    host: c.host,
-    port: c.port,
-    user: c.user,
-    password: c.password,
-    tls: c.tls,
-    note: hanaField("hana-note").trim(),
-  };
-  const btn = document.getElementById("hana-save-btn");
-  if (btn) btn.disabled = true;
+async function hanaConnSync() {
+  const sel = document.getElementById("hana-conn-select");
+  if (!sel) return;
   let res;
-  try {
-    res = await apiSend("POST", "/api/tools/hana/conns", body);
-  } catch (e) {
-    res = { success: false, error: String((e && e.message) || e) };
-  } finally {
-    if (btn) btn.disabled = false;
+  try { res = await apiGet("/api/tools/hana/conns"); } catch (e) { res = { success: false, message: e.message }; }
+  const btn = document.getElementById("hana-test-btn");
+  const box = document.getElementById("hana-test-result");
+  if (!document.getElementById("hana-conn-select")) return;
+  if (!res || res.success === false) {
+    HANA_CONNS = [];
+    HANA_EDIT_ID = "";
+    sel.innerHTML = `<option value="">连接配置读取失败</option>`;
+    if (btn) btn.disabled = true;
+    if (box) box.innerHTML = `<span class="miao-test-bad">${escapeHtml((res && (res.message || res.error)) || "读取连接失败")}</span>`;
+    return;
   }
-  if (!res || res.success === false) return toast((res && (res.error || res.message)) || "保存失败");
-  const saved = res.data || {};
-  const wasNew = !HANA_EDIT_ID;
-  if (wasNew && saved.id) {
-    HANA_EDIT_ID = saved.id;
-    const pwd = document.getElementById("hana-pwd");
-    if (pwd) { pwd.value = ""; pwd.placeholder = "已保存，留空不改动"; }
-    const sb = document.getElementById("hana-save-btn");
-    if (sb) sb.innerText = "保存修改";
+  const d = res.data || {};
+  const allConns = Array.isArray(d.items) ? d.items : [];
+  HANA_CONNS = allConns.filter(c => {
+    const type = typeof connTypeOf === 'function' ? connTypeOf(c) : String((c && (c.type || c.db_type || c.database_type)) || 'sap_hana');
+    return type === 'sap_hana';
+  });
+  if (!HANA_CONNS.length) {
+    HANA_EDIT_ID = "";
+    sel.innerHTML = `<option value="">还没有 SAP HANA 租户数据库连接，请先到「连接管理」新增</option>`;
+    hanaFillForm({});
+    if (btn) btn.disabled = true;
+    if (box) { box.className = "miao-test hana-conn-result"; box.innerHTML = `<span class="miao-test-ver">连接管理统一维护数据库连接</span>`; }
+    return;
   }
-  toast(wasNew ? "已保存连接配置" : "已更新连接配置");
-  hanaConnSync();
+  let request = "", saved = "";
+  try { request = sessionStorage.getItem(HANA_CONNECT_REQUEST) || ""; saved = localStorage.getItem(HANA_ACTIVE_KEY) || ""; } catch (e) {}
+  const pick = HANA_CONNS.find(c => c.id === request) || HANA_CONNS.find(c => c.id === saved) || HANA_CONNS.find(c => c.id === HANA_EDIT_ID) || HANA_CONNS[0];
+  sel.innerHTML = HANA_CONNS.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml((c.name || c.host) + " · " + c.host + ":" + c.port)}</option>`).join("");
+  sel.value = pick.id;
+  HANA_EDIT_ID = pick.id;
+  try { localStorage.setItem(HANA_ACTIVE_KEY, pick.id); } catch (e) {}
+  hanaFillForm(pick);
+  if (btn) btn.disabled = false;
+  if (box) { box.className = "miao-test hana-conn-result"; box.textContent = ""; }
+  if (request) {
+    try { sessionStorage.removeItem(HANA_CONNECT_REQUEST); } catch (e) {}
+    if (request === pick.id) setTimeout(() => hanaConnTest(), 0);
+  }
 }
 
-async function hanaConnDel(id) {
-  if (!confirm("删除这条连接配置？")) return;
-  try { await apiSend("DELETE", `/api/tools/hana/conns/${encodeURIComponent(id)}`); } catch (e) { /* 忽略 */ }
-  if (HANA_EDIT_ID === id) hanaConnReset();
-  toast("已删除该连接配置");
-  hanaConnSync();
+function hanaConnPick(id, connect = false) {
+  const c = HANA_CONNS.find(x => x.id === id);
+  if (!c) { HANA_EDIT_ID = ""; hanaFillForm({}); return; }
+  HANA_EDIT_ID = id;
+  hanaFillForm(c);
+  try { localStorage.setItem(HANA_ACTIVE_KEY, id); } catch (e) {}
+  hanaResetBrowse();
+  const btn = document.getElementById("hana-test-btn");
+  if (btn) btn.disabled = false;
+  if (connect) return hanaConnTest();
 }
 
 async function hanaConnTest() {
@@ -1208,7 +1148,7 @@ async function hanaConnTest() {
   } catch (e) {
     res = { success: false, error: String((e && e.message) || e) };
   } finally {
-    if (btn) { btn.disabled = false; btn.innerText = "测试连接"; }
+    if (btn) { btn.disabled = false; btn.innerText = "连接"; }
   }
   if (!res || res.success === false) {
     if (box) box.innerHTML = `<span class="miao-test-bad">连接失败：${escapeHtml((res && (res.error || res.message)) || "本地服务未响应")}</span>`;
@@ -1220,6 +1160,7 @@ async function hanaConnTest() {
     hanaResetBrowse();
     return;
   }
+  if (HANA_EDIT_ID) { try { localStorage.setItem(HANA_ACTIVE_KEY, HANA_EDIT_ID); } catch (e) {} }
   const schemas = Array.isArray(d.schemas) ? d.schemas : [];
   if (box) {
     box.innerHTML = `<span class="miao-test-ok">连接成功</span>` +
@@ -1234,7 +1175,9 @@ async function hanaConnTest() {
       sel.innerHTML = `<option value="">没有可用模式</option>`;
     } else {
       sel.innerHTML = schemas.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
-      let pick = d.currentSchema && schemas.includes(d.currentSchema) ? d.currentSchema : schemas[0];
+      const remembered = hanaCachedBrowse();
+      let pick = remembered.schema && schemas.includes(remembered.schema) ? remembered.schema
+        : (d.currentSchema && schemas.includes(d.currentSchema) ? d.currentSchema : schemas[0]);
       sel.value = pick;
     }
   }
@@ -1246,7 +1189,7 @@ async function hanaConnTest() {
   if (head) head.innerText = "点左侧的表查看字段和数据";
   const out = document.getElementById("hana-result");
   if (out) out.innerHTML = "";
-  if (schemas.length) hanaLoadTables();
+  if (schemas.length) hanaLoadTables(true);
 }
 
 function hanaReloadSchemas() {
@@ -1256,7 +1199,7 @@ function hanaReloadSchemas() {
   hanaConnTest();
 }
 
-async function hanaLoadTables() {
+async function hanaLoadTables(restoreTable = false) {
   const sel = document.getElementById("hana-schema");
   const schema = (sel && sel.value) || "";
   const st = document.getElementById("hana-status");
@@ -1267,6 +1210,7 @@ async function hanaLoadTables() {
   HANA_TABLES = [];
   HANA_TABLE_VIEW = [];
   HANA_TABLE = "";
+  if (schema && !HANA_DEMO) { const remembered = hanaCachedBrowse(); if (remembered.schema !== schema) hanaSaveBrowse({ schema, table: "" }); }
   hanaUpdateActions();
   const cnt = document.getElementById("hana-tbl-count");
   if (cnt) cnt.innerText = "";
@@ -1310,6 +1254,13 @@ async function hanaLoadTables() {
   const flt = document.getElementById("hana-tbl-filter");
   if (flt) flt.value = "";
   hanaRenderTables();
+  if (restoreTable === true && !HANA_DEMO) {
+    const remembered = hanaCachedBrowse();
+    if (remembered.schema === schema && remembered.table) {
+      const index = HANA_TABLE_VIEW.findIndex(t => String(t.name) === remembered.table);
+      if (index >= 0) await hanaOpenTable(index);
+    }
+  }
 }
 
 function hanaRenderTables() {
@@ -1375,6 +1326,7 @@ async function hanaOpenTable(i) {
   const t=HANA_TABLE_VIEW[i];if(!t)return;
   if(!HANA_SCHEMA)return toast('请先选择模式');
   const schema=HANA_SCHEMA,table=t.name,seq=++HANA_BROWSE_SEQ;
+  if(!HANA_DEMO) hanaSaveBrowse({ schema, table });
   HANA_TABLE=table;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE=table;HANA_QUERY_BUSY=false;
   hanaUpdateActions();hanaRenderTables();
   const head=document.getElementById('hana-tbl-head');

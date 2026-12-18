@@ -69,8 +69,8 @@ async function hanaBaseOpen(options={}){
     <label class="hb-field">应用凭证<select data-credential aria-label="同步应用凭证"><option value="">正在读取凭证…</option></select></label>
     <div class="hb-buttons"><button class="btn btn-light" data-auth hidden>设置用户授权</button></div>
     <p data-identity>选择凭证后自动复用凭证管理的用户授权，后台续期，无需重复授权。</p>
-    <div class="hb-field"><span>多维表格</span><div class="hb-base-control"><select data-base aria-label="目标多维表格" disabled><option value="">先选择凭证并完成用户授权</option></select></div></div>
-    <label class="hb-field">数据表<select data-table aria-label="目标数据表" disabled><option value="">先选择多维表格</option></select></label>
+    <div class="hb-field"><span>多维表格</span><div class="hb-base-connection"><input type="text" data-base-input aria-label="多维表格连接" placeholder="粘贴飞书多维表格链接或输入 app_token" autocomplete="off" disabled><div class="hb-base-detected" data-base-detected role="status" hidden></div><input type="hidden" data-base aria-label="目标多维表格标识" value=""></div></div>
+    <label class="hb-field">数据表<select data-table aria-label="目标数据表" disabled><option value="">先输入并检测多维表格连接</option></select></label>
     <p data-inventory hidden></p><div data-preview class="hb-preview"></div><p data-status role="status" aria-live="polite" hidden></p>
     <div class="hana-alias-actions"><button class="btn btn-light" data-close>关闭</button><button class="btn btn-light" data-preview-button>同步前预览</button><button class="btn btn-primary" data-start disabled>开始同步</button><button class="btn btn-light" data-stop hidden>停止后续批次</button></div></section><section data-history-panel role="tabpanel" hidden><div class="hb-buttons"><button class="btn btn-light" data-history-refresh>刷新历史</button><span data-history-count></span></div><p data-history-status role="status" aria-live="polite"></p><div data-history-list></div><button class="btn btn-light" data-history-more hidden>加载更多历史</button><div data-history-detail></div><div class="hana-alias-actions"><button class="btn btn-light" data-history-close>关闭</button></div></section>`;
   d.querySelectorAll('button').forEach(b=>b.type='button');
@@ -81,8 +81,11 @@ async function hanaBaseOpen(options={}){
   const el=s=>d.querySelector('[data-'+s+']');let auth=null,plan=null,snapshot=null,signature='',seq=0,running=false,stop=false,closed=false,authTimer=null,needsConsent=false;
   const missingConsent=error=>{if(!/99991679/.test(error?.message||''))return false;needsConsent=true;el('auth').hidden=false;el('auth').textContent='补充用户授权';text('identity','已有用户授权尚未包含本次接口需要的权限。应用权限已开通时，只需补充用户授权；不会退出或撤销已有授权。');return true;};
   const text=(s,msg)=>{const node=el(s);node.textContent=msg;if(s==='inventory'||s==='status')node.hidden=!String(msg||'').trim();};
-  const picker=hanaBasePicker(el('base'));let baseLoading=false;
-  const placeholder=message=>{el('base').innerHTML='<option value="">'+escapeHtml(message)+'</option>';el('base').disabled=true;picker.refresh();};
+  const baseInput=el('base-input'),baseDetected=el('base-detected'),baseHidden=el('base');
+  let baseLoading=false,baseTimer=null;
+  const picker={refresh(){},close(){},destroy(){}};
+  const setBaseHint=(message,kind='')=>{baseDetected.hidden=!String(message||'').trim();baseDetected.className='hb-base-detected'+(kind?' '+kind:'');baseDetected.textContent=message||'';};
+  const placeholder=message=>{clearTimeout(baseTimer);baseInput.disabled=true;baseHidden.value='';bases=new Map();setBaseHint(message);};
   let historySeq=0,historyOffset=0,historyBusy=false;
   const stateLabel={preview:'待开始（仅预览）',in_progress:'同步中',completed:'已完成',paused:'已停止后续批次',partial_failed:'部分成功/失败',failed:'失败',unknown:'结果待核对',ended:'已核对结束'};
   const time=sec=>sec?new Date(sec*1000).toLocaleString('zh-CN',{hour12:false}):'—';
@@ -105,40 +108,66 @@ async function hanaBaseOpen(options={}){
   el('history-refresh').onclick=()=>loadHistory(true);el('history-more').onclick=()=>loadHistory(false);el('history-close').onclick=()=>{if(!running)d.close();};
   const clear=()=>{plan=null;snapshot=null;signature='';el('start').disabled=true;el('preview').replaceChildren();};
   el('allow-test').onchange=()=>{clear();text('status',el('allow-test').checked?'已允许测试数据，请重新预览；尚未写入':'未允许测试数据，不会同步；真实查询功能不受影响');};
-  const lock=on=>{running=on;if(on){el('stop').disabled=false;picker.close();}el('allow-test').disabled=on;for(const name of ['credential','auth','base','table','preview-button','close'])el(name).disabled=on;el('base').disabled=on||!auth||baseLoading||!bases.size;picker.refresh();el('history-close').disabled=on;el('start').disabled=on||!plan?.ready;el('stop').hidden=!on;};
-  const renderBases=items=>{const selected=el('base').value;el('base').innerHTML='<option value="">'+(baseLoading?'正在加载多维表格…':items.length?'请选择多维表格':'暂无可选多维表格')+'</option>'+items.map(v=>`<option value="${escapeHtml(v.token)}" data-name="${escapeHtml(v.name)}" data-path="${escapeHtml(v.path||'')}">${escapeHtml(v.name+(v.path?' · '+v.path:''))}</option>`).join('');el('base').value=selected;el('base').disabled=running||!auth||baseLoading||!items.length;picker.refresh();};
+  const lock=on=>{running=on;if(on){el('stop').disabled=false;picker.close();}el('allow-test').disabled=on;for(const name of ['credential','auth','base-input','table','preview-button','close'])el(name).disabled=on;baseInput.disabled=on||!auth||baseLoading;el('history-close').disabled=on;el('start').disabled=on||!plan?.ready;el('stop').hidden=!on;};
   const authBody=()=>{if(!auth)throw Error('请先完成所选凭证的用户授权');return {...auth};};
-  const loadTables=async token=>{
-    clear();baseLoading=false;const revision=++seq;el('table').disabled=true;el('table').innerHTML='<option value="">读取数据表…</option>';text('status','正在读取目标数据表…');
-    try{const data=await request('tables',{...authBody(),base:token});if(revision!==seq||closed)return;
-      el('table').innerHTML='<option value="">请选择数据表</option>'+data.items.map(v=>`<option value="${escapeHtml(v.table_id)}">${escapeHtml(v.name)}</option>`).join('');el('table').disabled=false;text('status',data.items.length?'':'这个多维表格没有可选数据表');
-    }catch(e){if(revision===seq&&!closed){missingConsent(e);text('status',e.message);}}
-  };
   let bases=new Map();
-  const discover=async()=>{
-    clear();const revision=++seq;el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';text('status','正在自动加载多维表格…');const a=authBody();needsConsent=false;baseLoading=true;picker.close();const errors=[],queue=[{kind:'drive',path:'用户云盘'}],seen=new Set();bases=new Map();renderBases([]);let pages=0;
-    try{while(queue.length&&revision===seq&&!closed){const cursor=queue.shift();const key=JSON.stringify([cursor.kind,cursor.token||'',cursor.parent||'',cursor.page||'']);if(seen.has(key))continue;seen.add(key);
-      text('inventory','读取云盘多维表格中 · '+pages+' 页 · '+bases.size+' 个，尚未完整');
-      try{const data=await request('discover',{...a,cursor});if(revision!==seq||closed)return;
-        for(const item of data.items||[]){if(item.token&&!bases.has(item.token))bases.set(item.token,item);}for(const child of data.children||[]){if(child.kind!=='drive'){errors.push('服务返回非云盘目录，未读取，请更新后端');continue;}const childKey=JSON.stringify([child.kind,child.token||'',child.parent||'',child.page||'']);if(seen.has(childKey)||queue.some(c=>JSON.stringify([c.kind,c.token||'',c.parent||'',c.page||''])===childKey))continue;queue.push(child);}pages++;renderBases([...bases.values()]);
-      }catch(e){if(revision!==seq||closed)return;missingConsent(e);errors.push((cursor.path||cursor.kind)+'：'+e.message);if(e.message.includes('未启用多维表格同步接口'))break;}
-    }
-    if(revision!==seq||closed)return;baseLoading=false;renderBases([...bases.values()]);if(!needsConsent){el('auth').hidden=true;el('auth').textContent='设置用户授权';}text('inventory',errors.length?'云盘部分读取完成 · '+bases.size+' 个多维表格。以下云盘目录未完整：'+errors.join('；'):'');
-    text('status',needsConsent?'应用权限已开通也需要用户授予新增范围，请点击“补充用户授权”。现有授权自动续期不会增加权限；无需退出已有授权。':bases.size?'':'没有读到云盘多维表格，请检查云盘读取权限和所选用户');
-      if(isMail&&savedChoice.credential===el('credential').value&&savedChoice.base&&bases.has(savedChoice.base)){el('base').value=savedChoice.base;picker.refresh();await loadTables(savedChoice.base);if([...el('table').options].some(o=>o.value===savedChoice.table))el('table').value=savedChoice.table;}if(isMail&&!localPending)await persistChoice();
-    }finally{if(revision===seq&&!closed){baseLoading=false;renderBases([...bases.values()]);}}
+  const clearBaseConnection=()=>{
+    clearTimeout(baseTimer);++seq;baseLoading=false;bases=new Map();baseHidden.value='';
+    el('table').disabled=true;el('table').innerHTML='<option value="">先输入并检测多维表格连接</option>';
+    if(!baseInput.value.trim()) setBaseHint(auth?'输入飞书多维表格链接或 app_token 后自动检测名称':'请先选择应用凭证');
   };
+  const afterAuth=async()=>{
+    baseLoading=false;baseInput.disabled=running||!auth;
+    if(baseInput.value.trim()){await detectBase(baseInput.value);return;}
+    setBaseHint('输入飞书多维表格链接或 app_token 后自动检测名称');
+    text('status','请输入多维表格连接，输入后会自动检测名称并加载数据表');
+  };
+  async function detectBase(rawInput,options={}){
+    clearTimeout(baseTimer);clear();
+    const raw=String(rawInput??baseInput.value??'').trim();
+    const revision=++seq;baseLoading=false;baseHidden.value='';bases=new Map();
+    el('table').disabled=true;el('table').innerHTML='<option value="">先输入并检测多维表格连接</option>';
+    if(!raw){setBaseHint(auth?'输入飞书多维表格链接或 app_token 后自动检测名称':'请先选择应用凭证');text('status','');return;}
+    if(!auth){setBaseHint('请先选择应用凭证并完成用户授权');text('status','请先完成所选凭证的用户授权');return;}
+    let token;
+    try{token=hanaBaseToken(raw);}catch(e){setBaseHint(e.message,'bad');text('status',e.message);return;}
+    baseLoading=true;baseInput.disabled=true;setBaseHint('正在检测多维表格名称…','busy');
+    text('status','正在检测多维表格名称并读取数据表…');text('inventory','');
+    try{
+      const data=await request('tables',{...authBody(),base:token});
+      if(revision!==seq||closed)return;
+      baseLoading=false;
+      const app=data.app&&typeof data.app==='object'?data.app:{};
+      const name=String(app.name||app.app_name||'').trim()||token;
+      const finalToken=String(app.app_token||token);
+      bases=new Map([[finalToken,{token:finalToken,name,path:''}]]);
+      baseHidden.value=finalToken;
+      setBaseHint('已识别多维表格：'+name,'ok');
+      const items=Array.isArray(data.items)?data.items:[];
+      el('table').innerHTML='<option value="">请选择数据表</option>'+items.map(v=>`<option value="${escapeHtml(v.table_id)}">${escapeHtml(v.name)}</option>`).join('');
+      el('table').disabled=running||!items.length;
+      if(options.table&&items.some(v=>String(v.table_id)===String(options.table)))el('table').value=options.table;
+      text('status',items.length?'已检测到多维表格「'+name+'」，请选择数据表':'这个多维表格没有可选数据表');
+      if(isMail)await persistChoice();
+    }catch(e){
+      if(revision!==seq||closed)return;
+      baseLoading=false;bases=new Map();baseHidden.value='';
+      setBaseHint('检测失败：'+e.message,'bad');missingConsent(e);text('status',e.message);
+    }finally{
+      if(revision===seq&&!closed){baseLoading=false;baseInput.disabled=running||!auth;}
+    }
+  }
   let savedChoice={},localPending='';
-  const persistChoice=async()=>{if(!isMail||!cacheKey)return;const value={pending:localPending,credential:el('credential').value,base:el('base').value,table:el('table').value,bases:[...bases.values()],source:sourceName,snapshot:(()=>{try{return snapshotFor()}catch{return savedChoice.snapshot||null}})()};await request('cache',{key:cacheKey,value});};
+  const persistChoice=async()=>{if(!isMail||!cacheKey)return;const value={pending:localPending,credential:el('credential').value,base:el('base').value,base_input:baseInput.value,table:el('table').value,bases:[...bases.values()],source:sourceName,snapshot:(()=>{try{return snapshotFor()}catch{return savedChoice.snapshot||null}})()};await request('cache',{key:cacheKey,value});};
   const rememberAuth=(c,data)=>{if(typeof credAuth!=='undefined'){credAuth.set(c.id,{name:data.name||'',state:data.state||auth?.state||'',autoRefresh:!!data.auto_refresh,expiresAt:Date.now()+(data.expires_in||0)*1000,uat:''});}if(typeof credNotifyChanged==='function')credNotifyChanged();};
   let authorizing=false;
   el('credential').onchange=async()=>{
     clearInterval(authTimer);authorizing=false;needsConsent=false;el('auth').textContent='设置用户授权';el('auth').disabled=false;
-    ++seq;clear();auth=null;baseLoading=false;el('auth').hidden=true;bases.clear();placeholder('正在确认凭证授权…');el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';text('inventory','');text('status','');text('identity','正在读取所选凭证的用户授权…');
+    ++seq;clear();auth=null;baseLoading=false;el('auth').hidden=true;bases.clear();baseInput.value='';placeholder('正在确认凭证授权…');el('table').disabled=true;el('table').innerHTML='<option value="">先输入并检测多维表格连接</option>';text('inventory','');text('status','');text('identity','正在读取所选凭证的用户授权…');
     const c=credAll().find(c=>c.id===el('credential').value);if(!c){placeholder('请选择应用凭证');text('identity','请选择应用凭证');return;}const revision=seq;
     try{const r=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(c.appId));if(revision!==seq||closed)return;
       if(!r.success)throw Error(r.message||'暂时无法读取后台授权，请稍后重试，不需要重复授权');
-      if(r.data?.status==='ok'&&r.data?.state){auth={credential:c.id,state:r.data.state};rememberAuth(c,r.data);text('identity','用户：'+(r.data.name||'已授权')+' · 已复用后台授权'+(r.data.auto_refresh?' · 自动续期':'')+'，无需重复授权。');await discover();}
+      if(r.data?.status==='ok'&&r.data?.state){auth={credential:c.id,state:r.data.state};rememberAuth(c,r.data);text('identity','用户：'+(r.data.name||'已授权')+' · 已复用后台授权'+(r.data.auto_refresh?' · 自动续期':'')+'，无需重复授权。');await afterAuth();}
       else {placeholder('请先完成用户授权');el('auth').hidden=false;text('identity','凭证管理中尚未设置用户授权；请先设置一次，之后自动复用并续期。');}
     }catch(e){if(revision!==seq||closed)return;placeholder('加载失败，请重新选择凭证');text('status',e.message);}
   };
@@ -149,18 +178,29 @@ async function hanaBaseOpen(options={}){
     const priorAuth=auth, supplement=needsConsent;
     authorizing=true;el('auth').disabled=true;
     clearInterval(authTimer);++seq;clear();placeholder('等待用户授权…');const revision=seq;
-    try{const prior=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(c.appId));if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!prior.success)throw Error(prior.message||'授权状态暂不可读取，请稍后重试');if(!supplement&&prior.data?.status==='ok'&&prior.data.state){popup.close();auth={credential:c.id,state:prior.data.state};rememberAuth(c,prior.data);el('auth').hidden=true;authorizing=false;el('auth').disabled=false;await discover();return;}
+    try{const prior=await apiGet('/api/auth/oauth/session?app_id='+encodeURIComponent(c.appId));if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!prior.success)throw Error(prior.message||'授权状态暂不可读取，请稍后重试');if(!supplement&&prior.data?.status==='ok'&&prior.data.state){popup.close();auth={credential:c.id,state:prior.data.state};rememberAuth(c,prior.data);el('auth').hidden=true;authorizing=false;el('auth').disabled=false;await afterAuth();return;}
       const r=await apiPost('/api/auth/oauth/start',{app_id:c.appId,cred_id:c.id,scopes:['offline_access','drive:drive:readonly','bitable:app']});if(revision!==seq||closed){popup.close();authorizing=false;return;}if(!r.success)throw Error(r.message||'授权无法发起');
       popup.location.href=typeof credNormalizeAuthorizationUrl==='function'?credNormalizeAuthorizationUrl(r.data.url):r.data.url;text('identity',supplement?'请在新窗口补充用户授权，将已开通的云盘读取权限授予当前账号；无需退出原授权。':'请在新窗口登录并授权。提示20027时，请检查所选应用的请求权限是否已开通并发布。');let ticks=0,inflight=false;
       authTimer=setInterval(async()=>{if(inflight)return;if(++ticks>600||revision!==seq||closed){clearInterval(authTimer);authorizing=false;el('auth').disabled=false;if(ticks>600)text('status','授权等待超时，尚未完成。已有授权不会被撤销；请检查权限配置后重试。');return;}inflight=true;
         try{const result=await apiGet('/api/auth/oauth/result?state='+encodeURIComponent(r.data.state));if(revision!==seq||closed)return;
-          if(result.success&&result.data?.status==='ok'){clearInterval(authTimer);needsConsent=false;el('auth').textContent='设置用户授权';el('auth').hidden=true;auth={credential:c.id,state:r.data.state};rememberAuth(c,{...result.data,state:r.data.state});authorizing=false;el('auth').disabled=false;text('identity','用户：'+(result.data.name||'已授权')+' · 已保存至凭证管理，后续自动复用');await discover();}
+          if(result.success&&result.data?.status==='ok'){clearInterval(authTimer);needsConsent=false;el('auth').textContent='设置用户授权';el('auth').hidden=true;auth={credential:c.id,state:r.data.state};rememberAuth(c,{...result.data,state:r.data.state});authorizing=false;el('auth').disabled=false;text('identity','用户：'+(result.data.name||'已授权')+' · 已保存至凭证管理，后续自动复用');await afterAuth();}
           else if(result.data?.status==='none'){clearInterval(authTimer);authorizing=false;el('auth').disabled=false;text('status','授权未完成或已过期，请重新授权');}
         }catch(e){clearInterval(authTimer);authorizing=false;el('auth').disabled=false;text('status',e.message);}finally{inflight=false;}
       },1800);
-    }catch(e){popup.close();if(revision!==seq||closed)return;auth=priorAuth;authorizing=false;el('auth').disabled=false;renderBases([...bases.values()]);text('status',e.message+'。原有用户授权未撤销。');}
+    }catch(e){popup.close();if(revision!==seq||closed)return;auth=priorAuth;authorizing=false;el('auth').disabled=false;baseInput.disabled=running||!auth;if(!auth)setBaseHint('授权未完成，请重试');text('status',e.message+'。原有用户授权未撤销。');}
   };
-  el('base').onchange=()=>{picker.refresh();if(el('base').value)loadTables(el('base').value);else{++seq;clear();el('table').disabled=true;el('table').innerHTML='<option value="">先选择多维表格</option>';}};
+  const onBaseInput=()=>{
+    clearTimeout(baseTimer);clear();baseHidden.value='';bases=new Map();
+    el('table').disabled=true;el('table').innerHTML='<option value="">先输入并检测多维表格连接</option>';
+    const raw=baseInput.value.trim();
+    if(!raw){baseInput.disabled=running||!auth;setBaseHint(auth?'输入飞书多维表格链接或 app_token 后自动检测名称':'请先选择应用凭证');text('status','');return;}
+    if(!auth){setBaseHint('请先选择应用凭证并完成用户授权');text('status','请先完成所选凭证的用户授权');return;}
+    baseInput.disabled=running||baseLoading;setBaseHint('等待自动检测…','busy');text('status','输入完成后自动检测多维表格名称并加载数据表…');
+    baseTimer=setTimeout(()=>detectBase(baseInput.value),350);
+  };
+  baseInput.addEventListener('input',onBaseInput);
+  baseInput.addEventListener('change',()=>{clearTimeout(baseTimer);if(baseHidden.value)return;detectBase(baseInput.value);});
+  baseInput.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();clearTimeout(baseTimer);detectBase(baseInput.value);}});
   el('table').onchange=async()=>{++seq;clear();try{await persistChoice();if(isMail&&el('table').value)await el('preview-button').onclick();}catch(e){text('status',e.message);}};
   const body=()=>({...authBody(),base:el('base').value,table:el('table').value,context:{credential_name:credAll().find(c=>c.id===el('credential').value)?.name||'',base_name:bases.get(el('base').value)?.name||'',table_name:el('table').selectedOptions[0]?.textContent||'',source:isMail?sourceName:(HANA_DEMO||HANA_LAST_DATA?.simulation?'[测试数据] ':'')+(HANA_RESULT_TABLE||'SQL查询')}});
   const paintPlan=p=>{const type={1:'文本',2:'数字',3:'单选',4:'多选',5:'日期',7:'复选框',13:'电话',15:'超链接'};
@@ -197,7 +237,7 @@ async function hanaBaseOpen(options={}){
   d.addEventListener('close',()=>{closed=true;++seq;clearInterval(authTimer);picker.destroy();d.remove();},{once:true});
   try{const synced=await credSync();if(synced===false)throw Error('无法读取凭证管理，未使用旧缓存冒充最新凭证');const cs=credAll().filter(c=>(c.kind||'app')==='app'&&c.hasSecret);el('credential').innerHTML='<option value="">请选择已保存的应用凭证</option>'+cs.map(c=>`<option value="${escapeHtml(c.id)}">${escapeHtml(c.name||c.appId)}</option>`).join('');if(!cs.length)text('status','凭证管理中没有已保存密钥的自建应用，请先添加凭证。');}
   catch(e){text('status','凭证读取失败：'+e.message);}
-  if(isMail&&cacheKey){try{const cached=await request('cache',{key:cacheKey});savedChoice=cached.value||{};localPending=savedChoice.pending||'';if(savedChoice.credential&&[...el('credential').options].some(o=>o.value===savedChoice.credential)){el('credential').value=savedChoice.credential;await el('credential').onchange();}}catch(e){text('status','本地缓存读取失败：'+e.message);}}
+  if(isMail&&cacheKey){try{const cached=await request('cache',{key:cacheKey});savedChoice=cached.value||{};localPending=savedChoice.pending||'';if(savedChoice.credential&&[...el('credential').options].some(o=>o.value===savedChoice.credential)){el('credential').value=savedChoice.credential;await el('credential').onchange();if(savedChoice.base){baseInput.value=savedChoice.base_input||savedChoice.base;await detectBase(savedChoice.base,{table:savedChoice.table});}}}catch(e){text('status','本地缓存读取失败：'+e.message);}}
   const pending=isMail?localPending:localStorage.getItem(pendingKey);
   if(pending){const b=document.createElement('button');b.className='btn btn-light';b.textContent='检查上次同步状态';el('inventory').after(b);b.onclick=async()=>{try{const r=await request('status',{session:pending});text('status','上次同步 '+r.synced+' / '+r.total+' 行'+(r.error?' · '+r.error:''));if(r.done){if(isMail){localPending='';await persistChoice();}else localStorage.removeItem(pendingKey);b.remove();}else if(!r.error&&!r.unknown){b.textContent='继续上次未完成批次';b.onclick=()=>executeSession(pending,r.synced);}else {text('status','上次同步结果未知或失败 · '+r.synced+' / '+r.total+' 行。请在目标表核对，未自动重试或重新追加。'+(r.error||''));const end=document.createElement('button');end.className='btn btn-light';end.textContent=r.started?'已核对目标表，结束此次同步':'结束未写入的同步';end.onclick=async()=>{if(r.started&&!confirm('请确认已在目标表核对新增字段及记录，并自行保留未完成的数据范围。结束只移除本机待处理标记，不删除记录、不回滚、不自动重试。'))return;try{await request('note',{session:pending,action:'acknowledged'});}catch(e){text('status',e.message);return;}if(isMail){localPending='';await persistChoice();}else localStorage.removeItem(pendingKey);end.remove();b.remove();text('status','已结束此次同步，原有成功数据保留；重新同步只选择未完成数据，避免重复追加。');};b.after(end);}}catch(e){text('status',e.message);}};}
 }
