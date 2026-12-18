@@ -2,7 +2,7 @@
 (function(){
   'use strict';
   const channel='platform.pdf',protocolVersion=1;
-  const entries=new Map();let serial=Promise.resolve();
+  const entries=new Map(),aiTimes=new Map();let serial=Promise.resolve();
   let parentOrigin='',parentMessageOrigin='',savePacket=null,saveWait=null,savePreparing=false;
   function consumeSaveResult(event){
     const data=event.data;
@@ -62,7 +62,7 @@
     return event.origin===location.origin||origins.includes(event.origin);
   }
   function ready(){return !!(document.querySelector('.pd-root')&&PDFV.kind!=='docx'&&PDFV.cur?.id&&PDFV.doc&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
-  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,annotationCount:PDFV.annots.filter(a=>!a.draft).length};}
+  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,annotationCount:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{addAiAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:true}};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
     if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
@@ -169,6 +169,13 @@
     }else currentId=undefined;
     return {versions,currentId};
   }
+  function aiTime(raw){
+    if(raw===undefined)return undefined;
+    if(typeof raw==='number'&&Number.isFinite(raw)&&raw>0){const d=new Date(raw);if(Number.isFinite(d.getTime()))return d.toISOString();}
+    if(typeof raw==='string'&&raw.length<=64&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(raw)&&Number.isFinite(Date.parse(raw)))return new Date(raw).toISOString();
+    throw error('INVALID_TIME','time使用带时区的ISO时间或毫秒时间戳');
+  }
+  function aiRole(raw){if(raw===undefined)return undefined;if(typeof raw!=='string'||!raw.trim()||raw.length>40||/[\x00-\x1f]/.test(raw))throw error('INVALID_ROLE','role为1–40字符的角色名称');return raw.trim();}
   function validatedAiAnnotations(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
     if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
@@ -177,7 +184,9 @@
     if(!p||typeof p!=='object'||Array.isArray(p))throw error('INVALID_PAYLOAD','缺少AI批注参数');
     if(p.docId!==undefined&&(typeof p.docId!=='string'||!/^[A-Za-z0-9_-]{1,64}$/.test(p.docId)))throw error('INVALID_DOCUMENT','提供docId时必须为有效内部文档标识');
     if(p.documentVersion!==undefined&&(!Number.isSafeInteger(p.documentVersion)||p.documentVersion<1))throw error('INVALID_DOCUMENT_VERSION','提供documentVersion时必须为正整数');
+    if(p.coordinateSystem!==undefined&&p.coordinateSystem!=='normalized')throw error('INVALID_COORDINATE_SYSTEM','coordinateSystem只支持normalized：显示页面左上角为原点的0–1坐标');
     if(p.author!==undefined&&(typeof p.author!=='string'||!p.author.trim()||p.author.length>100))throw error('INVALID_AUTHOR','作者名称长度为1–100字符');
+    const defaultTime=aiTime(p.time),defaultRole=aiRole(p.role)||'AI 审阅';
     if(!Array.isArray(p.annotations)||!p.annotations.length||p.annotations.length>200)throw error('INVALID_ANNOTATIONS','payload.annotations必须为1–200条批注');
     const defaultAuthor=(p.author&&p.author.trim())||'AI 助手',annotations=[];
     for(const it of p.annotations){
@@ -191,7 +200,7 @@
         if(!r||['x','y','w','h'].some(k=>typeof r[k]!=='number'||!Number.isFinite(r[k]))||r.x<0||r.y<0||r.w<=0||r.h<=0||r.x+r.w>1+1e-9||r.y+r.h>1+1e-9)throw error('INVALID_RECTS','区域使用页内0–1归一化坐标，不可越界');
         return {x:r.x,y:r.y,w:r.w,h:r.h};
       });
-      annotations.push({page:it.page,rects,note:it.note,text:it.text||'',author:(it.author&&it.author.trim())||defaultAuthor});
+      annotations.push({page:it.page,rects,note:it.note,text:it.text||'',author:(it.author&&it.author.trim())||defaultAuthor,time:aiTime(it.time)??defaultTime,role:aiRole(it.role)||defaultRole,source:'ai'});
     }
     return {docId:p.docId,documentVersion:p.documentVersion,annotations};
   }
@@ -234,13 +243,19 @@
       const key=event.origin+'\n'+data.requestId,old=entries.get(key),fingerprint=JSON.stringify([data.type,parsed]);
       if(old){if(old.source!==event.source||old.fingerprint!==fingerprint){reply({success:false,error:{code:'REQUEST_ID_CONFLICT',message:'requestId已用于不同消息'}});return;}old.promise.then(reply);return;}
       if(entries.size>=500){reply({success:false,error:{code:'REQUEST_LIMIT',message:'本页已处理500次消息，请核对后重新打开页面'}});return;}
+      // Freeze the loaded/loading document on receipt: queued AI messages cannot
+      // silently attach to a document the user switches to while waiting.
+      const receipt={id:PDFV.cur?.id||null,seq:PDFV.openSeq,doc:PDFV.doc||null,version:PDFV.ver||1,hadDocument:!!(PDFV.cur||PDFV.remoteLoading)};
+      if(!aiTimes.has(key))aiTimes.set(key,new Date().toISOString());
+      const annotations=parsed.annotations.map(a=>({...a,time:a.time||aiTimes.get(key)}));
       const execute=async()=>{
         try{
           await waitPdfReady();
           const docId=PDFV.cur?.id,version=PDFV.ver||1;
+          if(!receipt.hadDocument||PDFV.openSeq!==receipt.seq||(receipt.id&&receipt.id!==docId)||(receipt.doc&&receipt.doc!==PDFV.doc)||version!==receipt.version)throw error('DOCUMENT_CHANGED','AI消息接收后文档或版本已切换，请重新核对当前文档');
           if((parsed.docId!==undefined&&parsed.docId!==docId)||(parsed.documentVersion!==undefined&&parsed.documentVersion!==version))throw error('DOCUMENT_MISMATCH','指定ID/版本不是当前打开的文档');
           if(typeof pdApplyAiAnnotationsAndSave!=='function')throw error('NOT_READY','PDF自动批注保存功能尚未加载');
-          const result=await pdApplyAiAnnotationsAndSave(parsed.annotations,{requestId:data.requestId});
+          const result=await pdApplyAiAnnotationsAndSave(annotations,{requestId:data.requestId});
           return {success:true,data:result};
         }catch(e){return {success:false,error:{code:e.code||'INTERNAL_ERROR',message:e.message||'AI批注自动保存失败'}};}
       };

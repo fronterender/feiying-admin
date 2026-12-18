@@ -88,13 +88,10 @@ function renderPdf() {
         <button class="pd-tool" onclick="pdZoom(1)">+</button>
       </div>
       <div class="pd-gap"></div>
+      <div class="pd-annot-tools" role="group" aria-label="批注工具">
       <button class="pd-tool on" id="pd-t-annot" onclick="pdTool('annot')" title="拖框选择页面区域，确认后标记并批注">
         <svg viewBox="0 0 24 24"><path d="M20 12.5V19a1.6 1.6 0 0 1-1.6 1.6H5.6A1.6 1.6 0 0 1 4 19V5.6A1.6 1.6 0 0 1 5.6 4h6.9"/><path d="M15.6 4.4l4 4-7 7H8.6v-4l7-7z"/></svg>
         区域批注
-      </button>
-      <button class="pd-tool" id="pd-t-cm" onclick="pdDocxAddComment()" title="选中正文里的文字，给它写一条批注">
-        <svg viewBox="0 0 24 24"><path d="M4 5.4h16v11.2H12l-4.4 3.4v-3.4H4z"/><path d="M8.4 9.4h7.2M8.4 12.6h4.6"/></svg>
-        加批注
       </button>
       <button class="pd-tool" id="pd-t-hide" onclick="pdToggleHide()" title="显示/隐藏全部批注">
         <svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/></svg>
@@ -104,6 +101,11 @@ function renderPdf() {
         <svg viewBox="0 0 24 24"><path d="M4 5.6h16M4 12h10M4 18.4h7"/></svg>
         <span id="pd-side-lbl">批注管理</span> <b id="pd-count" style="font-weight:600">0</b>
       </button>
+      <button class="pd-tool" id="pd-t-cm" onclick="pdDocxAddComment()" title="选中正文里的文字，给它写一条批注">
+        <svg viewBox="0 0 24 24"><path d="M4 5.4h16v11.2H12l-4.4 3.4v-3.4H4z"/><path d="M8.4 9.4h7.2M8.4 12.6h4.6"/></svg>
+        加批注
+      </button>
+      </div>
       <button type="button" class="pd-tool" id="pd-t-cmp" onclick="pdCompare()" title="对比当前版本与待确认新版本" style="display:none">对比差异</button>
       <div class="pd-spacer"></div>
       <button class="pd-tool pd-who" id="pd-who" onclick="pdEditAuthor()" title="审阅人姓名：批注和删除修订都记在这个名字下，点击可改"></button>
@@ -121,7 +123,6 @@ function renderPdf() {
       <span id="pd-verbar-s"></span>
       <div class="pd-spacer"></div>
       <button class="pd-tool" onclick="pdCompare()" id="pd-b-cmp">比对差异</button>
-      <button class="pd-tool primary" onclick="pdCommitVersion()" id="pd-b-save">保存为新版本</button>
       <button class="pd-tool" onclick="pdDiscardVersion()">放弃</button>
     </div>
     <div class="pd-body">
@@ -1435,8 +1436,6 @@ function pdVerBar() {
     const kb = Math.round((PDFV.pending.size || 0) / 1024);
     s.textContent = kb + " KB · " + pdShortTime(PDFV.pending.at) + (first ? "，确认无误后保存为 v1" : "，比对确认后才会成为新版本");
   }
-  const saveBtn = document.getElementById("pd-b-save");
-  if (saveBtn) saveBtn.textContent = first ? "保存为 v1" : "保存为新版本";
   const cmpBtn = document.getElementById("pd-b-cmp");
   if (cmpBtn) cmpBtn.style.display = first ? "none" : "";
   const toolbarCmp = document.getElementById("pd-t-cmp");
@@ -2019,14 +2018,14 @@ function pdCardEl(a, y) {
   el.className = "pd-card" + (a.fileAnnot ? " from-file" : "") + (PDFV.activeId === a.id ? " active" : "");
   el.style.top = y + "px";
   el.dataset.id = a.id;
-  const time = a.time || "";
+  const time = a.source==='ai' ? pdShortTime(a.time || "") : a.time || "";
   const who = a.author || "我";
   el.innerHTML = `
     <div class="pd-card-hd">
       <span class="pd-avatar">${escapeHtml(who.slice(0, 1))}</span>
       <span class="pd-card-who">${escapeHtml(who)}</span>
       <span class="pd-card-time">${escapeHtml(time)}</span>
-      ${a.fileAnnot ? `<span class="pd-card-tag">来自文件</span>` : ""}
+      ${a.fileAnnot ? `<span class="pd-card-tag">来自文件</span>` : a.source==='ai' ? `<span class="pd-card-tag">${escapeHtml(a.role||'AI 审阅')}</span>` : ""}
       <button class="pd-card-del" title="删除批注" onclick="event.stopPropagation();${
         a.fileAnnot ? `pdDeleteFileAnnot('${a.fkey || ""}','${a.id}')` : `pdDelete('${a.id}')`
       }">✕</button>
@@ -2276,7 +2275,8 @@ function pdRenderSide() {
       <div class="pd-item-hd">
         <span class="pd-item-page">P${a.page}</span>
         <span class="pd-item-who">${escapeHtml(a.author || "")}</span>
-        <span class="pd-item-time">${escapeHtml(a.time || "")}</span>
+        <span class="pd-item-time">${escapeHtml(a.source==='ai' ? pdShortTime(a.time || "") : a.time || "")}</span>
+        ${a.source==='ai' ? `<span class="pd-card-tag">${escapeHtml(a.role||'AI 审阅')}</span>` : ""}
         ${a.fileAnnot ? `<span class="pd-item-tag">文件</span>` : ""}
         <button class="pd-item-del" title="删除" onclick="event.stopPropagation();${
           a.fileAnnot ? `pdDeleteFileAnnot('${a.fkey || ""}','${a.id}')` : `pdDelete('${a.id}')`
@@ -2672,7 +2672,7 @@ async function pdExportPdf() {
 
 /** Snapshot includes draft edits but never writes them into a saved sidecar. */
 function pdRevisionPayload(requestId=crypto.randomUUID()) {
-  return {base_version:PDFV.ver||1,request_id:requestId,annots:JSON.parse(JSON.stringify(PDFV.annots.filter(a=>!a.draft).map(a=>({id:a.id,page:a.page,rects:a.rects,text:a.text,note:a.note,author:a.author,time:a.time})))),file_drop:[...(PDFV.fileDrop||[])]};
+  return {base_version:PDFV.ver||1,request_id:requestId,annots:JSON.parse(JSON.stringify(PDFV.annots.filter(a=>!a.draft).map(a=>({id:a.id,page:a.page,rects:a.rects,text:a.text,note:a.note,author:a.author,time:a.time,...(a.source==='ai'?{source:'ai',role:a.role||'AI 审阅'}:{})})))),file_drop:[...(PDFV.fileDrop||[])]};
 }
 async function pdCurrentPdfFile(snapshot=null) {
   if(PDFV.revisionBusy&&!snapshot)throw Error('正在保存新版本，请等待保存结果后导出');
@@ -2718,11 +2718,11 @@ async function pdApplyAiAnnotationsAndSave(annotations,options={}){
   const now=pdNow();
   const additions=annotations.map((it,index)=>({
     id:('ai-'+pdAiStableToken(seed+':'+index)).slice(0,64),
-    page:it.page,rects:it.rects.map(r=>({x:r.x,y:r.y,w:r.w,h:r.h})),text:it.text||'',note:it.note,author:it.author||PDFV.author||'AI 助手',time:now
+    page:it.page,rects:it.rects.map(r=>({x:r.x,y:r.y,w:r.w,h:r.h})),text:it.text||'',note:it.note,author:it.author||PDFV.author||'AI 助手',time:it.time||now,source:'ai',role:it.role||'AI 审阅'
   }));
   const payload=pdRevisionPayload(revisionId);
-  payload.operator="";payload.role="AI 自动生成";
-  payload.annots=[...payload.annots,...additions.map(a=>({id:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time}))];
+  payload.operator=additions[0].author;payload.role="AI 自动生成";
+  payload.annots=[...payload.annots,...additions.map(a=>({id:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,...(a.source==='ai'?{source:'ai',role:a.role||'AI 审阅'}:{})}))];
   PDFV.revisionBusy=true;
   try{
     let response,result;
@@ -2750,7 +2750,7 @@ async function pdApplyAiAnnotationsAndSave(annotations,options={}){
     PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;
     pdDrawAllAnnots();if(PDFV.side)pdRenderSide();pdVerBadge();if(typeof pdVerBar==='function')pdVerBar();
     if(typeof pdToast==='function')pdToast('已添加 '+additions.length+' 条AI批注，并自动保存为 v'+v);
-    return {docId:id,saved:true,added:additions.length,previousVersion:base,currentVersion:v,version:v,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time}))};
+    return {docId:id,saved:true,added:additions.length,previousVersion:base,currentVersion:v,version:v,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,...(a.source==='ai'?{source:'ai',role:a.role||'AI 审阅'}:{})}))};
   }finally{PDFV.revisionBusy=false;}
 }
 async function pdSaveNewVersion(){
@@ -2809,7 +2809,7 @@ async function pdSaveNow(options={}) {
   if(!docId||PDFV.readonly){const error=Error('当前文档不可保存');if(options.strict)throw error;return {saved:false};}
   const job=async()=>{
     if(PDFV.cur?.id!==docId||(PDFV.ver||1)!==version||PDFV.readonly){const error=Error('文档或版本已切换，未写入其他文档');error.code='DOCUMENT_CHANGED';throw error;}
-    const payload=PDFV.annots.filter(a=>!a.draft).map(a=>({id:a.id,page:a.page,rects:a.rects,text:a.text,note:a.note,author:a.author,time:a.time}));
+    const payload=PDFV.annots.filter(a=>!a.draft).map(a=>({id:a.id,page:a.page,rects:a.rects,text:a.text,note:a.note,author:a.author,time:a.time,...(a.source==='ai'?{source:'ai',role:a.role||'AI 审阅'}:{})}));
     let response;
     try{response=await fetch(API_BASE+'/api/modules/pdf/annots/'+encodeURIComponent(docId)+'?v='+version,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({annots:payload,fileDrop:PDFV.fileDrop||[]})});}catch{const error=Error('保存请求中断，结果未知，请核对后不要重复追加');error.code='SAVE_UNKNOWN';throw error;}
     let result;try{result=await response.json();}catch{const error=Error('保存响应无法解析，结果未知');error.code='SAVE_UNKNOWN';throw error;}

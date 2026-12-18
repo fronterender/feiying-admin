@@ -34,6 +34,15 @@
   flex-wrap: wrap;
 }
 
+/* Keep annotation actions together when the toolbar wraps in an iframe. */
+.pd-annot-tools {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
 .pd-tool {
   display: inline-flex;
   align-items: center;

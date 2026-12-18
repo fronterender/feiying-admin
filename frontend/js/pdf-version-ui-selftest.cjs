@@ -7,7 +7,8 @@ const sent=[];const elements={
 };
 const parent={};const window={parent,innerWidth:1000,addEventListener(){},getSelection:()=>null,PDFMessageBridge:{selectVersion(v){sent.push(v);return true;}}};
 const context=vm.createContext({window,console,location:{origin:'http://127.0.0.1:8899',search:''},localStorage:{getItem:()=>null},document:{addEventListener(){},getElementById:id=>elements[id]||null,querySelector:()=>null},setTimeout:(fn)=>{fn();return 0;},clearTimeout(){},escapeHtml:s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),Date,Math,JSON,Number,String,Array,Object,Map,Set});
-vm.runInContext(fs.readFileSync(path.join(__dirname,'pdf.js'),'utf8'),context);
+const pdfSource=fs.readFileSync(path.join(__dirname,'pdf.js'),'utf8');
+vm.runInContext(pdfSource,context);
 vm.runInContext("Object.assign(PDFV,{cur:{id:'doc-internal'},doc:{numPages:1},files:[],kind:'pdf',ver:1,readonly:false,unsaved:false});pdToast=()=>{};",context);
 let n=0;
 const out=vm.runInContext("pdSetExternalVersions([{id:'v1',label:'初稿'},{id:'v2',label:'复核版'}],'v2')",context);
@@ -26,4 +27,13 @@ vm.runInContext("pdSetExternalVersions([],undefined);Object.assign(PDFV,{cur:{id
 assert.ok(elements['pd-ver'].textContent.includes('v3'));assert.ok(elements['pd-ver'].textContent.includes('审核人'));assert.ok(elements['pd-ver'].textContent.includes('唐杨'));assert.ok(elements['pd-ver'].textContent.includes('12-18 13:51'));n++;
 vm.runInContext('pdVerMenu()',context);
 assert.ok(elements['pd-vermenu-list'].innerHTML.includes('申请人'));assert.ok(elements['pd-vermenu-list'].innerHTML.includes('AI 自动生成'));assert.ok(elements['pd-vermenu-list'].innerHTML.includes('12-18 13:48'));n++;
+assert.ok(!pdfSource.includes('id="pd-b-save"'));assert.ok(!pdfSource.includes('getElementById("pd-b-save")'));assert.ok(pdfSource.includes('id="pd-save-parent"'));assert.ok(pdfSource.includes('id="pd-b-cmp"'));assert.ok(pdfSource.includes('onclick="pdDiscardVersion()"'));n++;
+elements['pd-verbar']={style:{display:'none'}};elements['pd-verbar-t']={textContent:''};elements['pd-verbar-s']={textContent:''};elements['pd-b-cmp']={style:{}};
+vm.runInContext("Object.assign(PDFV,{pending:{v:4,size:1024,at:'2026-12-18T13:51:00+08:00'},cur:{id:'doc-local'},unsaved:false});pdVerBar()",context);
+assert.equal(elements['pd-verbar'].style.display,'');assert.ok(elements['pd-verbar-t'].textContent.includes('v4'));assert.equal(elements['pd-b-cmp'].style.display,'');n++;
+const annotationGroup=pdfSource.slice(pdfSource.indexOf('<div class="pd-annot-tools"'),pdfSource.indexOf('<button type="button" class="pd-tool" id="pd-t-cmp"'));
+assert.ok(annotationGroup.indexOf('id="pd-t-annot"')<annotationGroup.indexOf('id="pd-t-hide"'));
+assert.ok(annotationGroup.indexOf('id="pd-t-hide"')<annotationGroup.indexOf('id="pd-t-side"'));
+assert.ok(annotationGroup.indexOf('id="pd-t-side"')<annotationGroup.indexOf('id="pd-t-cm"'));
+assert.ok(annotationGroup.includes('role="group"'));n++;
 console.log(`${n} / ${n} PDF external version UI checks passed; no real files or network writes`);

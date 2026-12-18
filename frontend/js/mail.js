@@ -29,7 +29,6 @@ const ML = {
   readData: null,
   noticeSeen: new Set(), noticeAccount: '',
   autoBusy: false, autoEpoch: 0, autoDisabled: false,
-  connectionEpoch: 0, keyCacheTriggered: '', connectedAccount: '',
   refreshing: false,
 };
 
@@ -109,8 +108,6 @@ async function renderMail() {
   content.innerHTML =
     '<div class="ml-root" id="ml-root"><div class="ml-loading">正在加载…</div></div>';
   if (!ML.demo) await mlRefreshAccounts();
-  if (ML.demo) mlBumpConnection();
-  else if (ML.active && ML.connectedAccount !== ML.active) { ML.connectedAccount = ML.active; mlBumpConnection(); }
   await mlPaint();
 }
 
@@ -159,27 +156,8 @@ async function mlRefreshFolders() {
   mlEnsureVisibleFolder();
 }
 
-function mlKeyCacheEnabled() {
-  try { return localStorage.getItem('platform.mail.keyCache.enabled') !== '0'; } catch (e) { return true; }
-}
-function mlSetKeyCacheEnabled(on) {
-  try { localStorage.setItem('platform.mail.keyCache.enabled', on ? '1' : '0'); } catch (e) {}
-  if (on) mlStartKeyCacheOnce();
-}
-function mlBumpConnection() { ML.connectionEpoch = Number(ML.connectionEpoch || 0) + 1; ML.keyCacheTriggered = ''; }
-function mlStartKeyCacheOnce() {
-  if (ML.demo || !mlKeyCacheEnabled() || !ML.active || !ML.displayFolders?.length || typeof MLMailCache === 'undefined' || typeof MLMailCache.syncKeyListInBackground !== 'function') return Promise.resolve(null);
-  if (!ML.folders.length) return Promise.resolve(null);
-  const conn = String(ML.active) + '#' + Number(ML.connectionEpoch || 0);
-  if (ML.keyCacheTriggered === conn) return Promise.resolve(null);
-  ML.keyCacheTriggered = conn;
-  const account = ML.active;
-  return MLMailCache.syncKeyListInBackground(account, {
-    folders: ML.folders, displayFolders: ML.displayFolders,
-    isActive: () => ML.active === account
-  }).catch(() => null);
-}
-function mlStartOfflineCache() { return mlStartKeyCacheOnce(); }
+// Connecting and rendering only load the visible mailbox. Parsed-result caching
+// is owned exclusively by the data-collection execution below.
 
 async function mlPaint() {
   if (ML.demo) {
@@ -200,7 +178,6 @@ async function mlPaint() {
   const folderRefresh = mlRefreshFolders();
   const initialLoad = initialFolder ? mlLoad() : Promise.resolve();
   await folderRefresh;
-  mlStartKeyCacheOnce();
   if (!ML.demo && !ML.autoDisabled && ML.displayFolders?.length) mlStartAutoRefresh();
   mlRepaintTabs(); // Settings may reveal a new account or previously empty selection.
   mlStartAutoRefresh();
@@ -402,8 +379,6 @@ async function mlDoLogin() {
   ML.folder = "INBOX";
   ML.items = [];
   ML.uid = 0;
-  ML.connectedAccount = ML.active;
-  mlBumpConnection();
   mlPaint();
   toast("已登录 " + email);
 }
@@ -495,8 +470,7 @@ async function mlFolderSettings() {
       ML.displayAccount = account;
       if (!demo) await mlRefreshFolders();
       mlEnsureVisibleFolder();
-      mlStartKeyCacheOnce();
-      dialog.close();
+          dialog.close();
       mlRepaintTabs(); mlViewEmpty();
       mlStopAutoRefresh(); mlStartAutoRefresh();
       await mlLoad();
@@ -624,8 +598,6 @@ function mlShell() {
   <div class="ml-bar">
     <span class="ml-acc" title="${mlEsc(mailbox)}">${mlEsc(mailbox)}</span>
     <span id="ml-live-status" role="status" style="font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${mlEsc(ML.liveStatus)}</span>
-    <span id="ml-cache-status" class="ml-cache-status" role="status"></span>
-    <label class="ml-cache-option ml-key-cache-toggle" title="建立连接后后台仅缓存显示文件夹内邮件的邮件名、收件时间、发件人KEY列表，不加载附件"><input type="checkbox" id="ml-key-cache-toggle" ${mlKeyCacheEnabled() ? "checked" : ""} onchange="mlSetKeyCacheEnabled(this.checked)">后台缓存KEY</label>
     <input class="ml-search" id="ml-q" placeholder="搜主题、发件人、正文（回车）" value="${mlEsc(ML.q)}"
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
@@ -647,7 +619,6 @@ function mlShell() {
   </div>`;
   mlRepaintFolders();
   mlViewEmpty();
-  if (typeof MLMailCache !== 'undefined') MLMailCache.paintStatus(ML.active);
   const listEl = document.getElementById("ml-list");
   if (listEl) listEl.addEventListener("scroll", mlOnScroll);
   mlStartAutoRefresh();
@@ -804,7 +775,6 @@ async function mlAutoRefresh() {
       list.scrollTop = oldScroll === 0 ? 0 : (target ? target.offsetTop-anchorOffset : oldScroll);
     }
     mlPaintScrollStatus(); mlRepaintTabs();
-    if (changed) mlStartKeyCacheOnce();
     // Do not clear the opened body, selected mail, draft or search on background refresh.
   } finally { ML.autoBusy = false; if (ML.livePending) queueMicrotask(mlDrainLiveUpdate); }
 }
@@ -824,8 +794,7 @@ async function mlRefreshMailbox(button) {
     if (!button.isConnected || account !== ML.active || demo !== ML.demo) return;
     if (folder !== ML.folder) { ML.uid = 0; mlViewEmpty(); }
     mlRepaintTabs();
-    mlStartKeyCacheOnce();
-    await mlLoad();
+      await mlLoad();
   } finally { ML.refreshing = false; button.disabled = false; button.textContent = label; if (ML.livePending) mlDrainLiveUpdate(); }
 }
 
@@ -1582,7 +1551,7 @@ function mlLogisticsTable(data){
 }
 function mlLogisticsCollection(data){
   const parts=[{folder:'',data:{sources:data.sources,tables:mlLogisticsTable(data)}}],problems=[];
-  for(const body of data.body_tables||[]){try{parts.push({folder:body.folder,data:mlHtmlTableData(body.html,body,true)});}catch(e){problems.push({folder:body.folder,uid:body.uid,subject:body.subject,file:body.file||'邮件正文',message:e.message});}}
+  for(const body of data.body_tables||[]){try{parts.push({folder:body.folder,data:body.data||mlHtmlTableData(body.html,body,true)});}catch(e){problems.push({folder:body.folder,uid:body.uid,subject:body.subject,file:body.file||'邮件正文',message:e.message});}}
   const merged=mlMergeCollections(parts);
   const usedSources=new Set(merged.tables.rows.map(row=>row.source));
   const originalFields=[...usedSources].flatMap(i=>merged.sources[i]?.original_fields||merged.sources[i]?.fields||[]);
@@ -1862,7 +1831,7 @@ function mlCollectOpen() {
       <div class="ml-collect-controls ml-collect-project-controls">
         ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${collectFolders.map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${kind==='shipping_sn'&&f.name===ML.folder?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div></div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}">执行</button></div><div class="ml-time-filter" role="group" aria-label="${label}时间筛选" title="按邮件发送时间筛选，起止日期均包含当天；留空表示不限时间"><span class="ml-time-label">时间筛选</span><input type="date" data-time-from="${kind}" data-project="${kind}" aria-label="${label}开始日期" title="开始日期（含当天）"><span aria-hidden="true">至</span><input type="date" data-time-to="${kind}" data-project="${kind}" aria-label="${label}结束日期" title="结束日期（含当天）"><button class="ml-btn ml-time-clear" type="button" data-time-clear="${kind}" data-project="${kind}" aria-label="清空${label}时间筛选" title="清空${label}时间筛选">清空</button></div></div>`).join('')}
       </div>
-      <div class="ml-collect-status-row"><p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "从本地邮件缓存扫描所选文件夹及全部子文件夹的邮件、普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式，不受分页影响，不访问邮箱服务器、不修改邮件状态。"}</p><label class="ml-cache-option" title="相同模块再次执行相同文件夹时优先读取本机IndexedDB缓存；取消勾选后执行会重新扫描并更新缓存"><input type="checkbox" data-cache-priority checked>优先使用本地缓存</label></div>
+      <div class="ml-collect-status-row"><p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "执行时读取所选文件夹及全部子文件夹的最新邮件列表；按邮件标题、发件人、收件时间生成KEY，命中直接复用解析表格，未命中才读取正文和附件解析并缓存；不修改邮件已读状态。"}</p><span class="ml-cache-option">按邮件KEY自动复用解析缓存</span></div>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
         <button class="ml-btn" type="button" role="tab" id="ml-collect-sn" aria-selected="true" aria-controls="ml-collect-grid" data-key="sn">SN 汇总表</button>
         <button class="ml-btn" type="button" role="tab" id="ml-collect-shipping" aria-selected="false" aria-controls="ml-collect-grid" data-key="shipping" tabindex="-1">发货清单总表</button>
@@ -1897,7 +1866,6 @@ function mlCollectOpen() {
   const pager = dialog.querySelector(".ml-collect-pager");
   const jump=dialog.querySelector('.ml-lingyun-jump'),jumpInput=dialog.querySelector('[data-lingyun-page]'),jumpButton=dialog.querySelector('[data-lingyun-jump]');
   const exportArea=dialog.querySelector('.ml-lingyun-export'),exportButton=dialog.querySelector('[data-lingyun-export]');
-  const cachePriority=dialog.querySelector('[data-cache-priority]');
   const issues = dialog.querySelector('.ml-collect-issues');
   const scopeDetails=dialog.querySelector('.ml-collect-scope'),attachmentDetails=dialog.querySelector('.ml-collect-attachments');
   const livePanel=dialog.querySelector('[data-collect-live]'),liveList=dialog.querySelector('[data-live-list]'),liveCount=dialog.querySelector('[data-live-count]'),copyLogButton=dialog.querySelector('[data-copy-log]');
@@ -1914,7 +1882,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];liveLastProgress='';liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButton.disabled=true;livePanel.hidden=false;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；账号=${account||ML.active||'演示'}；缓存优先=${!demo&&cachePriority.checked?'是':'否'}；页面=${location.href}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；账号=${account||ML.active||'演示'}；缓存方式=逐邮件KEY自动复用；页面=${location.href}`;
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
   copyLogButton.onclick=async()=>{
@@ -1942,10 +1910,10 @@ function mlCollectOpen() {
   const projectForKey=k=>k==='sn'||k==='shipping'?'shipping_sn':k;
   const projectTitle=p=>p==='shipping_sn'?'发货&SN表汇总':p==='logistics'?'跨越物流截图':'凌云商务';
   const pages = { sn: 0, shipping: 0,lingyun:0,logistics:0 };
-  const syncOptions=()=>{const selected=selectedOptions();cachePriority.disabled=busy;for(const input of timeInputs)input.disabled=busy;for(const clear of dialog.querySelectorAll('[data-time-clear]'))clear.disabled=busy;for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
+  const syncOptions=()=>{const selected=selectedOptions();for(const input of timeInputs)input.disabled=busy;for(const clear of dialog.querySelectorAll('[data-time-clear]'))clear.disabled=busy;for(const tab of tabs)tab.hidden=false;for(const button of runButtons){const target=button.dataset.projectRun;button.disabled=busy||!selected.has(target);button.textContent=busy&&runningProject===target?'执行中…':'执行';button.title=busy?'正在执行'+projectTitle(runningProject)+'，请等待完成':!selected.has(target)?'请先选择'+projectTitle(target)+'的文件夹':'执行'+projectTitle(target)+'：所选文件夹及全部子文件夹';}for(const project of projects){const roots=[...project.querySelectorAll('[data-collect-root]:checked')].map(input=>mlFolderLabel(input.dataset.collectRoot));project.querySelector('[data-selected-label]').textContent=roots.length?roots.length+'个：'+roots.join('、'):'请选择文件夹（可多选）';project.querySelector('summary').title=roots.join('、');}};
   function paintDiagnostics(){
     const state=states[projectForKey(key)],report=state?.report;
-    status.textContent=state?.status||'当前任务：'+projectTitle(projectForKey(key))+'。从本地邮件缓存扫描所选文件夹及全部子文件夹的邮件、普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式。仅更新当前任务，其他任务结果保留。';
+    status.textContent=state?.status||'当前任务：'+projectTitle(projectForKey(key))+'。执行时读取所选文件夹及全部子文件夹的最新邮件列表，按邮件KEY复用解析缓存；未命中才解析正文表格、普通附件和正文内嵌文件；支持 XLTX 等 Excel 格式。仅更新当前任务，其他任务结果保留。';
     status.classList.toggle('warn',!!state?.warn);
     issues.hidden=scopeDetails.hidden=attachmentDetails.hidden=true;
     if(!report)return;
@@ -2084,29 +2052,8 @@ function mlCollectOpen() {
     };
     try {
       let r,cacheNote='';
-      if(!demo&&cachePriority.checked){
-        try{
-          const cached=await mlCollectCacheGet(mlCollectCacheKey(account,target));
-          const same=!!cached&&Array.isArray(cached.roots)&&mlCollectCacheRoots(cached.roots).join('\n')===mlCollectCacheRoots(chosen).join('\n')&&mlTimeRangeKey(cached.range)===mlTimeRangeKey(range);
-          if(same&&Number.isFinite(cached.savedAt)&&mlCollectCacheValid(target,cached.data)){
-            if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
-            let cachedData=cached.data,kyNote='';
-            if(target==='shipping_sn'&&!demo){
-              const found=await mlFindLogisticsTableForShipping(states,account,selections().logistics,mlNormalizeTimeRange(ranges.logistics));
-              const enriched=await mlEnrichShippingWithKy(cachedData,found?.table||null,reportProgress);
-              cachedData=enriched.report;kyNote=mlKyEnrichStatusNote(enriched.stats);
-              cachedData=mlEnrichSnWithShippingPo(cachedData).report;
-              if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
-            }
-            states[target]={report:cachedData,warn:false,cached:true,status:projectTitle(target)+' · 已读取本地缓存 · 保存于 '+new Date(cached.savedAt).toLocaleString('zh-CN',{hour12:false})+(range?' · 时间筛选 '+mlTimeRangeText(range):'')+' · 本次未重新扫描；更改文件夹/时间或取消勾选“优先使用本地缓存”后执行可刷新'+kyNote};
-            appendLiveLog({at:Date.now(),message:'已命中本地缓存：'+states[target].status,status:'done'});
-            for(const tabKey of target==='shipping_sn'?['sn','shipping']:[target])pages[tabKey]=0;
-            if(target==='lingyun'){lingyunPages.contains=lingyunPages.other=0;}
-            return;
-          }
-          if(cached)cacheNote=' · 本地缓存对应其他文件夹或时间筛选，已重新扫描并更新';
-        }catch(e){cacheNote=' · 本地缓存读取不可用，已重新扫描（'+e.message+'）';}
-      }
+      // Always enumerate the selected folders again so new mail is not hidden by
+      // an old whole-panel snapshot. Per-mail KEY/value cache avoids re-parsing.
       if (demo) {
         r = { success: true, data: mlDemoCollection(demo) };
       } else {
