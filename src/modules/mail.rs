@@ -672,30 +672,53 @@ fn inventory_metadata(mail:&mail_parser::Message<'_>)->Value{
     let to_addresses:Vec<String>=mail.to().map(|list|list.mailboxes().filter_map(|a|a.address().map(str::to_string)).collect()).unwrap_or_default();
     json!({"business_scan_version":1,"subject":mail.subject().unwrap_or(""),"to":to,"to_addresses":to_addresses,"cc":cc,"cc_addresses":cc_addresses,"body_text":(0..mail.text_body().len()).filter_map(|i|mail.body_text(i)).map(|s|s.into_owned()).collect::<Vec<_>>()})
 }
-fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:bool)->Result<Value,String>{
+fn imap_file_inventory(acc:&Account,folder:&str,uid:u32,tables:bool,business:bool,blobs:bool)->Result<Value,String>{
     let mut session=imap_session(acc,&acc.password)?;
     session.examine(folder).map_err(imap_error)?;
     let fetched=session.uid_fetch(uid.to_string(),"(UID BODY.PEEK[]<0.50331649>)").map_err(imap_error)?;
     let raw=fetched.iter().find(|f|f.uid==Some(uid)).and_then(|f|f.body()).ok_or("服务器没有返回邮件内容")?;
     if raw.len()>48*1024*1024{return Err("邮件超过48MiB，无法扫描文件".into());}
     let mail=mail_parser::MessageParser::new().parse(raw).ok_or("邮件解析失败")?;
-    let files:Vec<_>=mail_file_parts(&mail).iter().enumerate().map(|(index,p)|json!({"index":index,"name":p.attachment_name().unwrap_or("未命名文件"),"size":p.decoded_len(),"inline":p.is_inline(),"content_id":p.content_id()})).collect();
+    let files:Vec<_>=mail_file_parts(&mail).iter().enumerate().map(|(index,p)|{
+        let mut item=json!({"index":index,"name":p.attachment_name().unwrap_or("未命名文件"),"size":p.decoded_len(),"inline":p.is_inline(),"content_id":p.content_id()});
+        if blobs{
+            if p.decoded_len()<=32*1024*1024{
+                let (bytes,problems)=p.decoded_checked();
+                if problems.is_empty()&&bytes.len()<=32*1024*1024{item["blob_b64"]=json!(b64_encode(&bytes));}
+                else{item["blob_error"]=json!("附件超过 32 MiB 或编码损坏，未包含缓存内容");}
+            }else{item["blob_error"]=json!("附件超过 32 MiB，未包含缓存内容");}
+        }
+        item
+    }).collect();
     let bodies:Vec<_>=if tables||business{(0..mail.html_body().len()).filter_map(|i|mail.body_html(i)).filter(|v|business||v.to_ascii_lowercase().contains("<table")).map(|v|v.into_owned()).collect()}else{Vec::new()};
     let mut result=json!({"files":files,"file_scan_version":2,"body_html":bodies,"body_table_scan_version":if tables||business{1}else{0}});
     if business{let metadata=inventory_metadata(&mail);for(key,value)in metadata.as_object().unwrap(){result[key]=value.clone();}}
     let _=session.logout();Ok(result)
 }
 #[derive(Deserialize)]
-pub struct InventoryQ{account:String,folder:String,uid:u32,#[serde(default)]tables:bool,#[serde(default)]business:bool}
+pub struct InventoryQ{account:String,folder:String,uid:u32,#[serde(default)]tables:bool,#[serde(default)]business:bool,#[serde(default)]blobs:bool}
 pub async fn file_inventory(Query(q):Query<InventoryQ>,headers:axum::http::HeaderMap)->Json<ApiResponse<Value>>{
     if headers.get("sec-fetch-site").is_some_and(|v|v!="same-origin"&&v!="none"){return ApiResponse::fail("请在邮箱页面扫描文件");}
     let Some(acc)=active_account().filter(|a|a.id==q.account&&!a.password.is_empty())else{return ApiResponse::fail("邮箱账号已切换");};
     if q.uid==0||q.folder.is_empty()||q.folder.contains(['\r','\n','\0']){return ApiResponse::fail("参数不合法");}
-    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid,q.tables,q.business)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
+    match tokio::task::spawn_blocking(move||imap_file_inventory(&acc,&q.folder,q.uid,q.tables,q.business,q.blobs)).await{Ok(Ok(v))=>ApiResponse::ok(v),Ok(Err(e))=>ApiResponse::fail(e),Err(_)=>ApiResponse::fail("文件扫描失败")}
 }
 
 #[derive(Deserialize)]
 pub struct AttachmentQ { account:String, folder:String, uid:u32, index:usize }
+fn b64_encode(data:&[u8])->String{
+    const T:&[u8;64]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out=String::with_capacity((data.len()+2)/3*4);
+    for chunk in data.chunks(3){
+        let b0=chunk[0] as u32;let b1=chunk.get(1).copied().unwrap_or(0) as u32;let b2=chunk.get(2).copied().unwrap_or(0) as u32;
+        let n=(b0<<16)|(b1<<8)|b2;
+        out.push(T[((n>>18)&63) as usize] as char);
+        out.push(T[((n>>12)&63) as usize] as char);
+        out.push(if chunk.len()>1{T[((n>>6)&63) as usize] as char}else{'='});
+        out.push(if chunk.len()>2{T[(n&63) as usize] as char}else{'='});
+    }
+    out
+}
 fn attachment_filename(name:&str) -> String {
     let safe:String=name.rsplit(['/', '\\']).next().unwrap_or("附件").chars().filter(|c|!c.is_control()).take(180).collect();
     if safe.trim().is_empty() {"附件".into()} else {safe}

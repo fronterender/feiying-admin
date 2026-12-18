@@ -7,6 +7,7 @@ use aes_gcm::aead::{rand_core::RngCore, OsRng};
 use crate::error::ApiResponse;
 const BASE:&str="https://open.feishu.cn";
 const BATCH:usize=200;
+const FIELD_STEP:usize=5;
 fn uuid()->String{let mut b=[0u8;16];OsRng.fill_bytes(&mut b);b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;format!("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15])}
 fn valid(s:&str)->bool{!s.is_empty()&&s.len()<=256&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')}
 fn local(peer:SocketAddr,h:&HeaderMap)->bool{
@@ -185,7 +186,8 @@ struct Session{auth:Auth,base:String,table:String,mappings:Vec<Mapping>,records:
 fn event(s:&mut Session,kind:&str,message:impl Into<String>,rows:usize){s.updated=chrono::Utc::now().timestamp();s.events.push(Event{at:s.updated,kind:kind.into(),message:message.into(),rows,synced:s.next});}
 fn summary(id:&str,s:&Session)->Value{
     let state=if s.acknowledged{"ended"}else if s.done{"completed"}else if s.inflight{"unknown"}else if s.error.is_some(){if s.next>0{"partial_failed"}else{"failed"}}else if s.paused{"paused"}else if s.started{"in_progress"}else{"preview"};
-    json!({"session":id,"created":s.created,"updated":if s.updated>0{s.updated}else{s.created},"base":s.base,"table":s.table,"context":s.context,"state":state,"total":s.records.len(),"synced":s.next,"remaining":s.records.len().saturating_sub(s.next),"new_fields":s.new_fields,"error":s.error,"unknown":s.inflight,"event_count":s.events.len(),"index_column":s.index_column,"index_target":s.index_target,"existing_skipped":s.index_skipped,"index_total":s.index_total})
+    let sync_at=s.events.iter().find(|e|e.kind=="started").map(|e|e.at).unwrap_or(s.created);
+    json!({"session":id,"created":s.created,"sync_at":sync_at,"updated":if s.updated>0{s.updated}else{s.created},"base":s.base,"table":s.table,"context":s.context,"state":state,"total":s.records.len(),"synced":s.next,"remaining":s.records.len().saturating_sub(s.next),"new_fields":s.new_fields,"error":s.error,"unknown":s.inflight,"event_count":s.events.len(),"index_column":s.index_column,"index_target":s.index_target,"existing_skipped":s.index_skipped,"index_total":s.index_total})
 }
 fn sessions()->&'static Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>{static S:OnceLock<Mutex<HashMap<String,Arc<tokio::sync::Mutex<Session>>>>>=OnceLock::new();S.get_or_init(||Mutex::new(HashMap::new()))}
 fn journal(id:&str)->std::path::PathBuf{crate::ws_relay::event_dir().join(if id.starts_with("mail-"){"mail-base-sync"}else{"hana-base-sync"}).join(format!("{id}.json"))}
@@ -301,13 +303,19 @@ async fn advance<F:Fn(&Session)->Result<(),String>>(c:&reqwest::Client,t:&str,ap
             if s.records.is_empty(){s.started=true;s.done=true;s.inflight=false;event(s,"completed","索引列过滤后没有需要新增的记录",0);persist(s)?;return Ok(());}
         }
     }
-    for i in 0..s.mappings.len(){let m=s.mappings[i].clone();if !m.create{continue;}
+    let mut created_now=0usize;
+    for i in 0..s.mappings.len(){
+        let m=s.mappings[i].clone();if !m.create{continue;}
         if let Some(f)=fields.iter().find(|f|f["field_name"]==m.field["field_name"]){s.mappings[i].field=f.clone();s.mappings[i].create=false;continue;}
-        s.started=true;s.inflight=true;event(s,"field_start",format!("开始新增字段：{}",m.field["field_name"].as_str().unwrap_or("")),0);persist(s)?;
+        if created_now>=FIELD_STEP{break;}
+        s.started=true;s.inflight=true;event(s,"field_start",format!("开始新增字段：{}",m.field["field_name"].as_str().unwrap_or("")),0);
         let d=call(c.post(&url).bearer_auth(t).query(&[("client_token",s.batch_key.clone())]).json(&m.field)).await?;
         if d["field"]["field_name"]!=m.field["field_name"]||d["field"]["type"]!=m.field["type"]||d["field"]["field_id"].as_str().is_none(){return Err("新增字段结果不明确，请核对目标表".into());}
-        s.mappings[i].field=d["field"].clone();s.mappings[i].create=false;s.new_fields+=1;s.batch_key=uuid();s.inflight=false;event(s,"field_created",format!("字段已新增：{}",m.field["field_name"].as_str().unwrap_or("")),0);persist(s)?;tokio::time::sleep(Duration::from_millis(160)).await;
+        s.mappings[i].field=d["field"].clone();s.mappings[i].create=false;s.new_fields+=1;s.batch_key=uuid();s.inflight=false;created_now+=1;event(s,"field_created",format!("字段已新增：{}",m.field["field_name"].as_str().unwrap_or("")),0);tokio::time::sleep(Duration::from_millis(160)).await;
     }
+    let remaining_fields=s.mappings.iter().filter(|m|m.create).count();
+    if remaining_fields>0{let msg=format!("已新增 {} 个字段，累计 {} 个，剩余 {} 个字段待新增",created_now,s.new_fields,remaining_fields);event(s,"field_progress",msg,0);persist(s)?;return Ok(());}
+    if created_now>0{persist(s)?;}
     if s.records.is_empty(){s.started=true;s.done=true;s.inflight=false;event(s,"completed","没有需要新增的记录",0);persist(s)?;return Ok(());}
     let end=(s.next+BATCH).min(s.records.len());s.started=true;s.inflight=true;event(s,"batch_start",format!("开始追加第{}–{}行（尚未确认写入）",s.next+1,end),end-s.next);persist(s)?;
     let d=call(c.post(format!("{api}/open-apis/bitable/v1/apps/{}/tables/{}/records/batch_create",s.base,s.table)).bearer_auth(t).query(&[("client_token",s.batch_key.clone())]).json(&json!({"records":s.records[s.next..end]}))).await?;
@@ -347,7 +355,7 @@ pub async fn history(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
         let dir=crate::ws_relay::event_dir().join(if mail{"mail-base-sync"}else{"hana-base-sync"});
         match std::fs::read_dir(&dir){Ok(entries)=>{for entry in entries{let path=entry.map_err(|_|"历史目录读取失败")?.path();if path.extension().and_then(|x|x.to_str())==Some("json"){if let Some(id)=path.file_stem().and_then(|x|x.to_str()).filter(|s|valid(s)){ids.insert(id.into());}}}},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(_)=>return Err("历史目录不可读取，未按空历史处理".into())}
         let mut rows=Vec::new();let mut unreadable=0;
-        for id in ids{if id.starts_with("mail-")!=mail{continue;}match session(&id){Ok(arc)=>{let s=arc.lock().await;if q.credential.is_empty()||s.auth.credential==q.credential{rows.push(summary(&id,&s));}},Err(_)=>unreadable+=1}}
+        for id in ids{if id.starts_with("mail-")!=mail{continue;}match session(&id){Ok(arc)=>{let s=arc.lock().await;if !s.started&&!s.done&&s.next==0&&s.error.is_none()&&!s.acknowledged{continue;}if q.credential.is_empty()||s.auth.credential==q.credential{rows.push(summary(&id,&s));}},Err(_)=>unreadable+=1}}
         let mut data=history_rows(rows,q.offset);data["unreadable"]=json!(unreadable);Ok(data)
     }.await)
 }

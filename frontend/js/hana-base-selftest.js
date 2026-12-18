@@ -26,7 +26,7 @@ async function runHanaBaseSelftest(){
  const settle=async pred=>{for(let i=0;i<200;i++){if(pred())return;await new Promise(r=>setTimeout(r,10));}throw Error('Test timeout')};
  try{
  check('快照包含全部字段并保留编号前导零',()=>{const s=hanaBaseSnapshot();return s.columns.length===3&&s.rows.length===2&&s.rows[0][0]==='0000000001'&&s.rows[0][2]==='secret'});
- HANA_DEMO=true;check('测试数据默认禁止写入',()=>{try{hanaBaseSnapshot();return false}catch{return true}});check('明确确认后测试快照保留数据及标记',()=>{const s=hanaBaseSnapshot({allowTest:true});return s.test_data===true&&s.simulation===false&&s.rows.length===2&&s.rows[0][0]==='0000000001'});HANA_DEMO=false;
+ HANA_DEMO=true;check('测试数据无需二次确认，默认同步快照保留数据及标记',()=>{const s=hanaBaseSnapshot();return s.test_data===true&&s.simulation===false&&s.rows.length===2&&s.rows[0][0]==='0000000001'});check('测试快照显式允许参数保持兼容',()=>{const s=hanaBaseSnapshot({allowTest:true});return s.test_data===true&&s.rows.length===2});HANA_DEMO=false;
  check('飞书链接解析不接受外部网站',()=>{try{hanaBaseToken('https://evil.example/base/foo');return false}catch{return hanaBaseToken('https://example.feishu.cn/base/basefixture?table=x')==='basefixture'}});
  localStorage.removeItem('platform.sap.base.target.v1:conn-a');localStorage.removeItem('platform.sap.base.target.v1:conn-b');localStorage.removeItem('platform.sap.base.target.v1:demo');
  await hanaBaseOpen();const d=document.querySelector('.hana-base-dialog'),el=s=>d.querySelector('[data-'+s+']');
@@ -47,7 +47,7 @@ async function runHanaBaseSelftest(){
  check('结束后禁止重复点击同一同步',()=>el('start').disabled);
  check('弹窗有同步数据和同步历史两个页签',()=>!!el('tab-history')&&el('history-panel').hidden&&!el('sync-panel').hidden);
  await el('tab-history').onclick();
- check('历史展示事件目标、状态和数据量',()=>!el('history-panel').hidden&&el('sync-panel').hidden&&el('history-list').textContent.includes('模拟SAP同步表')&&el('history-list').textContent.includes('已确认 2 行')&&el('history-list').textContent.includes('新增字段 1 个'));
+ check('历史仅展示一次同步时间和同步数据量',()=>!el('history-panel').hidden&&el('sync-panel').hidden&&el('history-list').textContent.includes('模拟SAP同步表')&&el('history-list').textContent.includes('已同步 2 / 2 行')&&!el('history-list').textContent.includes('新增字段'));
  await el('history-list').querySelector('button').onclick();
  check('可查看同步事件和每次确认的数据量',()=>el('history-detail').textContent.includes('用户确认开始同步')&&el('history-detail').textContent.includes('本事件 2 行')&&el('history-detail').textContent.includes('累计 2 行'));
  el('tab-sync').onclick();check('切回同步页保留原目标与表单',()=>!el('sync-panel').hidden&&el('history-panel').hidden&&el('table').value==='tblfixture'&&writes===2);
@@ -85,6 +85,9 @@ async function runHanaBaseSelftest(){
  be('close').click();
  check('同步中关闭立即移除弹窗并提示后台继续',()=>!document.querySelector('.hana-base-dialog')&&lastToast.includes('同步将在后台继续'));
  check('关闭后当前同步请求仍处于后台执行',()=>writes===beforeBg+1&&execStarted);
+ await hanaBaseOpen();const pg=document.querySelector('.hana-base-progress');
+ check('同步进行中再次点击同步仅显示进度且不开启新同步',()=>!!pg&&pg.querySelector('[data-progress-line]')?.textContent.includes('同步中')&&!pg.querySelector('[data-start]')&&writes===beforeBg+1);
+ if(pg)pg.querySelector('[data-progress-close]')?.click();
  releaseExecute();await runPromise;
  check('关闭后同步继续完成全部批次且不丢失进度',()=>writes===beforeBg+2&&JSON.stringify(offsets.slice(-2))==='[0,1]'&&lastToast.includes('后台同步完成')&&lastToast.includes('2 / 2')&&localStorage.getItem('hana-base-selftest-session-v1')===null);
  await hanaBaseOpen();
@@ -92,9 +95,9 @@ async function runHanaBaseSelftest(){
  qe('credential').value='fixture';await qe('credential').onchange();
  qe('base-input').value='https://example.feishu.cn/base/basefixture';qe('base-input').dispatchEvent(new Event('change',{bubbles:true}));await settle(()=>!qe('table').disabled);
  qe('table').value='tblfixture';await qe('table').onchange();
- HANA_LAST_DATA=null;queryCalls=0;const beforeImmediate=writes,previewsBefore=previews;
+ HANA_LAST_DATA={columns:['OLD'],rows:[['旧数据']]};HANA_RESULT_TABLE='ZBSEGAI';queryCalls=0;const beforeImmediate=writes,previewsBefore=previews;
  await qe('start').onclick();
- check('立即同步无需手点查询和预览，自动读取当前表并直接写入',()=>queryCalls===1&&previews===previewsBefore+1&&writes===beforeImmediate+2&&qe('status').textContent.includes('同步完成')&&qe('preview-button').hidden);
+ check('立即同步始终按查询条数重新读取最新表并直接增量写入，不复用旧查询结果',()=>queryCalls===1&&previews===previewsBefore+1&&writes===beforeImmediate+2&&qe('status').textContent.includes('同步完成')&&qe('preview-button').hidden);
  qd.close();qd.dispatchEvent(new Event('close'));
  HANA_EDIT_ID='conn-a';localStorage.removeItem('platform.sap.base.target.v1:conn-a');localStorage.removeItem('platform.sap.base.target.v1:conn-b');
  await hanaBaseOpen();let cd=document.querySelector('.hana-base-dialog');const ce=s=>cd.querySelector('[data-'+s+']');
@@ -111,10 +114,8 @@ async function runHanaBaseSelftest(){
  check('不同连接不使用其他连接的历史目标',()=>ob('credential').value===''&&ob('base-input').value===''&&ob('base').value===''&&ob('table').disabled);
  cd.close();cd.dispatchEvent(new Event('close'));HANA_EDIT_ID='conn-a';
  localStorage.removeItem('platform.sap.base.target.v1:demo');
- HANA_DEMO=true;await hanaBaseOpen();const testDialog=document.querySelector('.hana-base-dialog'),te=s=>testDialog.querySelector('[data-'+s+']');const oldWrites=writes;te('credential').value='fixture';await te('credential').onchange();te('base-input').value='https://example.feishu.cn/base/basefixture';te('base-input').dispatchEvent(new Event('change',{bubbles:true}));await settle(()=>!te('table').disabled);te('table').value='tblfixture';await te('table').onchange();await te('preview-button').onclick();check('测试弹窗明确确认默认未勾选且不能预览写入',()=>{const ok=!te('test-consent').hidden&&!te('allow-test').checked&&te('start').disabled&&writes===oldWrites&&te('status').textContent.includes('明确勾选');if(!ok)throw Error(JSON.stringify({hidden:te('test-consent').hidden,checked:te('allow-test').checked,disabled:te('start').disabled,writes,oldWrites}));return true;});
- te('allow-test').checked=true;te('allow-test').onchange();await te('preview-button').onclick();check('明确确认测试数据后可预览但未自动写入',()=>!te('start').disabled&&writes===oldWrites&&te('preview').textContent.includes('本次 2 行')&&lastTestPreview?.test_data===true&&lastTestPreview?.context?.source.includes('[测试数据]'));
- te('allow-test').checked=false;te('allow-test').onchange();check('取消测试确认立即失效原计划',()=>te('start').disabled&&writes===oldWrites);
- te('allow-test').checked=true;te('allow-test').onchange();await te('preview-button').onclick();await te('start').onclick();check('重新确认后可将测试数据追加到多维表格',()=>writes===oldWrites+2&&te('status').textContent.includes('同步完成')&&te('status').textContent.includes('2 / 2'));testDialog.close();HANA_DEMO=false;
+ HANA_DEMO=true;await hanaBaseOpen();const testDialog=document.querySelector('.hana-base-dialog'),te=s=>testDialog.querySelector('[data-'+s+']');const oldWrites=writes;te('credential').value='fixture';await te('credential').onchange();te('base-input').value='https://example.feishu.cn/base/basefixture';te('base-input').dispatchEvent(new Event('change',{bubbles:true}));await settle(()=>!te('table').disabled);te('table').value='tblfixture';await te('table').onchange();await te('preview-button').onclick();check('测试弹窗已移除确认复选框并可无需二次确认预览',()=>!te('test-consent')&&!te('allow-test')&&!te('start').disabled&&writes===oldWrites&&te('preview').textContent.includes('本次 2 行')&&lastTestPreview?.test_data===true&&lastTestPreview?.context?.source.includes('[测试数据]'));
+ await te('start').onclick();check('测试数据默认直接追加到多维表格',()=>writes===oldWrites+2&&te('status').textContent.includes('同步完成')&&te('status').textContent.includes('2 / 2'));testDialog.close();HANA_DEMO=false;
  document.getElementById('summary').textContent=pass+' / '+total+' 项通过';
  }catch(e){document.getElementById('summary').textContent='自测未完成：'+e.message;}
 }

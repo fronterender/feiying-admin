@@ -131,7 +131,7 @@ function openTools(tab) {
               <div id="hana-tables" class="hana-tables"><div class="log-empty">测试连接通过后会自动加载模式和表</div></div>
             </div>
             <div class="hana-main">
-              <div class="hana-tbl-head" id="hana-tbl-head">选择表后查看字段，点击查询读取数据</div>
+              <div class="hana-tbl-head" id="hana-tbl-head">选择表后查看字段，点击「同步多维表格」读取最新数据</div>
               <div class="hana-query-actions">
                 <div class="hana-query-controls">
                 <label for="hana-row-limit">查询条数</label>
@@ -139,9 +139,8 @@ function openTools(tab) {
                 <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"><option value="5000"><option value="10000"><option value="20000"></datalist>
                 <button type="button" class="btn btn-light" id="hana-demo-toggle" onclick="hanaToggleDemo()" title="加载仅用于预览的模拟 SAP 表数据，不连接真实数据库">加载测试数据</button>
                 <button type="button" class="btn btn-light" id="hana-field-map" disabled onclick="hanaFieldMapping()">字段映射</button>
-                <button type="button" class="btn btn-primary" id="hana-table-query" disabled onclick="hanaQueryTable()">查询</button>
                 </div>
-                <span>只读查询 · 按指定条数查询 · 显示全部字段</span>
+                <span>同步时按查询条数读取最新数据 · 显示全部字段</span>
                 <span class="hana-filter-summary" id="hana-filter-summary" role="status"></span>
               </div>
               <div id="hana-result" class="hana-result"></div>
@@ -868,7 +867,7 @@ function hanaColumnsHtml() {
 }
 function hanaPaintTableResult() {
   hanaPaintFilterSummary();
-  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">测试数据 · 仅在当前页面内存中，不连接真实SAP。同步到多维表格需在弹窗明确勾选允许写入测试数据</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">输入查询条数后点击「查询」读取数据。</div>'));
+  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">测试数据 · 仅在当前页面内存中，不连接真实SAP。同步到多维表格时会直接追加测试数据</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">点击「同步多维表格」时自动按查询条数读取当前表最新数据。</div>'));
 }
 function hanaFieldMapping() {
   if (!HANA_TABLE) return toast('请先选择表');

@@ -29,6 +29,7 @@ const ML = {
   readData: null,
   noticeSeen: new Set(), noticeAccount: '',
   autoBusy: false, autoEpoch: 0, autoDisabled: false,
+  connectionEpoch: 0, keyCacheTriggered: '', connectedAccount: '',
   refreshing: false,
 };
 
@@ -108,6 +109,8 @@ async function renderMail() {
   content.innerHTML =
     '<div class="ml-root" id="ml-root"><div class="ml-loading">正在加载…</div></div>';
   if (!ML.demo) await mlRefreshAccounts();
+  if (ML.demo) mlBumpConnection();
+  else if (ML.active && ML.connectedAccount !== ML.active) { ML.connectedAccount = ML.active; mlBumpConnection(); }
   await mlPaint();
 }
 
@@ -156,15 +159,27 @@ async function mlRefreshFolders() {
   mlEnsureVisibleFolder();
 }
 
-function mlStartOfflineCache(force = false) {
-  if (ML.demo || ML.autoDisabled || !ML.active || !ML.displayFolders?.length || typeof MLMailCache === 'undefined') return Promise.resolve(null);
+function mlKeyCacheEnabled() {
+  try { return localStorage.getItem('platform.mail.keyCache.enabled') !== '0'; } catch (e) { return true; }
+}
+function mlSetKeyCacheEnabled(on) {
+  try { localStorage.setItem('platform.mail.keyCache.enabled', on ? '1' : '0'); } catch (e) {}
+  if (on) mlStartKeyCacheOnce();
+}
+function mlBumpConnection() { ML.connectionEpoch = Number(ML.connectionEpoch || 0) + 1; ML.keyCacheTriggered = ''; }
+function mlStartKeyCacheOnce() {
+  if (ML.demo || !mlKeyCacheEnabled() || !ML.active || !ML.displayFolders?.length || typeof MLMailCache === 'undefined' || typeof MLMailCache.syncKeyListInBackground !== 'function') return Promise.resolve(null);
   if (!ML.folders.length) return Promise.resolve(null);
+  const conn = String(ML.active) + '#' + Number(ML.connectionEpoch || 0);
+  if (ML.keyCacheTriggered === conn) return Promise.resolve(null);
+  ML.keyCacheTriggered = conn;
   const account = ML.active;
-  return MLMailCache.syncInBackground(account, {
-    force, folders: ML.folders, displayFolders: ML.displayFolders,
+  return MLMailCache.syncKeyListInBackground(account, {
+    folders: ML.folders, displayFolders: ML.displayFolders,
     isActive: () => ML.active === account
   }).catch(() => null);
 }
+function mlStartOfflineCache() { return mlStartKeyCacheOnce(); }
 
 async function mlPaint() {
   if (ML.demo) {
@@ -185,7 +200,7 @@ async function mlPaint() {
   const folderRefresh = mlRefreshFolders();
   const initialLoad = initialFolder ? mlLoad() : Promise.resolve();
   await folderRefresh;
-  mlStartOfflineCache(false);
+  mlStartKeyCacheOnce();
   if (!ML.demo && !ML.autoDisabled && ML.displayFolders?.length) mlStartAutoRefresh();
   mlRepaintTabs(); // Settings may reveal a new account or previously empty selection.
   mlStartAutoRefresh();
@@ -387,6 +402,8 @@ async function mlDoLogin() {
   ML.folder = "INBOX";
   ML.items = [];
   ML.uid = 0;
+  ML.connectedAccount = ML.active;
+  mlBumpConnection();
   mlPaint();
   toast("已登录 " + email);
 }
@@ -478,7 +495,7 @@ async function mlFolderSettings() {
       ML.displayAccount = account;
       if (!demo) await mlRefreshFolders();
       mlEnsureVisibleFolder();
-      mlStartOfflineCache(true);
+      mlStartKeyCacheOnce();
       dialog.close();
       mlRepaintTabs(); mlViewEmpty();
       mlStopAutoRefresh(); mlStartAutoRefresh();
@@ -608,6 +625,7 @@ function mlShell() {
     <span class="ml-acc" title="${mlEsc(mailbox)}">${mlEsc(mailbox)}</span>
     <span id="ml-live-status" role="status" style="font-size:12px;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${mlEsc(ML.liveStatus)}</span>
     <span id="ml-cache-status" class="ml-cache-status" role="status"></span>
+    <label class="ml-cache-option ml-key-cache-toggle" title="建立连接后后台仅缓存显示文件夹内邮件的邮件名、收件时间、发件人KEY列表，不加载附件"><input type="checkbox" id="ml-key-cache-toggle" ${mlKeyCacheEnabled() ? "checked" : ""} onchange="mlSetKeyCacheEnabled(this.checked)">后台缓存KEY</label>
     <input class="ml-search" id="ml-q" placeholder="搜主题、发件人、正文（回车）" value="${mlEsc(ML.q)}"
            onkeydown="if(event.key==='Enter'){event.preventDefault();mlSearch();}">
     <div class="ml-gap"></div>
@@ -786,7 +804,7 @@ async function mlAutoRefresh() {
       list.scrollTop = oldScroll === 0 ? 0 : (target ? target.offsetTop-anchorOffset : oldScroll);
     }
     mlPaintScrollStatus(); mlRepaintTabs();
-    if (changed) mlStartOfflineCache(false);
+    if (changed) mlStartKeyCacheOnce();
     // Do not clear the opened body, selected mail, draft or search on background refresh.
   } finally { ML.autoBusy = false; if (ML.livePending) queueMicrotask(mlDrainLiveUpdate); }
 }
@@ -806,7 +824,7 @@ async function mlRefreshMailbox(button) {
     if (!button.isConnected || account !== ML.active || demo !== ML.demo) return;
     if (folder !== ML.folder) { ML.uid = 0; mlViewEmpty(); }
     mlRepaintTabs();
-    mlStartOfflineCache(true);
+    mlStartKeyCacheOnce();
     await mlLoad();
   } finally { ML.refreshing = false; button.disabled = false; button.textContent = label; if (ML.livePending) mlDrainLiveUpdate(); }
 }
@@ -1833,7 +1851,7 @@ function mlCollectOpen() {
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
   dialog.dataset.collectVersion='6.34';
-  dialog.title='邮件数据收集 6.34 · 从本地邮件缓存扫描，支持起止日期、面板导出与缓存';
+  dialog.title='邮件数据收集 6.35 · 从本地邮件缓存扫描，支持执行详情日志、起止日期、面板导出与缓存';
   const collectFolders = mlVisibleFolders();
   dialog.innerHTML = `
     <form class="ml-collect-form">
@@ -1856,6 +1874,10 @@ function mlCollectOpen() {
         <button class="ml-btn" type="button" role="tab" id="ml-lingyun-other" data-lingyun-filter="other" aria-selected="false" aria-controls="ml-collect-grid" tabindex="-1">不包含 amyliang@tencent.com（0）</button>
       </div>
       <div class="ml-lingyun-export"><button class="ml-btn" type="button" data-lingyun-export disabled>导出当前面板 Excel</button></div>
+      <section class="ml-collect-live" data-collect-live hidden aria-label="执行详情">
+        <div class="ml-collect-live-head"><strong>执行详情</strong><span data-live-count></span><button class="ml-btn ml-copy-log" type="button" data-copy-log disabled>复制 LOG</button></div>
+        <ol class="ml-collect-live-list" data-live-list></ol>
+      </section>
       <div class="ml-collect-grid" id="ml-collect-grid" role="tabpanel" aria-labelledby="ml-collect-sn" tabindex="0"></div>
       <div class="ml-collect-pager" hidden>
         <button type="button" class="ml-btn" data-step="-1">上一页</button>
@@ -1878,6 +1900,30 @@ function mlCollectOpen() {
   const cachePriority=dialog.querySelector('[data-cache-priority]');
   const issues = dialog.querySelector('.ml-collect-issues');
   const scopeDetails=dialog.querySelector('.ml-collect-scope'),attachmentDetails=dialog.querySelector('.ml-collect-attachments');
+  const livePanel=dialog.querySelector('[data-collect-live]'),liveList=dialog.querySelector('[data-live-list]'),liveCount=dialog.querySelector('[data-live-count]'),copyLogButton=dialog.querySelector('[data-copy-log]');
+  let liveLogs=[],liveLogging=false,liveLastProgress='',liveMeta='',unsubMailLog=()=>{};
+  const appendLiveLog=(entry,local=false)=>{
+    if(!entry)return;const message=String(entry.message||'').trim();if(!message)return;
+    const rec={at:Number(entry.at)||Date.now(),message,status:entry.status||entry.kind||'info'};
+    liveLogs.push(rec);if(liveLogs.length>4000)liveLogs.splice(0,liveLogs.length-4000);
+    const li=document.createElement('li');li.className='ml-live-item ml-live-'+rec.status;
+    const timeEl=document.createElement('time');timeEl.textContent=new Date(rec.at).toLocaleTimeString('zh-CN',{hour12:false});
+    const msgEl=document.createElement('span');msgEl.textContent=message;li.append(timeEl,msgEl);liveList.append(li);
+    while(liveList.children.length>300)liveList.firstElementChild.remove();
+    liveList.scrollTop=liveList.scrollHeight;liveCount.textContent='共 '+liveLogs.length+' 条';copyLogButton.disabled=false;
+  };
+  const beginLiveRun=(target,chosen,range)=>{
+    liveLogging=true;liveLogs=[];liveLastProgress='';liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButton.disabled=true;livePanel.hidden=false;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；账号=${account||ML.active||'演示'}；缓存优先=${!demo&&cachePriority.checked?'是':'否'}；页面=${location.href}`;
+    appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
+  };
+  copyLogButton.onclick=async()=>{
+    const text=['=== 邮件数据收集执行日志 ===','任务：'+liveMeta,'当前状态：'+(states[runningProject]?.status||''),'--- 日志 ---',...liveLogs.map(r=>new Date(r.at).toLocaleString('zh-CN',{hour12:false})+' '+r.message)].join('\n');
+    let copied=false;try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);copied=true;}}catch(e){}
+    if(!copied){try{const ta=document.createElement('textarea');ta.value=text;ta.style.position='fixed';ta.style.left='-9999px';dialog.append(ta);ta.select();copied=document.execCommand('copy');ta.remove();}catch(e){}}
+    toast(copied?'执行日志已复制，可以直接粘贴发给助手排查':'复制失败，请手动选中日志复制');
+  };
+  if(typeof MLMailCache!=='undefined'&&typeof MLMailCache.onLog==='function')unsubMailLog=MLMailCache.onLog((rec,acct)=>{if(liveLogging&&String(acct)===String(account))appendLiveLog(rec);});
   const tabs = [...dialog.querySelectorAll(".ml-collect-tabs:not(.ml-lingyun-tabs) [role=tab]")];
   const lingyunTablist=dialog.querySelector('.ml-lingyun-tabs'),lingyunTabs=[...lingyunTablist.querySelectorAll('[role=tab]')];
   let lingyunFilter='contains';const lingyunPages={contains:0,other:0};
@@ -1989,7 +2035,7 @@ function mlCollectOpen() {
   dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab=key;try{if(busy)throw Error('当前归集正在执行，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',source:titles[tab],cacheKey:mlBaseCacheKey(account,tab),snapshot:()=>mlBaseSnapshot(states[projectForKey(tab)]?.report,tab,titles[tab],demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
   dialog.querySelector("[data-ky-query]").onclick = () => mlKyQueryOpen();
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
-  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  dialog.addEventListener("close", () => { liveLogging=false;unsubMailLog();dialog.remove(); }, { once: true });
   for (const tab of tabs) {
     tab.onclick = () => { key = tab.dataset.key; paint(); };
     tab.onkeydown = (event) => {
@@ -2031,6 +2077,11 @@ function mlCollectOpen() {
     folderChoices.forEach(o=>o.disabled=true);projects.forEach(p=>p.open=false);
     runButtons.forEach(button=>button.disabled=true);
     paint();
+    beginLiveRun(target,chosen,range);
+    const reportProgress=text=>{
+      states[target].status=text;if(projectForKey(key)===target)paintDiagnostics();
+      if(liveLogging){const brief=String(text||'').replace(/ · 已等待 .*$/,'');if(brief&&brief!==liveLastProgress){liveLastProgress=brief;appendLiveLog({at:Date.now(),message:'[进度] '+brief,status:brief.includes('等待')?'wait':'progress'});}}
+    };
     try {
       let r,cacheNote='';
       if(!demo&&cachePriority.checked){
@@ -2042,12 +2093,13 @@ function mlCollectOpen() {
             let cachedData=cached.data,kyNote='';
             if(target==='shipping_sn'&&!demo){
               const found=await mlFindLogisticsTableForShipping(states,account,selections().logistics,mlNormalizeTimeRange(ranges.logistics));
-              const enriched=await mlEnrichShippingWithKy(cachedData,found?.table||null,text=>{states[target].status=text;if(projectForKey(key)===target)paintDiagnostics();});
+              const enriched=await mlEnrichShippingWithKy(cachedData,found?.table||null,reportProgress);
               cachedData=enriched.report;kyNote=mlKyEnrichStatusNote(enriched.stats);
               cachedData=mlEnrichSnWithShippingPo(cachedData).report;
               if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
             }
             states[target]={report:cachedData,warn:false,cached:true,status:projectTitle(target)+' · 已读取本地缓存 · 保存于 '+new Date(cached.savedAt).toLocaleString('zh-CN',{hour12:false})+(range?' · 时间筛选 '+mlTimeRangeText(range):'')+' · 本次未重新扫描；更改文件夹/时间或取消勾选“优先使用本地缓存”后执行可刷新'+kyNote};
+            appendLiveLog({at:Date.now(),message:'已命中本地缓存：'+states[target].status,status:'done'});
             for(const tabKey of target==='shipping_sn'?['sn','shipping']:[target])pages[tabKey]=0;
             if(target==='lingyun'){lingyunPages.contains=lingyunPages.other=0;}
             return;
@@ -2058,7 +2110,7 @@ function mlCollectOpen() {
       if (demo) {
         r = { success: true, data: mlDemoCollection(demo) };
       } else {
-        r = {success:true,data:await mlCollectProjects(account,selection,text=>{states[target].status=text;if(projectForKey(key)===target)paintDiagnostics();})};
+        r = {success:true,data:await mlCollectProjects(account,selection,reportProgress)};
       }
       if (!r?.success || !r.data) throw new Error(r?.message || "数据收集失败");
       if (!dialog.open || !dialog.isConnected || account !== ML.active || demo !== ML.demo) return;
@@ -2066,7 +2118,7 @@ function mlCollectOpen() {
       let kyNote='';
       if(target==='shipping_sn'&&!demo){
         const found=await mlFindLogisticsTableForShipping(states,account,selections().logistics,mlNormalizeTimeRange(ranges.logistics));
-        const enriched=await mlEnrichShippingWithKy(data,found?.table||null,text=>{states[target].status=text;if(projectForKey(key)===target)paintDiagnostics();});
+        const enriched=await mlEnrichShippingWithKy(data,found?.table||null,reportProgress);
         data=enriched.report;kyNote=mlKyEnrichStatusNote(enriched.stats);
         data=mlEnrichSnWithShippingPo(data).report;
       }
@@ -2086,11 +2138,13 @@ function mlCollectOpen() {
         (logistics?` · 正文表格内容 ${data.body_tables?.length||0} 份 · 物流表格 ${data.logistics?.rows?.length||0} 行`:'')+
         (target==='lingyun'?` · 标题匹配 ${data.matched_mail||0} 封 · 含指定抄送 ${data.lingyun?.groups?.[0]?.count||0} 条 · 无抄送或不含 ${data.lingyun?.groups?.[1]?.count||0} 条 · 每封邮件一条记录${data.metadata_missing?' · '+data.metadata_missing+' 封邮件未返回完整收件/抄送元数据，只显示已取得的邮箱；空抄送不代表确认没有抄送人，需运行新版后端补全':''}`:'')+
         (data.issue_count ? ` · 有 ${data.issue_count} 项未完成：${data.issues?.[0]?.message||'请查看下方原因'}` : "")+(range?` · 时间筛选 ${mlTimeRangeText(range)}（仅保留发送时间在范围内的记录；起点/终点均含当天）`:'')+kyNote+cacheOut+cacheNote;
+      appendLiveLog({at:Date.now(),message:'任务完成：'+states[target].status,status:states[target].warn?'partial':'done'});
       if(projectForKey(key)===target)paintDiagnostics();
     } catch (e) {
       states[target]={...previous,warn:true,status:e instanceof SyntaxError||e instanceof TypeError?'无法读取本机服务响应；此任务上次结果及其他任务结果均已保留。':e.message};
+      appendLiveLog({at:Date.now(),message:'任务失败：'+states[target].status,status:'error'});
     } finally {
-      busy = false;runningProject=null;
+      busy = false;runningProject=null;liveLogging=false;
       folderChoices.forEach(o=>o.disabled=false);syncOptions();
       if (dialog.open && dialog.isConnected) paint();
     }

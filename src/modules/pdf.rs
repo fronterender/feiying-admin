@@ -224,10 +224,14 @@ fn load_index() -> Vec<PdfDoc> {
 }
 
 fn save_index(list: &[PdfDoc]) -> Result<(), String> {
+    use std::io::Write;
     let s = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(index_path().with_extension("json-writing"), s).map_err(|e|format!("写索引失败：{e}"))?;
-    std::fs::File::open(index_path().with_extension("json-writing")).and_then(|f|f.sync_all()).map_err(|e|format!("索引持久化失败：{e}"))?;
-    std::fs::rename(index_path().with_extension("json-writing"),index_path()).map_err(|e|format!("索引提交未确认：{e}"))
+    let tmp = index_path().with_extension("json-writing");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|e| format!("写索引失败：{e}"))?;
+    f.write_all(s.as_bytes()).map_err(|e| format!("写索引失败：{e}"))?;
+    f.sync_all().map_err(|e| format!("索引持久化失败：{e}"))?;
+    drop(f);
+    std::fs::rename(&tmp, index_path()).map_err(|e| format!("索引提交未确认：{e}"))
 }
 
 /// 去掉 .pdf / .docx 后缀，拿来当默认项目名。
@@ -713,6 +717,7 @@ fn saved_revision_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str,q:&SaveR
     f.write_all(serde_json::to_string_pretty(&updated).map_err(|e|e.to_string())?.as_bytes()).and_then(|_|f.sync_all()).map_err(|_|"保存索引未确认，结果需核对")?;
     std::fs::rename(&temp,dir.join("index.json")).map_err(|_|"版本索引提交未确认，请核对，不要重复创建")?;
     *list=updated;
+    #[cfg(unix)]
     std::fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|_|"版本索引持久化结果未确认，请核对后重发同一请求")?;
     Ok(json!({"version":ver,"current":next,"latestCurrent":next,"saved":true,"requestId":q.request_id,"reused":false}))
 }
