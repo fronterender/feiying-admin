@@ -57,7 +57,8 @@ function hanaBasePicker(select){
 }
 const HANA_BASE_SESSION_KEY=location.pathname.endsWith('/hana-base-selftest.html')?'hana-base-selftest-session-v1':'hana-base-pending-session-v1'; // Opaque handle only, never rows or credentials.
 let HANA_BASE_ACTIVE=null;
-function hanaBaseShowProgress(){
+const HANA_MAIL_BASE_ACTIVE=new Map();
+function hanaBaseShowProgress(active=null){
   if(document.querySelector('.hana-base-progress'))return;
   const host=document.querySelector('#tool-panel-hana')||document.body;
   const d=document.createElement('dialog');d.className='hana-alias-dialog hana-base-dialog hana-base-progress';
@@ -65,17 +66,24 @@ function hanaBaseShowProgress(){
   host.append(d);d.showModal();
   const line=d.querySelector('[data-progress-line]'),detail=d.querySelector('[data-progress-detail]');
   let timer=null;
-  const paint=()=>{const a=HANA_BASE_ACTIVE;if(!a){line.textContent='当前没有正在进行的同步';detail.textContent='';return;}const state=a.error?'同步异常':a.done?'同步完成':a.paused?'已停止后续批次':'同步中';line.textContent=`${state} · 已确认 ${Number(a.offset)||0} / ${Number(a.total)||0} 行`;detail.textContent=a.error||a.message||'';};
+  const paint=()=>{const a=active||HANA_BASE_ACTIVE;if(!a){line.textContent='当前没有正在进行的同步';detail.textContent='';return;}const state=a.error?'同步异常':a.done?'同步完成':a.paused?'已停止后续批次':'同步中';line.textContent=`${state} · 已确认 ${Number(a.offset)||0} / ${Number(a.total)||0} 行`;detail.textContent=a.error||a.message||'';};
   const close=()=>{if(timer)clearInterval(timer);try{if(d.open)d.close();}catch{}if(d.isConnected)d.remove();};
   d.querySelector('[data-progress-close]').onclick=close;d.addEventListener('cancel',e=>{e.preventDefault();close();});
   paint();timer=setInterval(paint,400);
 }
+function hanaBaseMailConfigValue(saved,target){
+  const value={...target,source:'发货清单总表',sync_mode:'append',savedAt:Date.now()};
+  if(saved?.pending)value.pending=saved.pending;
+  return value;
+}
 async function hanaBaseOpen(options={}){
   if(document.querySelector('.hana-base-dialog'))return;
   const isMail=options.module==='mail',snapshotFor=options.snapshot||(()=>hanaBaseSnapshot({allowTest:true})),sourceName=options.source||'SAP查询',cacheKey=options.cacheKey||'';
+  const configOnly=isMail&&options.configOnly!==false;
+  if(!configOnly&&isMail&&HANA_MAIL_BASE_ACTIVE.get(cacheKey)?.running){hanaBaseShowProgress(HANA_MAIL_BASE_ACTIVE.get(cacheKey));return;}
   if(!isMail&&HANA_BASE_ACTIVE?.running){hanaBaseShowProgress();return;}
   const pendingKey=isMail?'mail-base-pending-'+cacheKey:HANA_BASE_SESSION_KEY;
-  const request=(path,body)=>hanaBaseRequest(path,{...body,...(isMail?{module:'mail'}:{})});
+  const request=(path,body)=>{if(configOnly&&['preview','execute','note'].includes(path))throw Error('配置模式不能启动或修改同步任务');return hanaBaseRequest(path,{...body,...(isMail?{module:'mail',...(path==='preview'?{index_column:'',sync_mode:'append'}:{})}:{})});};
   const d=document.createElement('dialog');d.className='hana-alias-dialog hana-base-dialog';
   d.innerHTML=`<h3>同步多维表格</h3><div class="hb-tabs" role="tablist" aria-label="同步功能"><button role="tab" aria-selected="true" data-tab-sync class="active">同步数据</button><button role="tab" aria-selected="false" data-tab-history>同步历史</button></div><section data-sync-panel role="tabpanel"><p>立即同步会按设置的查询条数自动读取当前表最新数据，并分批增量同步全部字段。按显示的索引列查询目标表已有记录，索引相同则更新原记录、索引不存在才新增；每次核对并补齐映射字段，不删除旧记录或无关字段。</p>
     <label class="hb-field">应用凭证<select data-credential aria-label="同步应用凭证"><option value="">正在读取凭证…</option></select></label>
@@ -89,10 +97,10 @@ async function hanaBaseOpen(options={}){
   document.querySelector(isMail?'.ml-collect':'#tool-panel-hana').append(d);d.showModal();
   const isTest=!isMail&&(HANA_DEMO||HANA_LAST_DATA?.simulation);
   if(isTest)d.querySelector('[data-sync-panel]>p').textContent='当前来源为SAP测试数据，不是实际数据库查询。点击「立即同步」后会直接追加到所选多维表格；建议使用专用测试表，不覆盖旧记录。';
-  if(isMail)d.querySelector('[data-sync-panel]>p').textContent='同步当前邮件归集页签的全部结果，不仅是当前显示的一页。已授权凭证直接复用；未授权先完成一次用户授权。按字段名匹配并转换，缺字段先新增，每次追加，不覆盖或删除。';
-  const el=s=>d.querySelector('[data-'+s+']');let auth=null,plan=null,snapshot=null,signature='',seq=0,running=false,stop=false,closed=false,authTimer=null,needsConsent=false,completed=false;
+  if(configOnly){d.querySelector('h3').textContent='多维表格同步配置';d.querySelector('[data-tab-sync]').textContent='配置';d.querySelector('[data-start]').textContent='保存';d.querySelector('[data-sync-panel]>p').textContent='这里只保存发货清单总表后续同步使用的凭证、多维表格链接与数据表，不读取邮件结果、不新增字段或记录，不启动同步。';}
+  const el=s=>d.querySelector('[data-'+s+']');let auth=null,plan=null,snapshot=null,signature='',seq=0,running=false,starting=false,stop=false,closed=false,authTimer=null,needsConsent=false,completed=false;
   const targetReady=()=>!!(auth&&el('credential').value&&el('base').value&&el('table').value);
-  const startBlocked=()=>running||closed||!targetReady()||completed;
+  const startBlocked=()=>running||starting||closed||!targetReady()||completed||(configOnly&&(baseLoading||needsConsent));
   const paintStart=()=>{el('start').disabled=startBlocked();};
   const missingConsent=error=>{if(!/99991679/.test(error?.message||''))return false;needsConsent=true;el('auth').hidden=false;el('auth').textContent='补充用户授权';text('identity','已有用户授权尚未包含本次接口需要的权限。应用权限已开通时，只需补充用户授权；不会退出或撤销已有授权。');return true;};
   const text=(s,msg)=>{const node=el(s);node.textContent=msg;if(s==='inventory'||s==='status')node.hidden=!String(msg||'').trim();};
@@ -183,7 +191,7 @@ async function hanaBaseOpen(options={}){
       if(options.table&&items.some(v=>String(v.table_id)===String(options.table)))el('table').value=options.table;
       paintStart();
       text('status',items.length?'已检测到多维表格「'+name+'」，请选择数据表':'这个多维表格没有可选数据表');
-      await persistChoice();
+      if(!configOnly)await persistChoice();
     }catch(e){
       if(revision!==seq||closed)return;
       baseLoading=false;bases=new Map();baseHidden.value='';
@@ -198,6 +206,7 @@ async function hanaBaseOpen(options={}){
   const lookupPending=async id=>{try{return {state:await request('status',{session:id})};}catch(e){if(/不存在|未找到|找不到/.test(e.message||''))return {missing:true};return {error:e};}};
   const sapTargetKey=()=>{if(isMail)return '';const id=typeof HANA_EDIT_ID!=='undefined'?String(HANA_EDIT_ID||''):'';const demo=typeof HANA_DEMO!=='undefined'&&HANA_DEMO;return 'platform.sap.base.target.v1:'+(demo?'demo':id);};
   const persistChoice=async()=>{
+    if(configOnly)return;
     if(isMail){if(!cacheKey)return;const value={pending:localPending,credential:el('credential').value,base:el('base').value,base_input:baseInput.value,table:el('table').value,bases:[...bases.values()],source:sourceName,snapshot:(()=>{try{return snapshotFor()}catch{return savedChoice.snapshot||null}})()};await request('cache',{key:cacheKey,value});return;}
     const key=sapTargetKey();if(!key)return;
     const value={credential:el('credential').value,base:el('base').value,base_input:baseInput.value,table:el('table').value,bases:[...bases.values()]};
@@ -245,7 +254,7 @@ async function hanaBaseOpen(options={}){
   baseInput.addEventListener('input',onBaseInput);
   baseInput.addEventListener('change',()=>{clearTimeout(baseTimer);if(baseHidden.value)return;detectBase(baseInput.value);});
   baseInput.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();clearTimeout(baseTimer);detectBase(baseInput.value);}});
-  el('table').onchange=async()=>{++seq;clear();try{await persistChoice();if(isMail&&el('table').value)await el('preview-button').onclick();}catch(e){text('status',e.message);}};
+  el('table').onchange=async()=>{++seq;clear();try{await persistChoice();if(isMail&&!configOnly&&el('table').value)await el('preview-button').onclick();}catch(e){text('status',e.message);}};
   const body=()=>({...authBody(),base:el('base').value,table:el('table').value,context:{credential_name:credAll().find(c=>c.id===el('credential').value)?.name||'',base_name:bases.get(el('base').value)?.name||'',table_name:el('table').selectedOptions[0]?.textContent||'',source:isMail?sourceName:(HANA_DEMO||HANA_LAST_DATA?.simulation?'[测试数据] ':'')+(HANA_RESULT_TABLE||'SQL查询')}});
   const paintPlan=p=>{const type={1:'文本',2:'数字',3:'单选',4:'多选',5:'日期',7:'复选框',13:'电话',15:'超链接'};
     const indexInfo=p.index_column?`<p class="hb-index-plan">索引设置：源字段 ${escapeHtml(p.index_column)} → 目标索引列「${escapeHtml(p.index_target||'')}」${p.index_rename?'（同步时会将默认索引列改为此名称）':'（已匹配目标默认索引列）'}；更新前先查询目标索引列已有值，已存在则更新原记录，不存在才新增。</p>`:'';
@@ -255,13 +264,15 @@ async function hanaBaseOpen(options={}){
     if(isMail&&p.sample?.length){const pre=document.createElement('pre');pre.textContent='转换后的前5行预览：\n'+JSON.stringify(p.sample.map(r=>r.fields),null,2);el('preview').append(pre);}
   };
   el('preview-button').onclick=async()=>{
+    if(configOnly)return;
     try{clear();snapshot=snapshotFor();if(!el('base').value||!el('table').value)throw Error('请选择多维表格与数据表');const target=body(),revision=++seq;signature=JSON.stringify(snapshot);el('preview-button').disabled=true;text('status','只读匹配字段并转换数据，不写入目标表…');
       const p=await request('preview',{...target,...snapshot});if(revision!==seq||closed)return;if(JSON.stringify(snapshotFor())!==signature)throw Error('确认或源数据已变化，请重新立即同步');plan=p;paintPlan(p);paintStart();
       text('status',p.ready?(isMail?'校验通过。请点击「立即同步」写入目标表。':'校验通过。点击「立即同步」将先补齐字段，再按索引更新已有记录或新增缺失记录。'):'存在转换或字段冲突，未创建字段、未写记录；请调整字段或数据后重新同步');
     }catch(e){missingConsent(e);text('status',e.message);}finally{if(!closed)el('preview-button').disabled=false;}
   };
   async function executeSession(id,offset){
-    const activeState=!isMail?(HANA_BASE_ACTIVE={session:id,running:true,done:false,paused:false,offset:Number(offset)||0,total:Number(plan?.row_count)||0,error:'',message:'同步中 · 已确认 '+offset+' 行',startedAt:Date.now()}):null;
+    const activeState={session:id,running:true,done:false,paused:false,offset:Number(offset)||0,total:Number(plan?.row_count)||0,error:'',message:'同步中 · 已确认 '+offset+' 行',startedAt:Date.now()};
+    if(isMail)HANA_MAIL_BASE_ACTIVE.set(cacheKey,activeState);else HANA_BASE_ACTIVE=activeState;
     lock(true);stop=false;let lastNewFields=0;try{
       while(!stop){text('status','同步中 · 已确认 '+offset+' 行');if(activeState){activeState.offset=Number(offset)||0;activeState.message='同步中 · 已确认 '+offset+' 行';}
         const r=await request('execute',{session:id,offset,confirm:true});
@@ -271,7 +282,7 @@ async function hanaBaseOpen(options={}){
         text('status',statusMsg);
         if(activeState){activeState.offset=Number(r.synced)||0;activeState.total=Number(r.total)||activeState.total;activeState.message=statusMsg;activeState.error=r.error||'';activeState.done=!!r.done;if(r.done||r.error)activeState.running=false;}
         if(r.error){completed=true;el('start').disabled=true;plan=null;backgroundNotify('后台同步未完成：'+r.error);return;}
-        if(r.done){if(isMail){localPending='';await persistChoice();}else{if(localStorage.getItem(pendingKey)===id)localStorage.removeItem(pendingKey);await persistChoice();}plan=null;completed=true;backgroundNotify('后台同步完成：已确认 '+r.synced+' / '+r.total+' 行');return;}
+        if(r.done){if(isMail){localPending='';await persistChoice();}else{if(localStorage.getItem(pendingKey)===id)localStorage.removeItem(pendingKey);await persistChoice();}plan=null;completed=!isMail;backgroundNotify('后台同步完成：已确认 '+r.synced+' / '+r.total+' 行');return;}
         const fieldProgress=nextNewFields>lastNewFields;
         if(r.synced<=offset&&!fieldProgress)throw Error('同步进度没有前进，已停止，请核对本次同步状态');
         if(fieldProgress)lastNewFields=nextNewFields;
@@ -301,8 +312,25 @@ async function hanaBaseOpen(options={}){
     }
   }
   el('start').onclick=async()=>{
-    if(running||el('start').disabled)return;
+    if(running||starting||el('start').disabled)return;
+    starting=true;paintStart();
     try{
+      if(configOnly){
+        if(!targetReady()||baseLoading||needsConsent)throw Error('请完成凭证授权、多维表格检测并选择数据表后保存');
+        if(!cacheKey)throw Error('缺少配置所属邮箱，未保存');
+        const chosen={credential:el('credential').value,base:el('base').value,base_input:baseInput.value,table:el('table').value,bases:[...bases.values()]},revision=seq;
+        el('close').disabled=true;el('history-close').disabled=true;
+        for(const name of ['credential','auth','base-input','table'])el(name).disabled=true;
+        try{
+          // Read only the config record; preserve an existing unfinished sync marker.
+          const previous=await request('cache',{key:cacheKey});const value=hanaBaseMailConfigValue(previous.value,chosen);
+          const result=await request('cache',{key:cacheKey,value});if(result.saved!==true)throw Error('未收到配置保存确认');
+          if(revision!==seq||closed)throw Error('配置已保存，但页面已变化，请重新打开查看');
+          savedChoice=value;text('status','配置已保存，后续可复用；本次没有启动同步或写入多维表格');
+          if(typeof toast==='function')toast('多维表格同步配置已保存');
+        }finally{for(const name of ['credential','auth','base-input','table'])el(name).disabled=false;el('close').disabled=false;el('history-close').disabled=false;}
+        return;
+      }
       if(!isMail)await ensureSapDataForSync();
       if(!plan?.ready||JSON.stringify(snapshotFor())!==signature){
         await el('preview-button').onclick();
@@ -312,9 +340,10 @@ async function hanaBaseOpen(options={}){
       let pendingNow=isMail?localPending:localStorage.getItem(pendingKey);
       if(pendingNow){const look=await lookupPending(pendingNow);if(look.missing||(look.state&&pendingAutoClearable(look.state))){await clearPendingFlag(pendingNow);pendingNow='';}else if(look.error){throw Error('无法确认上次同步状态：'+look.error.message);}}
       if(pendingNow)throw Error('仍有未核对的同步，请先点击上方「检查上次同步状态」核对并结束后再同步');
-      await persistChoice();if(isMail)localPending=plan.session;else localStorage.setItem(pendingKey,plan.session);
+      if(isMail)localPending=plan.session;else localStorage.setItem(pendingKey,plan.session);await persistChoice();
       await executeSession(plan.session,0);
     }catch(e){text('status',e.message);}
+    finally{starting=false;paintStart();}
   };
   el('stop').onclick=()=>{stop=true;el('stop').disabled=true;};
   el('close').onclick=finishClose;d.addEventListener('cancel',()=>setTimeout(finishClose,0));
@@ -323,7 +352,7 @@ async function hanaBaseOpen(options={}){
   catch(e){text('status','凭证读取失败：'+e.message);}
   if(isMail&&cacheKey){try{const cached=await request('cache',{key:cacheKey});savedChoice=cached.value||{};localPending=savedChoice.pending||'';if(savedChoice.credential&&[...el('credential').options].some(o=>o.value===savedChoice.credential)){el('credential').value=savedChoice.credential;await el('credential').onchange();if(savedChoice.base){baseInput.value=savedChoice.base_input||savedChoice.base;await detectBase(savedChoice.base,{table:savedChoice.table});}}}catch(e){text('status','本地缓存读取失败：'+e.message);}}
   else if(!isMail){try{const key=sapTargetKey();const cached=key?JSON.parse(localStorage.getItem(key)||'null'):null;savedChoice=cached&&typeof cached==='object'?cached:{};if(savedChoice.credential&&[...el('credential').options].some(o=>o.value===savedChoice.credential)){el('credential').value=savedChoice.credential;await el('credential').onchange();if(savedChoice.base||savedChoice.base_input){baseInput.value=savedChoice.base_input||savedChoice.base||'';await detectBase(savedChoice.base||savedChoice.base_input,{table:savedChoice.table});}}}catch(e){text('status','历史同步目标读取失败：'+e.message);}}
-  let pending=isMail?localPending:localStorage.getItem(pendingKey);
+  let pending=configOnly?'':isMail?localPending:localStorage.getItem(pendingKey);
   if(pending){
     const look=await lookupPending(pending);
     if(look.missing||(look.state&&pendingAutoClearable(look.state))){await clearPendingFlag(pending);text('status','已自动清理上次未成功同步的待处理标记'+(look.state?'（已同步 '+Number(look.state.synced||0)+' / '+Number(look.state.total||0)+' 行）':''));pending='';}

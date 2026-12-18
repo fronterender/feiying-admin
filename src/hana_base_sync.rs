@@ -208,7 +208,7 @@ pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用SAP同步");}
     wrapped(async{if q.simulation{return Err("模拟数据禁止写入真实多维表格".into());}if !valid(&q.target.base)||!valid(&q.target.table){return Err("请先选择多维表格和数据表".into());}
         let c=client()?;let t=access(&c,&q.target.auth).await?;let fields=list_all(&c,&t,&fields_url(&q.target.base,&q.target.table)).await?;
-        let index_column=q.index_column.trim().to_string();
+        let index_column=if q.module=="mail"{String::new()}else{q.index_column.trim().to_string()};
         if q.module!="mail"&&index_column.is_empty(){return Err("请先在当前SAP表的字段映射中设置索引字段，避免重复新增记录".into());}
         let (mappings,records,errors)=plan_indexed(&q.columns,&q.rows,&fields,&index_column)?;
         let index_target=mappings.iter().find(|m|m.index).and_then(|m|m.field["field_name"].as_str()).unwrap_or("").to_string();
@@ -216,7 +216,7 @@ pub async fn preview(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
         let response_maps:Vec<_>=mappings.iter().map(|m|json!({"source":m.column.name,"label":m.column.label,"target":m.field["field_name"],"type":m.field["type"],"action":if m.create{"create"}else if m.index{"index"}else{"match"},"index":m.index})).collect();
         if !errors.is_empty(){return Ok(json!({"ready":false,"mappings":response_maps,"errors":errors,"row_count":q.rows.len(),"index_column":index_column,"index_target":index_target,"index_rename":index_rename}));}
         let id=if q.module=="mail"{format!("mail-{}",uuid())}else{uuid()};let sample:Vec<_>=records.iter().take(5).cloned().collect();let new_fields=mappings.iter().filter(|m|m.create).count();
-        let mut s=Session{auth:q.target.auth,base:q.target.base,table:q.target.table,mappings,records,created:chrono::Utc::now().timestamp(),next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:q.context,updated:0,paused:false,acknowledged:false,index_column,index_target,filtered:false,index_skipped:0,index_total:0,upsert:true,inserted_rows:0,updated_rows:0};
+        let mut s=Session{auth:q.target.auth,base:q.target.base,table:q.target.table,mappings,records,created:chrono::Utc::now().timestamp(),next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:q.context,updated:0,paused:false,acknowledged:false,index_column,index_target,filtered:false,index_skipped:0,index_total:0,upsert:q.module!="mail",inserted_rows:0,updated_rows:0};
         event(&mut s,"preview","字段匹配和格式转换通过，等待用户开始同步（未写入）",0);
         let reply_index_column=s.index_column.clone();let reply_index_target=s.index_target.clone();
         save(&id,&s)?;sessions().lock().map_err(|_|"会话不可用")?.insert(id.clone(),Arc::new(tokio::sync::Mutex::new(s)));
@@ -350,6 +350,7 @@ pub async fn execute(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Json(
     if !local(peer,&h){return ApiResponse::fail("请在本机页面使用SAP同步");}
     let Ok(_permit)=WRITES.try_acquire() else{return ApiResponse::fail("已有同步写入正在执行，请稍候，不要重复点击");};
     wrapped(async{if !q.confirm{return Err("请先确认预览后点击开始同步".into());}let arc=session(&q.session)?;let mut s=arc.lock().await;
+        if q.session.starts_with("mail-")&&!s.index_column.is_empty(){return Err("这是旧版邮件索引同步任务，请核对后结束；新任务使用发货清单追加模式".into());}
         if !s.upsert&&!s.index_column.is_empty(){return Err("这是旧版只新增同步会话，请核对旧任务后重新发起按索引更新同步".into());}
         if s.done||s.acknowledged||q.offset<s.next||s.error.is_some()||s.inflight{return Ok(status(&q.session,&s));}
         if q.offset!=s.next{return Err("同步位置不匹配，请检查本次同步状态".into());}
@@ -428,13 +429,17 @@ pub async fn mail_cache(ConnectInfo(peer):ConnectInfo<SocketAddr>,h:HeaderMap,Js
         let shared=Arc::new(Mutex::new(Mock::default()));
         async fn fields(State(s):State<Arc<Mutex<Mock>>>)->Json<Value>{Json(json!({"code":0,"data":{"items":s.lock().unwrap().fields,"has_more":false}}))}
         async fn create(State(s):State<Arc<Mutex<Mock>>>,axum::extract::Query(q):axum::extract::Query<HashMap<String,String>>,Json(mut f):Json<Value>)->Json<Value>{let mut s=s.lock().unwrap();assert!(s.batches.is_empty());assert!(s.keys.insert(q["client_token"].clone()));f["field_id"]=json!(format!("fld{}",s.fields.len()));s.fields.push(f.clone());Json(json!({"code":0,"data":{"field":f}}))}
-        async fn batch(State(s):State<Arc<Mutex<Mock>>>,axum::extract::Query(q):axum::extract::Query<HashMap<String,String>>,Json(body):Json<Value>)->Json<Value>{let mut s=s.lock().unwrap();assert_eq!(s.fields.len(),2);assert!(s.keys.insert(q["client_token"].clone()));let rows=body["records"].as_array().unwrap();s.batches.push(rows.len());let mut records=Vec::new();for r in rows{assert_eq!(r["fields"]["编号"],format!("{:08}",s.count));records.push(json!({"record_id":format!("rec{}",s.count),"fields":r["fields"]}));s.count+=1;}Json(json!({"code":0,"data":{"records":records}}))}
+        async fn batch(State(s):State<Arc<Mutex<Mock>>>,axum::extract::Query(q):axum::extract::Query<HashMap<String,String>>,Json(body):Json<Value>)->Json<Value>{let mut s=s.lock().unwrap();assert_eq!(s.fields.len(),2);assert!(s.keys.insert(q["client_token"].clone()));let rows=body["records"].as_array().unwrap();s.batches.push(rows.len());let mut records=Vec::new();for r in rows{assert_eq!(r["fields"]["编号"],format!("{:08}",s.count%501));records.push(json!({"record_id":format!("rec{}",s.count),"fields":r["fields"]}));s.count+=1;}Json(json!({"code":0,"data":{"records":records}}))}
         let app=Router::new().route("/open-apis/bitable/v1/apps/base/tables/table/fields",get(fields).post(create)).route("/open-apis/bitable/v1/apps/base/tables/table/records/batch_create",post(batch)).with_state(shared.clone());
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
         let cols=[col("BELNR","编号","NVARCHAR"),col("AMOUNT","金额","DECIMAL")];let rows:Vec<_>=(0..501).map(|i|vec![json!(format!("{i:08}")),json!("12.25")]).collect();let (mappings,records,errors)=plan(&cols,&rows,&[]).unwrap();assert!(errors.is_empty());
         let mut s=Session{auth:Auth{credential:"mock".into(),state:"mock".into()},base:"base".into(),table:"table".into(),mappings,records,created:0,next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:Context::default(),updated:0,paused:false,acknowledged:false,index_column:String::new(),index_target:String::new(),filtered:false,index_skipped:0,index_total:0,upsert:true,inserted_rows:0,updated_rows:0};
         let c=reqwest::Client::builder().no_proxy().build().unwrap();while !s.done{advance(&c,"mock",&format!("http://{addr}"),&mut s,|_|Ok(())).await.unwrap();}
-        assert_eq!(shared.lock().unwrap().batches,vec![200,200,101]);assert_eq!(s.next,501);assert_eq!(s.ids.len(),501);assert_eq!(s.new_fields,2);assert_eq!(s.events.iter().filter(|e|e.kind=="field_created").count(),2);assert_eq!(s.events.iter().filter(|e|e.kind=="batch_completed").map(|e|e.rows).sum::<usize>(),501);assert_eq!(s.events.last().unwrap().kind,"completed");assert_eq!(summary("fixture",&s)["state"],"completed");task.abort();
+        assert_eq!(shared.lock().unwrap().batches,vec![200,200,101]);assert_eq!(s.next,501);assert_eq!(s.ids.len(),501);assert_eq!(s.new_fields,2);assert_eq!(s.events.iter().filter(|e|e.kind=="field_created").count(),2);assert_eq!(s.events.iter().filter(|e|e.kind=="batch_completed").map(|e|e.rows).sum::<usize>(),501);assert_eq!(s.events.last().unwrap().kind,"completed");assert_eq!(summary("fixture",&s)["state"],"completed");
+        // A fresh append session repeats every source row without reading/deleting existing records.
+        let mut second:Session=serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();second.next=0;second.started=false;second.done=false;second.ids.clear();second.events.clear();second.inserted_rows=0;second.updated_rows=0;second.upsert=false;second.batch_key=uuid();
+        while !second.done{advance(&c,"mock",&format!("http://{addr}"),&mut second,|_|Ok(())).await.unwrap();}
+        assert_eq!(shared.lock().unwrap().batches,vec![200,200,101,200,200,101]);assert_eq!(second.inserted_rows,501);assert_eq!(second.updated_rows,0);assert_eq!(shared.lock().unwrap().count,1002);task.abort();
     }
     #[tokio::test]async fn schema_drift_prevents_any_writes(){
         use axum::{routing::{get,post},Router,extract::State};let writes=Arc::new(std::sync::atomic::AtomicUsize::new(0));

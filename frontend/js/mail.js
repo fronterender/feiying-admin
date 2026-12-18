@@ -1258,6 +1258,22 @@ function mlFilterReportByTime(report,tableKeys,project,rawRange){
   let out=report;for(const key of Array.isArray(tableKeys)?tableKeys:[tableKeys]){const table=out[key];if(!table||!Array.isArray(table.rows))continue;out={...out,[key]:{...table,rows:table.rows.filter(row=>mlMailInTimeRange(out.sources?.[row.source]?.sent_at,range))}};}
   return {...out,time_filters:{...(out.time_filters||{}),[project]:range}};
 }
+function mlCollectFolderPreferenceKey(account,project){return JSON.stringify(['mail-collect-folders-v1',String(account||''),project]);}
+function mlReadCollectFolderPreference(account,project){
+  const raw=localStorage.getItem(mlCollectFolderPreferenceKey(account,project));if(raw===null)return null;
+  let roots;try{roots=JSON.parse(raw);}catch{throw Error('文件夹设置无法解析，请重新选择');}
+  if(!Array.isArray(roots)||roots.some(r=>typeof r!=='string'||!r))throw Error('文件夹设置无效，请重新选择');
+  return [...new Set(roots)];
+}
+function mlSaveCollectFolderPreference(account,project,roots){
+  if(!['shipping_sn','lingyun','logistics'].includes(project)||!Array.isArray(roots)||roots.some(r=>typeof r!=='string'||!r))throw Error('文件夹设置参数无效');
+  localStorage.setItem(mlCollectFolderPreferenceKey(account,project),JSON.stringify([...new Set(roots)]));
+}
+function mlCollectFolderSelection(account,project,currentFolder,available){
+  const saved=mlReadCollectFolderPreference(account,project);if(saved!==null)return saved;
+  const initial=project==='shipping_sn'&&available.some(f=>f.name===currentFolder)?[currentFolder]:[];
+  mlSaveCollectFolderPreference(account,project,initial);return initial;
+}
 function mlColumnOrderKey(account,key){return JSON.stringify(['mail-column-order-v1',String(account||''),key]);}
 function mlCollectColumns(fields,key,account=ML.active){
   const seen=new Map(),all=(fields||[]).map((name,index)=>{const label=String(name??''),n=(seen.get(label)||0)+1;seen.set(label,n);return {id:JSON.stringify(['field',label,n]),index,label};});
@@ -1639,6 +1655,9 @@ function mlBaseSnapshot(report,key,title,demo){
   let source='来源';while(used.has(source))source='邮件'+source;columns.unshift({name:source,label:source,hana_type:'NVARCHAR'});
   return {columns,rows:table.rows.map(row=>{const s=report.sources?.[row.source]||{},values=new Map(row.cells);return [[s.folder?mlFolderLabel(s.folder):'',s.subject||'',s.sent_at||'',s.file||'',s.sheet||'',row.line?'第'+row.line+'行':''].filter(Boolean).join(' · '),...table.fields.map((_,i)=>values.get(i)??'')]}),simulation:false};
 }
+function mlShippingAppendSnapshot(report,demo){
+  const snapshot=mlBaseSnapshot(report,'shipping','发货清单总表',demo);return {...snapshot,index_column:'',sync_mode:'append'};
+}
 function mlBaseCacheKey(account,key){return 'mail-'+Array.from(new TextEncoder().encode(String(account))).map(b=>b.toString(16).padStart(2,'0')).join('')+'-'+key;}
 function mlKyFieldKind(name) {
   if (typeof MLLogistics !== 'undefined' && typeof MLLogistics.fieldKind === 'function') return MLLogistics.fieldKind(name);
@@ -1928,9 +1947,11 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.61';
-  dialog.title='邮件数据收集 6.61 · 发货清单问询日期和接单日期格式化';
-  const collectFolders = mlVisibleFolders();
+  dialog.dataset.collectVersion='6.64';
+  dialog.title='邮件数据收集 6.64 · 多维表格仅保存配置';
+  const collectFolders = mlVisibleFolders(),preferredFolders={},folderPreferenceErrors={};
+  for(const project of ['shipping_sn','lingyun','logistics']){try{preferredFolders[project]=mlCollectFolderSelection(demo?'demo':ML.active,project,ML.folder,collectFolders);}catch(e){preferredFolders[project]=[];folderPreferenceErrors[project]=e.message;}}
+  const projectOptions=project=>collectFolders.concat((preferredFolders[project]||[]).filter(name=>!collectFolders.some(f=>f.name===name)).map(name=>({name,unavailable:true})));
   dialog.innerHTML = `
     <form class="ml-collect-form">
       <header class="ml-collect-head">
@@ -1938,7 +1959,7 @@ function mlCollectOpen() {
         <div class="ml-collect-head-actions"><button class="ml-btn ml-copy-log" type="button" data-copy-log-top disabled>复制 LOG</button><button class="ml-btn ml-ky-open" type="button" data-ky-query><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5 21 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>查询快递单号</span></button><button class="ml-btn ml-base-sync" type="button" data-base-sync><svg viewBox="0 0 28 28" width="20" height="20" aria-hidden="true"><rect x="1" y="1" width="26" height="26" rx="6" fill="#7C5CFF"/><path d="M14 6.5 16.5 9 14 11.5 11.5 9zM14 16.5 16.5 19 14 21.5 11.5 19zM9 11.5 11.5 14 9 16.5 6.5 14zM19 11.5 21.5 14 19 16.5 16.5 14z" fill="#fff"/></svg><span>同步至多维表格</span></button><button class="ml-btn" type="button" data-close>关闭</button></div>
       </header>
       <div class="ml-collect-controls ml-collect-project-controls">
-        ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${collectFolders.map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${kind==='shipping_sn'&&f.name===ML.folder?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div></div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}">执行</button></div><button class="ml-btn ml-collect-clear-cache" type="button" data-project-clear="${kind}" aria-label="清空${mlEsc(label)}缓存" title="仅清空当前邮箱此项目的解析缓存与面板结果，不删除邮件或同步历史">清空缓存</button>${kind==='shipping_sn'?'<button class="ml-btn ml-shipping-lookup-upload" type="button" data-shipping-upload>上传 Excel</button><input type="file" data-shipping-file accept=".xlsx,.xls,.xlsm,.xlsb,.xltx,.xltm" hidden>':''}<div class="ml-time-filter" role="group" aria-label="${label}时间筛选" title="按邮件发送时间筛选，起止日期均包含当天；留空表示不限时间"><span class="ml-time-label">时间筛选</span><input type="date" data-time-from="${kind}" data-project="${kind}" aria-label="${label}开始日期" title="开始日期（含当天）"><span aria-hidden="true">至</span><input type="date" data-time-to="${kind}" data-project="${kind}" aria-label="${label}结束日期" title="结束日期（含当天）"><button class="ml-btn ml-time-clear" type="button" data-time-clear="${kind}" data-project="${kind}" aria-label="清空${label}时间筛选" title="清空${label}时间筛选">清空</button></div></div>`).join('')}
+        ${[['shipping_sn','发货&SN表汇总'],['lingyun','凌云商务'],['logistics','跨越物流截图']].map(([kind,label])=>`<div class="ml-collect-project"><span id="ml-project-label-${kind}">${mlEsc(label)}</span><div class="ml-collect-input-group" role="group" aria-labelledby="ml-project-label-${kind}"><details class="ml-collect-dropdown" data-collect-project="${kind}"><summary aria-labelledby="ml-project-label-${kind}"><span data-selected-label>请选择文件夹（可多选）</span><span aria-hidden="true">⌄</span></summary><div class="ml-collect-dropdown-panel"><div class="ml-collect-dropdown-options">${projectOptions(kind).map(f=>`<label class="ml-collect-option"><input type="checkbox" data-collect-root="${mlEsc(f.name)}" data-project="${kind}" ${preferredFolders[kind].includes(f.name)?'checked':''}><span>${mlEsc(mlFolderLabel(f.name))}${f.unavailable?'（当前不可用）':''}</span></label>`).join('')||'<p>没有可显示的文件夹，请先设置显示文件夹。</p>'}</div></div></details><button class="ml-btn primary ml-collect-project-run" type="button" data-project-run="${kind}" aria-label="执行${mlEsc(label)}">执行</button></div><button class="ml-btn ml-collect-clear-cache" type="button" data-project-clear="${kind}" aria-label="清空${mlEsc(label)}缓存" title="仅清空当前邮箱此项目的解析缓存与面板结果，不删除邮件或同步历史">清空缓存</button>${kind==='shipping_sn'?'<button class="ml-btn ml-shipping-lookup-upload" type="button" data-shipping-upload>上传 Excel</button><input type="file" data-shipping-file accept=".xlsx,.xls,.xlsm,.xlsb,.xltx,.xltm" hidden>':''}<div class="ml-time-filter" role="group" aria-label="${label}时间筛选" title="按邮件发送时间筛选，起止日期均包含当天；留空表示不限时间"><span class="ml-time-label">时间筛选</span><input type="date" data-time-from="${kind}" data-project="${kind}" aria-label="${label}开始日期" title="开始日期（含当天）"><span aria-hidden="true">至</span><input type="date" data-time-to="${kind}" data-project="${kind}" aria-label="${label}结束日期" title="结束日期（含当天）"><button class="ml-btn ml-time-clear" type="button" data-time-clear="${kind}" data-project="${kind}" aria-label="清空${label}时间筛选" title="清空${label}时间筛选">清空</button></div></div>`).join('')}
       </div>
       <div class="ml-collect-status-row"><p class="ml-collect-status" role="status">${demo ? "仅展示演示附件的汇总结果，不读取正式邮件。" : "执行时按目录复用IMAP长连接，批量读取邮件信息；发货&SN按发件人、主题、邮件大小、完整发送时间组成KEY，符合或不符合条件的成功结果均缓存，命中不再解析正文和附件。"}</p><span class="ml-cache-option">按邮件KEY自动复用解析缓存（发货SN：发件人＋主题＋大小＋发送时间）</span></div>
       <div class="ml-collect-tabs" role="tablist" aria-label="汇总结果">
@@ -2003,7 +2024,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.61/cache15；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.64/cache15；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
@@ -2033,7 +2054,7 @@ function mlCollectOpen() {
   const selectedOptions=()=>new Set(Object.entries(selections()).filter(([,roots])=>roots.length).map(([kind])=>kind));
   const titles = { sn: "SN 汇总表", shipping: "发货清单总表",lingyun:'凌云商务',logistics:'跨越物流截图' };
   let key = "sn", busy = false, runningProject = null,clearing=false;
-  const states = {};
+  const states = Object.fromEntries(Object.entries(folderPreferenceErrors).map(([project,message])=>[project,{warn:true,status:'文件夹设置读取失败：'+message}]));
   const projectForKey=k=>k==='sn'||k==='shipping'?'shipping_sn':k;
   const projectTitle=p=>p==='shipping_sn'?'发货&SN表汇总':p==='logistics'?'跨越物流截图':'凌云商务';
   const pages = { sn: 0, shipping: 0,lingyun:0,logistics:0 };
@@ -2130,7 +2151,7 @@ function mlCollectOpen() {
     bindColumns();paintPager(table.rows.length);
   }
 
-  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab=key;try{if(busy||clearing)throw Error('正在执行或导入Excel，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',source:titles[tab],cacheKey:mlBaseCacheKey(account,tab),snapshot:()=>mlBaseSnapshot(states[projectForKey(tab)]?.report,tab,titles[tab],demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
+  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab='shipping';try{if(busy||clearing)throw Error('正在执行或导入Excel，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',configOnly:true,source:titles.shipping,cacheKey:mlBaseCacheKey(account,'shipping'),snapshot:()=>mlShippingAppendSnapshot(states.shipping_sn?.report,demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
   dialog.querySelector("[data-ky-query]").onclick = () => mlKyQueryOpen();
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
   dialog.addEventListener("close", () => { liveLogging=false;clearInterval(liveHeartbeat);unsubMailLog();dialog.remove(); }, { once: true });
@@ -2153,7 +2174,12 @@ function mlCollectOpen() {
     button.onclick = () => {if(busy||button.disabled||!currentRows().length)return;setPage(currentPage()+Number(button.dataset.step));paint();};
   });
   const changed=event=>{if(busy||!event)return;const project=event.target.dataset.project;const state=states[project]||{};validateTimeRange(project);states[project]={...state,status:projectTitle(project)+'的筛选条件已改变，点击执行后仅更新该任务；已有结果保留。'};syncOptions();paint();};
-  for(const input of folderChoices){input.onchange=function(event){changed(event||{target:this});};input.oninput=input.onchange;}
+  for(const input of folderChoices){input.onchange=function(event){
+    if(busy||clearing)return;if(account!==ML.active||demo!==ML.demo){toast('邮箱账号已变化，请重新打开数据收集');return;}
+    const project=this.dataset.project;
+    try{mlSaveCollectFolderPreference(demo?'demo':account,project,selections()[project]||[]);delete folderPreferenceErrors[project];changed(event||{target:this});}
+    catch(e){folderPreferenceErrors[project]=e.message;states[project]={...states[project],warn:true,status:'文件夹设置未保存：'+e.message+'；重新打开后可能无法恢复，请重新设置。'};paint();}
+  };}
   for(const input of timeInputs){input.onchange=input.oninput=function(event){changed(event||{target:this});};}
   for(const clear of dialog.querySelectorAll('[data-time-clear]'))clear.onclick=()=>{if(busy)return;const kind=clear.dataset.timeClear;dialog.querySelector('[data-time-from="'+kind+'"]').value='';dialog.querySelector('[data-time-to="'+kind+'"]').value='';changed({target:clear});};
   for(const project of projects)project.addEventListener('toggle',()=>{if(project.open)for(const other of projects)if(other!==project)other.open=false;});
@@ -2161,7 +2187,7 @@ function mlCollectOpen() {
   dialog.addEventListener('keydown',e=>{if(e.key==='Escape'&&projects.some(p=>p.open)){e.preventDefault();e.stopPropagation();for(const p of projects)p.open=false;}});
   async function executeProject(target) {
     if(busy||clearing)return;
-    const blocked=account!==ML.active||demo!==ML.demo?'邮箱账号已变化，请关闭数据收集后重新打开':!(selections()[target]||[]).length?'请先选择'+projectTitle(target)+'的文件夹':(selections()[target]||[]).some(root=>!root||!mlIsFolderVisible(root))?'所选文件夹已不在显示名单中，请重新设置文件夹':validateTimeRange(target,true)?'开始日期不能晚于结束日期':target==='lingyun'&&typeof MLLingyun==='undefined'?'凌云商务解析组件未加载，请更新完整前端并刷新页面（需要 mail-lingyun.js）':'';
+    const blocked=folderPreferenceErrors[target]?'文件夹设置未保存，请重新选择：'+folderPreferenceErrors[target]:account!==ML.active||demo!==ML.demo?'邮箱账号已变化，请关闭数据收集后重新打开':!(selections()[target]||[]).length?'请先选择'+projectTitle(target)+'的文件夹':(selections()[target]||[]).some(root=>!root||!mlIsFolderVisible(root)||!mlAllFolders().some(f=>f.name===root))?'已保存文件夹当前不可用，原设置已保留，请恢复文件夹或重新设置':validateTimeRange(target,true)?'开始日期不能晚于结束日期':target==='lingyun'&&typeof MLLingyun==='undefined'?'凌云商务解析组件未加载，请更新完整前端并刷新页面（需要 mail-lingyun.js）':'';
     if(blocked){key=target==='shipping_sn'?'sn':target;states[target]={...states[target],warn:true,status:blocked};paint();return;}
     const chosen=selections()[target]||[];
     const ranges=timeRanges();
