@@ -1259,6 +1259,7 @@ function mlFilterReportByTime(report,tableKeys,project,rawRange){
   return {...out,time_filters:{...(out.time_filters||{}),[project]:range}};
 }
 function mlPanelExcelData(report,key){
+  if(key==='sn')report=mlNormalizeSnShipDates(report);
   const table=report?.[key];
   if(!table?.fields?.length||!table.rows?.length)throw Error('当前面板没有可导出的数据，请先执行归集');
   const used=new Set(),columns=table.fields.map((name,i)=>{let label=String(name||'未命名列 '+(i+1)).trim(),n=1,base=label;while(used.has(label))label=base+'（'+(++n)+'）';used.add(label);return label;});
@@ -1602,6 +1603,7 @@ function mlLogisticsMailList(report){
   return [...mails.values()].map(mail=>({...mail,table_count:mail.tables.size}));
 }
 function mlBaseSnapshot(report,key,title,demo){
+  if(key==='sn')report=mlNormalizeSnShipDates(report);
   if(demo)throw Error('演示数据不能同步到真实多维表格');
   if(!report||report.issue_count)throw Error('请先完成当前任务归集并处理未完成项后同步');
   const table=report[key];if(!table?.rows?.length||!table.fields?.length)throw Error('当前页签没有可同步数据，请先执行归集');
@@ -1784,6 +1786,29 @@ async function mlFindLogisticsTableForShipping(states,account,roots,range) {
     return null;
   }catch(e){return null;}
 }
+function mlSnShipDate(value){
+  const raw=String(value??''),text=raw.trim();if(!text)return raw;
+  let y,m,d,match;
+  if((match=/^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:日)?(?=$|[T\s])/.exec(text))){y=Number(match[1]);m=Number(match[2]);d=Number(match[3]);}
+  else if((match=/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})(?=$|\s)/.exec(text))){m=Number(match[1]);d=Number(match[2]);y=Number(match[3]);if(match[3].length===2)y+=y<30?2000:1900;}
+  else return raw;
+  const date=new Date(Date.UTC(y,m-1,d));if(date.getUTCFullYear()!==y||date.getUTCMonth()!==m-1||date.getUTCDate()!==d)return raw;
+  return String(y).padStart(4,'0')+'-'+String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+}
+function mlSnExpectedDate(value){
+  const raw=String(value??''),text=raw.trim();
+  if(!/^\d+(?:\.\d+)?$/.test(text))return mlSnShipDate(value);
+  // Excel's default 1900 date system includes the fictitious 1900-02-29.
+  const days=Math.floor(Number(text));if(days<1||days>2958465||days===60)return raw;
+  const date=new Date(Date.UTC(1899,11,31)+(days-(days>60?1:0))*86400000);
+  return date.toISOString().slice(0,10);
+}
+function mlNormalizeSnShipDates(report){
+  const table=report?.sn;if(!Array.isArray(table?.fields)||!Array.isArray(table?.rows))return report;
+  const cols=new Map(table.fields.flatMap((f,i)=>{const name=String(f).replace(/\s/g,'');return ['发货日期','期望货期'].includes(name)?[[i,name]]:[];}));if(!cols.size)return report;
+  let changed=false;const rows=table.rows.map(row=>{let dirty=false;const cells=(row.cells||[]).map(([i,v])=>{const value=cols.get(i)==='期望货期'?mlSnExpectedDate(v):cols.has(i)?mlSnShipDate(v):v;if(value!==v)dirty=changed=true;return [i,value];});return dirty?{...row,cells}:row;});
+  return changed?{...report,sn:{...table,rows}}:report;
+}
 function mlEnrichSnWithShippingPo(report) {
   const sn=report?.sn;
   if(!sn||!Array.isArray(sn.fields)||!Array.isArray(sn.rows))return {report,stats:{matched:0,total:0,shippingAvailable:false}};
@@ -1876,8 +1901,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.56';
-  dialog.title='邮件数据收集 6.56 · 送货单号关联提货日期、关联Excel与扫描明细';
+  dialog.dataset.collectVersion='6.58';
+  dialog.title='邮件数据收集 6.58 · SN发货日期与期望货期格式化、提货日期与Excel关联';
   const collectFolders = mlVisibleFolders();
   dialog.innerHTML = `
     <form class="ml-collect-form">
@@ -1951,7 +1976,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.56/cache15；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.58/cache15；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
@@ -2026,7 +2051,7 @@ function mlCollectOpen() {
   function paint() {
     paintScan();
     paintMailList();
-    const state=states[projectForKey(key)],data=state?.report;
+    const state=states[projectForKey(key)];if(state?.report&&key==='sn')state.report=mlNormalizeSnShipDates(state.report);const data=state?.report;
     const isRunning=busy&&runningProject===projectForKey(key);
     const table = data?.[key];
     paintDiagnostics();syncOptions();
@@ -2149,6 +2174,7 @@ function mlCollectOpen() {
         const pickup=mlEnrichShippingPickup(data,found?.table||null,found?.sources||[]);data=pickup.report;kyNote+=mlShippingPickupNote(pickup.stats);
         data=mlEnrichSnWithShippingPo(data).report;
       }
+      if(target==='shipping_sn')data=mlNormalizeSnShipDates(data);
       if(target==='shipping_sn'){await lookupReady;const linked=mlEnrichShippingWithLookup(data,shippingLookup);data=linked.report;kyNote+=mlShippingLookupNote(linked.stats,!!shippingLookup);}
       if(!dialog.open||!dialog.isConnected||account!==ML.active||demo!==ML.demo)return;
       if(target==='shipping_sn')for(const row of data.mail_results||[])scannedMails.set(JSON.stringify([row.folder,row.uid]),row);
