@@ -930,6 +930,8 @@ a.ml-att-item:focus-visible { outline:2px solid var(--primary); outline-offset:2
 .ml-collect-input-group .ml-collect-dropdown { min-width:0; }
 .ml-collect-input-group .ml-collect-dropdown>summary { border:0; border-radius:7px 0 0 7px; min-height:20px; }
 .ml-collect-input-group .ml-collect-project-run { flex-shrink:0; white-space:nowrap; margin:0; border:0; border-left:1px solid var(--line); border-radius:0 7px 7px 0; padding:8px 12px; font-size:12px; }
+.ml-column-order-tip{color:var(--muted);font-size:12px;margin-right:auto;align-self:center}
+.ml-column-draggable{cursor:grab;user-select:none;position:relative}.ml-column-grip{margin-left:7px;color:#9aa4b2;font-size:11px}.ml-column-draggable:active{cursor:grabbing}.ml-column-dragging{opacity:.45}.ml-column-drop-before{box-shadow:inset 3px 0 #326bff}.ml-column-drop-after{box-shadow:inset -3px 0 #326bff}.ml-column-draggable:focus-visible{outline:2px solid #326bff;outline-offset:-2px}
 .ml-shipping-lookup-upload{flex:none;white-space:nowrap;padding:8px 10px;font-size:12px}.ml-collect-project:has(.ml-shipping-lookup-upload){flex-basis:410px}
 .ml-collect-clear-cache{flex:none;white-space:nowrap;padding:8px 10px;font-size:12px}
 .ml-collect-input-group .ml-collect-dropdown-panel { right:-1px; }

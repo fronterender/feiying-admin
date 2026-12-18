@@ -27,15 +27,15 @@ const report={sources:[],shipping:{fields:['DN','套号','IDC','送货单号','�
   let n=0;
   const out=await ctx.mlEnrichShippingWithKy(report,logistics);
   const f=out.report.shipping.fields;
-  assert.deepEqual(f,['DN','套号','IDC','送货单号','地址','快递单号','发货日期','收件日期','状态']);n++;
+  assert.deepEqual(f,['DN','套号','IDC','送货单号','地址','快递单号','发货日期','收件日期','状态','跨越运单号','跨越发出日期','跨越签收日期']);n++;
   assert.equal(calls.length,1);assert.deepEqual(Array.from(calls[0].body.waybills).sort(),['KY4001115201407','KY4001115201408']);n++;
   assert.equal(cell(out.report.shipping.rows[0],f,'快递单号'),'KY4001115201407');assert.equal(cell(out.report.shipping.rows[0],f,'发货日期'),'2026-12-15');assert.equal(cell(out.report.shipping.rows[0],f,'收件日期'),'2026-12-17');assert.equal(cell(out.report.shipping.rows[0],f,'状态'),'签收完毕');n++;
   assert.equal(cell(out.report.shipping.rows[1],f,'快递单号'),'KY4001115201408');assert.equal(cell(out.report.shipping.rows[1],f,'收件日期'),'');assert.equal(cell(out.report.shipping.rows[1],f,'状态'),'运输途中');n++;
   assert.equal(cell(out.report.shipping.rows[2],f,'快递单号'),'');assert.equal(cell(out.report.shipping.rows[2],f,'状态'),'');n++;
   assert.equal(out.stats.matched,2);assert.equal(out.stats.queried,2);assert.equal(out.stats.logisticsAvailable,true);n++;
-  const again=await ctx.mlEnrichShippingWithKy(out.report,logistics);assert.equal(again.report.shipping.fields.length,9);assert.equal(cell(again.report.shipping.rows[0],again.report.shipping.fields,'快递单号'),'KY4001115201407');n++;
+  const again=await ctx.mlEnrichShippingWithKy(out.report,logistics);assert.equal(again.report.shipping.fields.length,12);assert.equal(cell(again.report.shipping.rows[0],again.report.shipping.fields,'快递单号'),'KY4001115201407');n++;
   calls=[];mode='fail';const failed=await ctx.mlEnrichShippingWithKy(report,logistics);assert.equal(cell(failed.report.shipping.rows[0],failed.report.shipping.fields,'快递单号'),'KY4001115201407');assert.equal(cell(failed.report.shipping.rows[0],failed.report.shipping.fields,'发货日期'),'');assert.ok(failed.stats.error.includes('模拟接口失败'));n++;
-  mode='ok';calls=[];const none=await ctx.mlEnrichShippingWithKy(report,null);assert.equal(none.report.shipping.fields.length,9);assert.equal(cell(none.report.shipping.rows[0],none.report.shipping.fields,'快递单号'),'');assert.equal(calls.length,0);assert.equal(none.stats.logisticsAvailable,false);n++;
+  mode='ok';calls=[];const none=await ctx.mlEnrichShippingWithKy(report,null);assert.equal(none.report.shipping.fields.length,12);assert.equal(cell(none.report.shipping.rows[0],none.report.shipping.fields,'快递单号'),'');assert.equal(calls.length,0);assert.equal(none.stats.logisticsAvailable,false);n++;
   const snReport={shipping:{fields:['NPA','LU-PO'],rows:[
     {source:0,line:2,cells:[[0,'REQ-001'],[1,'450001']]},
     {source:0,line:3,cells:[[0,'REQ-002'],[1,'450002']]}
@@ -60,5 +60,12 @@ const report={sources:[],shipping:{fields:['DN','套号','IDC','送货单号','�
   const emptyPickup=ctx.mlEnrichShippingPickup(pickup.report,null,[]);assert.equal(cell(emptyPickup.report.shipping.rows[0],emptyPickup.report.shipping.fields,'提货日期'),'');n++;
   const sameDate=ctx.mlEnrichShippingPickup(report,conflict,[datedSources[0],{sent_at:'2026-12-10 17:00'}]);assert.equal(cell(sameDate.report.shipping.rows[0],sameDate.report.shipping.fields,'提货日期'),'2026-12-10');n++;
   const exportReport={...pickup.report,sources:[]};assert.ok(ctx.mlPanelExcelData(exportReport,'shipping').headers.includes('提货日期'));assert.ok(ctx.mlBaseSnapshot(exportReport,'shipping','发货清单总表',false).columns.some(c=>c.label==='提货日期'));n++;
+  const wrong={shipping:{fields:['送货单号','快递单号','跨越运单号','运单号'],rows:[{cells:[[0,'D1'],[1,'19650277'],[2,'19650277'],[3,'19650277']]}]}},correct={fields:['送货单号','运单号','DN'],rows:[{cells:[[0,'D1'],[1,'KY123456'],[2,'19650277']]}]};
+  const fixed=await ctx.mlEnrichShippingWithKy(wrong,correct);assert.equal(cell(fixed.report.shipping.rows[0],fixed.report.shipping.fields,'跨越运单号'),'KY123456');assert.equal(cell(fixed.report.shipping.rows[0],fixed.report.shipping.fields,'快递单号'),'KY123456');n++;
+  const otherCells={fields:['送货单号','DN','电话'],rows:[{cells:[[0,'D1'],[1,'19650277'],[2,'13900139000']]}]};calls=[];const noFallback=await ctx.mlEnrichShippingWithKy(wrong,otherCells);assert.equal(cell(noFallback.report.shipping.rows[0],noFallback.report.shipping.fields,'跨越运单号'),'');assert.equal(calls.length,0);n++;
+  const duplicate={fields:['送货单号','运单号'],rows:[{cells:[[0,'D1'],[1,'KY111']]},{cells:[[0,'D1'],[1,'KY222']]}]};calls=[];const duplicateOut=await ctx.mlEnrichShippingWithKy(wrong,duplicate);assert.equal(duplicateOut.stats.conflict,1);assert.equal(cell(duplicateOut.report.shipping.rows[0],duplicateOut.report.shipping.fields,'跨越运单号'),'');assert.equal(calls.length,0);n++;
+  const same={...duplicate,rows:[duplicate.rows[0],duplicate.rows[0]]};const sameOut=await ctx.mlEnrichShippingWithKy(wrong,same);assert.equal(cell(sameOut.report.shipping.rows[0],sameOut.report.shipping.fields,'跨越运单号'),'KY111');n++;
+  const indexed=ctx.mlEnrichShippingWithLookup(fixed.report,null).report;assert.equal(cell(indexed.shipping.rows[0],indexed.shipping.fields,'跨越运单号'),'KY123456');n++;
+  calls=[];await ctx.mlKyQueryWaybills(Array.from({length:45},(_,i)=>'KY'+(1000+i)));assert.deepEqual(calls.map(c=>c.body.waybills.length),[20,20,5]);n++;
   console.log(`${n}/${n} 发货清单跨越关联、提货日期与信息回填测试通过；无真实接口或文件写入`);
 })().catch(e=>{console.error(e);process.exitCode=1;});
