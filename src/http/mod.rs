@@ -276,6 +276,7 @@ fn pdf_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/pdf/export/:id",
         get(crate::modules::pdf::export_annotated).post(crate::modules::pdf::export_snapshot),
     )
+    .route("/api/modules/pdf/save-current/:id",post(crate::modules::pdf::save_current))
     .route("/api/modules/pdf/revision/:id",post(crate::modules::pdf::save_revision))
     .route(
         "/api/modules/pdf/docx-edit/:id",

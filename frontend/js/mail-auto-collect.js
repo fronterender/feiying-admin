@@ -41,6 +41,7 @@ function mlAutoCompleteReport(project,data){
 async function mlAutoPipeline(account,keys,stored){
   mlAutoCheck(account);mlAutoValidateTriggerKeys(account,keys);
   if(stored?.job)mlAutoValidateTriggerKeys(account,stored.job.keys);
+  if(await mlCollectCacheGet(JSON.stringify(['mail-manual-base-sync-v1',account])))throw Error('手动同步尚未核对，请先重试原同步任务');
   const check=()=>mlAutoCheck(account),progress=s=>{check();mlAutoLog(account,s);};
   let task=stored?.job||null;
   const save=async()=>{check();await mlCollectCachePut(mlAutoTaskKey(account),{...stored,job:task});};

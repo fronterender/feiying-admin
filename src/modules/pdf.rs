@@ -607,7 +607,7 @@ pub async fn get_annots(
     let annots = raw.get("annots").cloned().unwrap_or_else(|| json!([]));
     // 用户在系统里删掉的文件自带批注（PDF 的 /Annots），导出时按这个名单摘掉
     let file_drop = raw.get("fileDrop").cloned().unwrap_or_else(|| json!([]));
-    ApiResponse::ok(json!({ "annots": annots, "fileDrop": file_drop, "v": v,"docxEdits":raw.get("docxEdits").cloned().unwrap_or(Value::Null),"docxIns":raw.get("docxIns").cloned().unwrap_or(Value::Null) }))
+    ApiResponse::ok(json!({ "annots": annots, "fileDrop": file_drop, "v": v,"updated":raw.get("updated").cloned().unwrap_or(Value::Null),"currentSaveId":raw.get("currentSaveId").cloned().unwrap_or(Value::Null),"docxEdits":raw.get("docxEdits").cloned().unwrap_or(Value::Null),"docxIns":raw.get("docxIns").cloned().unwrap_or(Value::Null) }))
 }
 
 /// 存批注：整份覆盖写。前端每次增删改后调一次，数据量小、逻辑最简单。
@@ -665,7 +665,7 @@ pub async fn put_annots(
 
 /// New immutable PDF revision. Draft edits are supplied in this request only;
 /// neither the previous file nor its annotation sidecar is overwritten.
-#[derive(Deserialize)]
+#[derive(Serialize,Deserialize)]
 pub struct SaveRevision {pub base_version:u32,pub request_id:String,pub annots:Value,#[serde(default)]pub file_drop:Vec<String>,#[serde(default,alias="author")]pub operator:String,#[serde(default)]pub role:String,#[serde(default)]pub docx_edits:Value,#[serde(default)]pub docx_ins:Value}
 fn validate_revision(q:&SaveRevision,raw:&[u8])->Result<(),String>{
     if !id_ok(&q.request_id)||q.base_version==0{return Err("保存请求编号或版本无效".into());}
@@ -732,6 +732,48 @@ fn saved_revision_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str,q:&SaveR
     #[cfg(unix)]
     std::fs::File::open(dir).and_then(|f|f.sync_all()).map_err(|_|"版本索引持久化结果未确认，请核对后重发同一请求")?;
     Ok(json!({"version":ver,"current":next,"latestCurrent":next,"saved":true,"requestId":q.request_id,"reused":false}))
+}
+/// Explicit same-version save. Only the current sidecar changes; original bytes
+/// and all other versions remain untouched. Durable receipts prevent stale retries.
+fn saved_current_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str,q:&SaveRevision)->Result<Value,String>{
+    if !id_ok(id)||!id_ok(&q.request_id){return Err("文档或保存请求编号无效".into());}
+    let index=list.iter().position(|d|d.id==id).ok_or("文档不存在")?;
+    let d=&list[index];
+    if d.current!=q.base_version||d.pending.is_some(){return Err("当前版本已改变或存在待定版本，未覆盖其他版本".into());}
+    let v=d.versions.iter().find(|v|v.v==q.base_version).ok_or("当前版本不存在")?;
+    if std::path::Path::new(&v.file).file_name().and_then(|s|s.to_str())!=Some(v.file.as_str()){return Err("版本文件路径无效".into());}
+    let raw=std::fs::read(dir.join(&v.file)).map_err(|_|"原文件无法读取")?;validate_revision(q,&raw)?;
+    let side=dir.join(if q.base_version<=1{format!("{id}.annots.json")}else{format!("{id}.v{}.annots.json",q.base_version)});
+    let receipt=dir.join(format!("{id}.current-save-{}.json",q.request_id));
+    let payload=json!({"annots":q.annots,"fileDrop":q.file_drop,"docxEdits":q.docx_edits,"docxIns":q.docx_ins,"currentSaveId":q.request_id,"updated":now_iso()});
+    let fingerprint=serde_json::to_value(q).map_err(|_|"保存请求无效")?;
+    if receipt.exists(){let old:Value=serde_json::from_slice(&std::fs::read(&receipt).map_err(|_|"保存回执无法读取")?).map_err(|_|"保存回执无法解析")?;
+        if old["request"]!=fingerprint{return Err("同一保存编号对应不同内容，未覆盖".into());}
+        let saved:Value=serde_json::from_slice(&std::fs::read(&side).map_err(|_|"批注保存结果待核对")?).map_err(|_|"批注保存结果待核对")?;
+        if saved["annots"]!=q.annots||saved["fileDrop"]!=json!(q.file_drop)||saved["docxEdits"]!=q.docx_edits||saved["docxIns"]!=q.docx_ins{return Err("此保存之后已有更新，未重放旧内容，请重新打开".into());}
+    }else{
+        use std::io::Write;
+        let temporary=dir.join(format!("{id}.current-{}.tmp",q.request_id));
+        let mut file=std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&temporary).map_err(|_|"保存暂存文件不可写")?;
+        file.write_all(payload.to_string().as_bytes()).and_then(|_|file.sync_all()).map_err(|_|"保存未确认，请核对")?;
+        // Receipt first: a failure afterward requires inspection, never a stale overwrite.
+        let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&receipt).map_err(|_|"保存回执不可写")?;
+        file.write_all(json!({"request":fingerprint}).to_string().as_bytes()).and_then(|_|file.sync_all()).map_err(|_|"保存回执未确认")?;
+        std::fs::rename(&temporary,&side).map_err(|_|"当前版本保存结果未知，请核对")?;
+    }
+    list[index].annots=q.annots.as_array().map(|a|a.len()as u64).unwrap_or(0);list[index].updated=now_iso();
+    let temp=dir.join(format!("index-current-{id}-{}.tmp",q.request_id));
+    std::fs::write(&temp,serde_json::to_vec_pretty(list).map_err(|_|"索引无效")?).map_err(|_|"索引保存未确认")?;
+    std::fs::File::open(&temp).and_then(|f|f.sync_all()).map_err(|_|"索引持久化未确认")?;
+    std::fs::rename(temp,dir.join("index.json")).map_err(|_|"索引提交未确认")?;
+    Ok(json!({"saved":true,"current":q.base_version,"requestId":q.request_id,"version":list[index].versions.iter().find(|v|v.v==q.base_version),"saveMode":"current"}))
+}
+pub async fn save_current(Path(id):Path<String>,body:Bytes)->Json<ApiResponse<Value>>{
+    if body.len()>MAX_ANNOT_BYTES{return ApiResponse::fail("保存数据过大");}
+    let q:SaveRevision=match serde_json::from_slice(&body){Ok(q)=>q,Err(_)=>return ApiResponse::fail("保存参数无效")};
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    if std::fs::read(index_path()).ok().and_then(|raw|serde_json::from_slice::<Vec<PdfDoc>>(&raw).ok()).is_none(){return ApiResponse::fail("文档索引无法读取，未覆盖");}
+    let mut list=load_index();match saved_current_in(&data_dir(),&mut list,&id,&q){Ok(v)=>ApiResponse::ok(v),Err(e)=>ApiResponse::fail(e)}
 }
 pub async fn save_revision(Path(id):Path<String>,body:Bytes)->Json<ApiResponse<Value>>{
     if body.len()>MAX_ANNOT_BYTES{return ApiResponse::fail("保存数据过大");}

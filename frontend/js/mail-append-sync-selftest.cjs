@@ -15,6 +15,6 @@ elements['preview-button']={onclick:async()=>{previews++;c.planId='new-'+preview
 await elements.start.onclick();assert.equal(previews,1);assert.equal(requests.length,1);assert.equal(choice[0],'new-1');assert.equal(run('completed'),false);assert.equal(elements.start.disabled,false);n++;
 await elements.start.onclick();assert.equal(previews,2);assert.equal(requests.length,2);assert.notEqual(requests[0].body.session,requests[1].body.session);assert.equal(requests[1].body.offset,0);n++;
 mode='hold';const pending=elements.start.onclick();await new Promise(r=>setTimeout(r,5));await elements.start.onclick();assert.equal(requests.length,3);assert.equal(run('HANA_MAIL_BASE_ACTIVE.get(cacheKey).running'),true);release();await pending;n++;
-assert.ok(bridge.includes("if(!configOnly&&isMail&&HANA_MAIL_BASE_ACTIVE.get(cacheKey)?.running)"));assert.ok(bridge.includes("index_column:'',sync_mode:'append'"));assert.ok(bridge.includes('这里只保存发货清单总表后续同步使用'));n++;
+assert.ok(bridge.includes("if(!configOnly&&isMail&&HANA_MAIL_BASE_ACTIVE.get(cacheKey)?.running)"));assert.ok(bridge.includes("index_column:'',sync_mode:'append'"));assert.ok(bridge.includes('点击“同步”则按已保存配置'));n++;
 console.log(`${n}/${n} mail append sync tests passed; full shipping rows, repeat starts and in-flight guard, no real cloud writes`);
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -1948,8 +1948,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.65';
-  dialog.title='邮件数据收集 6.65 · 新邮件顺序自动归集同步';
+  dialog.dataset.collectVersion='6.66';
+  dialog.title='邮件数据收集 6.66 · 独立手动同步发货清单';
   const collectFolders = mlVisibleFolders(),preferredFolders={},folderPreferenceErrors={};
   for(const project of ['shipping_sn','lingyun','logistics']){try{preferredFolders[project]=mlCollectFolderSelection(demo?'demo':ML.active,project,ML.folder,collectFolders);}catch(e){preferredFolders[project]=[];folderPreferenceErrors[project]=e.message;}}
   const projectOptions=project=>collectFolders.concat((preferredFolders[project]||[]).filter(name=>!collectFolders.some(f=>f.name===name)).map(name=>({name,unavailable:true})));
@@ -2025,7 +2025,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.65/cache15；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=逐邮件KEY自动复用；版本=6.66/cache15；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
@@ -2152,7 +2152,7 @@ function mlCollectOpen() {
     bindColumns();paintPager(table.rows.length);
   }
 
-  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab='shipping';try{if(busy||clearing)throw Error('正在执行或导入Excel，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',configOnly:true,source:titles.shipping,cacheKey:mlBaseCacheKey(account,'shipping'),snapshot:()=>mlShippingAppendSnapshot(states.shipping_sn?.report,demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
+  dialog.querySelector('[data-base-sync]').onclick=async()=>{const tab='shipping';try{if(busy||clearing)throw Error('正在执行或导入Excel，请完成后再同步');if(typeof hanaBaseOpen!=='function')throw Error('同步组件未加载，请刷新页面');await hanaBaseOpen({module:'mail',configOnly:true,account,check:()=>{if(account!==ML.active||demo!==ML.demo)throw Error('邮箱账号已变化，请重新打开');if(busy||clearing)throw Error('正在归集或导入数据，请完成后再同步');},source:titles.shipping,cacheKey:mlBaseCacheKey(account,'shipping'),snapshot:()=>mlShippingAppendSnapshot(states.shipping_sn?.report,demo)});}catch(e){status.textContent=e.message;status.classList.add('warn');}};
   dialog.querySelector("[data-ky-query]").onclick = () => mlKyQueryOpen();
   dialog.querySelector("[data-close]").onclick = () => dialog.close();
   dialog.addEventListener("close", () => { liveLogging=false;clearInterval(liveHeartbeat);unsubMailLog();dialog.remove(); }, { once: true });
