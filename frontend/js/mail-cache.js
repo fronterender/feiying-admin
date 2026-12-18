@@ -504,7 +504,7 @@
     const countedTree = buildFolderTree(countedNodes, display);
     const meta = {
       version: VERSION, account, display_folders: display,
-      folders: countedTree.nodes, hierarchy: countedTree.hierarchy, roots: countedTree.roots,
+      folders: countedTree.nodes, roots: countedTree.roots,
       syncedAt: Date.now(), startedAt, status: errors.length ? 'partial' : 'ready',
       totalMails, totalFolders: selectable.length, totalFoldersInTree: countedTree.nodes.length,
       attachmentCount, errors: errors.slice(0, 200)
@@ -600,7 +600,6 @@
       folders.sort((a, b) => String(a.name).localeCompare(String(b.name)));
       const rec = { ...(latest || {}), version: VERSION, account, syncedAt: Date.now(),
         displayFolders: latest?.displayFolders ?? runtime()?.displayFolders ?? null, folders,
-        ...(latest?.hierarchy ? { hierarchy: latest.hierarchy } : {}),
         totalMails: folders.reduce((n, f) => n + (f.mails?.length || 0), 0),
         keys: folders.flatMap(f => (f.mails || []).map(m => m.key)) };
       await dbPut(db, STORE_KEYLISTS, accountKey(account), rec);
@@ -654,7 +653,7 @@
         if (result.mails) keyFolders.push({ name: folder.name, delimiter: folder.delimiter || '', selectable: true, mails: result.mails });
         else if (result.error) errors.push({ folder: folder.name, message: result.error });
       }
-      const record = { version: VERSION, account, syncedAt: Date.now(), displayFolders: display, folders: keyFolders, hierarchy: tree.hierarchy, totalMails: total, keys: keyFolders.flatMap(f => f.mails.map(m => m.key)), errors };
+      const record = { version: VERSION, account, syncedAt: Date.now(), displayFolders: display, folders: keyFolders, totalMails: total, keys: keyFolders.flatMap(f => f.mails.map(m => m.key)), errors };
       await withKeyListLock(account, async () => { await dbPut(db, STORE_KEYLISTS, accountKey(account), record); });
       emitStatus(account, { phase: errors.length ? 'partial' : 'ready', text: (errors.length ? '邮件KEY索引部分完成' : '邮件KEY索引已就绪') + ' · ' + total + ' 封邮件（未加载附件）', title: '仅缓存邮件名、收件时间、发件人KEY列表，不加载附件；数据收集命中缓存时直接使用解析结果' }, true);
       emitLog(account, '邮件KEY列表缓存完成 · ' + total + ' 封邮件' + (errors.length ? ' · ' + errors.length + ' 个文件夹失败' : '') + ' · 并发 ' + Math.min(KEY_CACHE_CONCURRENCY, selectable.length), { kind: 'key-cache', status: errors.length ? 'error' : 'done' });

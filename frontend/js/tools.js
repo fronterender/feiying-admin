@@ -972,11 +972,11 @@ function hanaStartDemo() {
   const schema=document.getElementById('hana-schema');if(schema)schema.innerHTML='<option value="DEMO_SAP">DEMO_SAP（模拟）</option>';
   const status=document.getElementById('hana-status');if(status){status.className='hana-status';status.textContent='测试数据 · 11 条样例 · 不连接真实SAP；同步需明确确认';}
   const head=document.getElementById('hana-tbl-head');if(head)head.textContent='DEMO_SAP.ZBSEGAI（模拟）';
-  const button=document.getElementById('hana-demo-toggle');if(button)button.textContent='清空测试数据';
+  const button=document.getElementById('hana-demo-toggle');if(button){button.hidden=true;button.style.display='none';button.textContent='加载测试数据';button.disabled=true;}
   hanaRenderTables();hanaUpdateActions();return hanaQueryTable();
 }
 function hanaToggleDemo() {
-  if(HANA_DEMO){hanaResetBrowse();return;}
+  if(HANA_DEMO)return hanaQueryTable();
   return hanaStartDemo();
 }
 
@@ -1039,7 +1039,7 @@ function hanaFillForm(c) {
 function hanaResetBrowse() {
   ++HANA_BROWSE_SEQ;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;
   HANA_DEMO=false;
-  const demoButton=document.getElementById('hana-demo-toggle');if(demoButton)demoButton.textContent='加载测试数据';
+  const demoButton=document.getElementById('hana-demo-toggle');if(demoButton){demoButton.hidden=false;demoButton.disabled=false;demoButton.style.display='';demoButton.textContent='加载测试数据';}
   HANA_SCHEMAS = [];
   HANA_TABLES = [];
   HANA_TABLE_VIEW = [];
