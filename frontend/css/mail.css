@@ -498,6 +498,12 @@
   white-space: nowrap;
 }
 
+.ml-tab-badge.is-loading {
+  min-width: auto;
+  font-weight: 500;
+  color: #8f959e;
+}
+
 .ml-tab.on .ml-tab-badge {
   background: var(--primary);
   color: #fff;

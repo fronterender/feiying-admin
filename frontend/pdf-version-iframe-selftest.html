@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PDF 外部版本 postMessage 联调自测</title>
+<style>body{font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;margin:24px;color:#1f2937}pre{background:#f5f7fa;padding:12px;border-radius:8px;white-space:pre-wrap}h1{font-size:18px}iframe{width:100%;height:420px;border:1px solid #d8dee9;border-radius:10px}</style>
+</head>
+<body>
+<h1>PDF 外部版本 postMessage 联调自测</h1>
+<p>仅本机同源模拟父容器，不连接真实妙搭、不写文件。</p>
+<pre id="log">准备中…</pre>
+<iframe id="frame" title="PDF"></iframe>
+<script>
+(async()=>{
+  const log=document.getElementById('log'),frame=document.getElementById('frame');
+  const results=[];const entries=[];let versionSelected=null,setVersionsResult=null;
+  const write=()=>{log.textContent=[...results,...entries,versionSelected?'收到 versionSelected：'+JSON.stringify(versionSelected):'','等待 versionSelected'].join('\n');};
+  window.addEventListener('message',event=>{
+    if(event.origin!==location.origin||event.source!==frame.contentWindow)return;
+    const data=event.data||{};
+    if(data.channel!=='platform.pdf'||data.version!==1)return;
+    if(data.type==='result'&&data.action==='setVersions'){setVersionsResult=data;}
+    if(data.type==='versionSelected'){versionSelected=data;}
+    write();
+  });
+  frame.src='/?page=pdf&mode=content&postMessageOrigin='+encodeURIComponent(location.origin);
+  await new Promise(resolve=>frame.addEventListener('load',resolve,{once:true}));
+  const send={channel:'platform.pdf',version:1,type:'setVersions',requestId:'iframe-versions-1',payload:{versions:[{id:'v1',label:'初稿'},{id:'v2',label:'复核版'}],currentId:'v2'}};
+  frame.contentWindow.postMessage(send,location.origin);
+  const waitFor=async fn=>{for(let i=0;i<80;i++){if(fn())return true;await new Promise(r=>setTimeout(r,100));}return !!fn();};
+  const ok1=await waitFor(()=>!!setVersionsResult);
+  results.push((ok1&&setVersionsResult.success&&setVersionsResult.data&&setVersionsResult.data.count===2?'通过':'失败')+' · 父容器发送 setVersions 收到成功回执');
+  const doc=frame.contentDocument;
+  const badge=doc&&doc.getElementById('pd-ver');
+  const ok2=await waitFor(()=>badge&&badge.style.display!=='none'&&badge.textContent.includes('复核版')&&badge.textContent.includes('▾'));
+  results.push((ok2?'通过':'失败')+' · iframe 版本徽标显示外部版本：'+(badge?badge.textContent:'无'));
+  let rows=[];
+  if(badge){badge.click();await new Promise(r=>setTimeout(r,200));rows=doc.querySelectorAll('#pd-vermenu-list [data-ext-index]');}
+  results.push((rows.length===2?'通过':'失败')+' · 点击后版本下拉展示外部版本 '+(rows.length)+' 项');
+  if(rows.length){rows[0].click();}
+  const ok4=await waitFor(()=>!!versionSelected);
+  const payload=versionSelected&&versionSelected.payload;
+  results.push((ok4&&payload&&payload.versionId==='v1'&&payload.label==='初稿'&&typeof payload.selectedAt==='string'&&payload.docId!==undefined?'通过':'失败')+' · 选择版本后父容器收到 versionSelected');
+  const ok5=badge&&badge.textContent.includes('初稿')&&badge.textContent.includes('▾');
+  results.push((ok5?'通过':'失败')+' · iframe 徽标更新为选中版本：'+(badge?badge.textContent:'无'));
+  write();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<title>SAP字段映射隔离自测</title>
+<link rel="stylesheet" href="css/tools.css?v=5.49">
+<style>body{height:auto;overflow:auto;padding:20px;font-family:system-ui}.pass{color:#176737}.fail{color:#b42318}#hana-result{max-width:900px}</style>
+</head><body>
+<h2>SAP 字段映射隔离与自动保存自测</h2>
+<p>离线模拟连接与表，不读取真实连接、不连接数据库。</p>
+<p id="summary">正在测试…</p><ol id="results"></ol>
+<div id="tool-panel-hana">
+  <input type="hidden" id="hana-host"><input type="hidden" id="hana-port"><input type="hidden" id="hana-user"><input type="hidden" id="hana-pwd"><input type="hidden" id="hana-tls">
+  <select id="hana-schema"><option value="S1">S1</option></select>
+  <button id="hana-table-query" type="button">查询</button>
+  <button id="hana-field-map" type="button">字段映射</button>
+  <span id="hana-filter-summary"></span>
+  <div id="hana-result"></div>
+</div>
+<script>
+const escapeHtml=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let lastToast='';function toast(msg){lastToast=String(msg||'');}
+</script>
+<script src="js/tools.js?v=5.56"></script>
+<script src="js/hana-mapping-selftest.js?v=1"></script>
+</body></html>

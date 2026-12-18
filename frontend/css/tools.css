@@ -193,7 +193,6 @@
 .hana-query-controls { display:flex; align-items:center; gap:8px; flex-wrap:wrap; width:100%; }
 .hana-query-controls #hana-table-query { margin-left:auto; flex-shrink:0; }
 .hana-query-actions input { width:100px; height:32px; border:1px solid var(--line); border-radius:7px; padding:0 8px; }
-.hana-query-actions input[type="month"] { width:150px; }
 .hana-filter-summary { flex-basis:100%; line-height:1.6; }
 .hana-demo-note { padding:9px 12px; margin-bottom:10px; border:1px solid #ffe2a8; border-radius:8px; background:#fffbef; color:#8f6200; font-size:12px; }
 .hana-field-search { width:100%; box-sizing:border-box; padding:8px 10px; margin-bottom:10px; border:1px solid var(--line); border-radius:7px; }
@@ -255,3 +254,6 @@
 .hana-conn-result { padding-bottom:8px; min-height:18px; }
 .hana-conn-hidden { display:none; }
 @media (max-width: 720px) { .hana-conn-select-f { max-width:none; flex-basis:100%; } }
+
+.hana-alias-saved { min-height:18px; color:#176737; }
+.hana-alias-saved:empty { display:none; }

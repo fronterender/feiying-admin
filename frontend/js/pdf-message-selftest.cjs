@@ -38,5 +38,16 @@ const queued=message('queued-current',current);listener({data:queued,origin:'htt
 listener({data:message('queued-same-doc',current),origin:'http://127.0.0.1:8899',source:parent});vm.runInContext('PDFV.openSeq++;',context);await new Promise(r=>setTimeout(r,5));assert.equal(replies.at(-1).data.error.code,'DOCUMENT_CHANGED');assert.equal(vm.runInContext('PDFV.annots.length',context),count);n++;
 vm.runInContext('PDFV.revisionBusy=true',context);r=await send(message('busy',current));assert.equal(r.error.code,'NOT_READY');vm.runInContext('PDFV.revisionBusy=false',context);n++;
 r=await send(message('bad-optional',{...current,docId:null}));assert.equal(r.error.code,'INVALID_DOCUMENT');n++;
-console.log(`${n} / ${n} postMessage validation/save tests passed; no real files or network writes`);
+const versionMessage=(id,payload)=>({channel:'platform.pdf',version:1,type:'setVersions',requestId:id,payload});
+r=await send(versionMessage('versions1',{versions:[{id:'v1',label:'初稿'},{id:'v2',label:'复核版'}],currentId:'v2'}),'https://host.example');
+assert.equal(r.success,true);assert.equal(r.data.accepted,true);assert.equal(r.data.count,2);assert.equal(r.data.currentId,'v2');assert.equal(vm.runInContext('PDFV.externalVersions.length',context),2);assert.equal(vm.runInContext('PDFV.externalVersionId',context),'v2');n++;
+r=await send(versionMessage('versions-dup',{versions:[{id:'v1',label:'A'},{id:'v1',label:'B'}]}),'https://host.example');assert.equal(r.error.code,'DUPLICATE_VERSION_ID');n++;
+r=await send(versionMessage('versions-label',{versions:[{id:'v1',label:''}]}),'https://host.example');assert.equal(r.error.code,'INVALID_VERSION_LABEL');n++;
+r=await send(versionMessage('versions-current',{versions:[{id:'v1',label:'A'}],currentId:'v9'}),'https://host.example');assert.equal(r.error.code,'INVALID_CURRENT_VERSION');n++;
+r=await send({...versionMessage('versions-ver',{versions:[{id:'v1',label:'A'}]}),version:2},'https://host.example');assert.equal(r.error.code,'UNSUPPORTED_VERSION');n++;
+const beforeVersionReplies=replies.length;await send(versionMessage('versions-evil',{versions:[{id:'v1',label:'A'}]}),'https://evil.example');assert.equal(replies.length,beforeVersionReplies);assert.equal(vm.runInContext('PDFV.externalVersions.length',context),2);n++;
+vm.runInContext('pdSelectExternalVersion(0)',context);const selected=replies.at(-1);assert.equal(selected.data.channel,'platform.pdf');assert.equal(selected.data.version,1);assert.equal(selected.data.type,'versionSelected');assert.equal(selected.data.payload.versionId,'v1');assert.equal(selected.data.payload.label,'初稿');assert.equal(selected.data.payload.docId,'fixture');assert.equal(typeof selected.data.payload.selectedAt,'string');assert.equal(selected.origin,'https://host.example');assert.equal(vm.runInContext('PDFV.externalVersionId',context),'v1');n++;
+r=await send(versionMessage('versions-keep',{versions:[{id:'v3',label:'最新'},{id:'v1',label:'初稿'}]}),'https://host.example');assert.equal(r.data.currentId,'v1');n++;
+r=await send(versionMessage('versions-clear',{versions:[]}),'https://host.example');assert.equal(r.success,true);assert.equal(r.data.count,0);assert.equal(vm.runInContext('PDFV.externalVersions',context),null);assert.equal(vm.runInContext('PDFV.externalVersionId',context),null);n++;
+console.log(`${n} / ${n} postMessage validation/save/version tests passed; no real files or network writes`);
 })().catch(e=>{console.error(e);process.exitCode=1;});

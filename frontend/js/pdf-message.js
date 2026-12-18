@@ -3,7 +3,7 @@
   'use strict';
   const channel='platform.pdf',protocolVersion=1;
   const entries=new Map();let serial=Promise.resolve();
-  let parentOrigin='',savePacket=null,saveWait=null,savePreparing=false;
+  let parentOrigin='',parentMessageOrigin='',savePacket=null,saveWait=null,savePreparing=false;
   function consumeSaveResult(event){
     const data=event.data;
     if(data?.type!=='savePdfResult')return false;
@@ -35,7 +35,20 @@
       try{window.parent.postMessage({channel,version:protocolVersion,type:'savePdf',requestId,payload},origin);}catch(e){clearTimeout(timer);saveWait=null;savePacket=null;reject(error('SEND_FAILED','无法向父网页传递PDF：'+e.message));}
     });
   }
-  window.PDFMessageBridge={saveToParent,canSave:()=>window.parent!==window&&!!parentOrigin,retryPending:()=>!!savePacket||!!saveWait||savePreparing};
+  function parentTargetOrigin(){
+    if(window.parent===window)return '';
+    if(parentMessageOrigin&&allowedOrigin(parentMessageOrigin))return parentMessageOrigin;
+    if(parentOrigin&&allowedOrigin(parentOrigin))return parentOrigin;
+    try{const origins=new URLSearchParams(location.search).getAll('postMessageOrigin').filter(allowedOrigin);return origins.length===1?origins[0]:'';}catch{return '';}
+  }
+  function selectVersion(version){
+    const target=parentTargetOrigin();
+    if(!target)throw error('PARENT_NOT_READY','父网页尚未发送消息且未配置唯一的postMessageOrigin，无法回传版本选择');
+    const payload={versionId:version.id,label:version.label,docId:typeof PDFV!=='undefined'&&PDFV.cur?PDFV.cur.id||null:null,selectedAt:new Date().toISOString()};
+    window.parent.postMessage({channel,version:protocolVersion,type:'versionSelected',payload},target);
+    return true;
+  }
+  window.PDFMessageBridge={saveToParent,selectVersion,canSave:()=>window.parent!==window&&!!parentOrigin,retryPending:()=>!!savePacket||!!saveWait||savePreparing};
   const error=(code,message)=>Object.assign(Error(message),{code});
   function allowedOrigin(raw){try{const u=new URL(raw);return ['http:','https:'].includes(u.protocol)&&u.origin===raw&&!u.username&&!u.password;}catch{return false;}}
   function trust(event){
@@ -103,10 +116,43 @@
     if(PDFV.cur?.id===docId&&(PDFV.ver||1)===ver){pdPushHist({type:'add',a:annot});if(PDFV.side)pdRenderSide();}
     return {annotationId:id,docId,documentVersion:ver,page:p.page,saved:false,draft:true};
   }
+  function validatedVersions(data){
+    if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
+    if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
+    const p=data.payload;
+    if(!p||typeof p!=='object'||Array.isArray(p))throw error('INVALID_PAYLOAD','缺少版本列表参数');
+    if(!Array.isArray(p.versions))throw error('INVALID_VERSIONS','payload.versions必须为数组');
+    if(p.versions.length>200)throw error('VERSION_LIMIT','版本列表不能超过200项');
+    const seen=new Set(),versions=[];
+    for(const it of p.versions){
+      if(!it||typeof it!=='object'||Array.isArray(it))throw error('INVALID_VERSION','每个版本必须为对象');
+      const id=it.id;
+      const idOk=(typeof id==='string'&&id.trim().length>0&&id.length<=128&&!/[\x00-\x1f]/.test(id))||(Number.isSafeInteger(id)&&id>=0);
+      if(!idOk)throw error('INVALID_VERSION_ID','版本id必须为非空字符串（1–128字符）或非负整数');
+      const key=String(id);
+      if(seen.has(key))throw error('DUPLICATE_VERSION_ID','版本id不能重复');
+      seen.add(key);
+      if(typeof it.label!=='string'||!it.label.trim()||it.label.length>200||/[\x00-\x1f]/.test(it.label))throw error('INVALID_VERSION_LABEL','版本label必须为非空字符串（1–200字符）');
+      versions.push({id,label:it.label.trim()});
+    }
+    let currentId=p.currentId;
+    if(currentId!==undefined&&currentId!==null){
+      const ok=(typeof currentId==='string'&&currentId.trim().length>0)||(Number.isSafeInteger(currentId)&&currentId>=0);
+      if(!ok||!seen.has(String(currentId)))throw error('INVALID_CURRENT_VERSION','currentId必须匹配版本列表中的一个id');
+    }else currentId=undefined;
+    return {versions,currentId};
+  }
   window.addEventListener('message',event=>{
     if(event.data?.channel!==channel||!trust(event))return;
+    if(event.source===window.parent)parentMessageOrigin=event.origin;
     if(consumeSaveResult(event))return;
     const data=event.data;
+    if(data.type==='setVersions'){
+      const reply=result=>{if(!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;try{event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'setVersions',...result},event.origin);}catch{}};
+      let parsed;try{parsed=validatedVersions(data);}catch(e){reply({success:false,error:{code:e.code||'INVALID_MESSAGE',message:e.message}});return;}
+      if(typeof pdSetExternalVersions!=='function'){reply({success:false,error:{code:'NOT_READY',message:'PDF版本界面尚未加载'}});return;}
+      try{const out=pdSetExternalVersions(parsed.versions,parsed.currentId);reply({success:true,data:{accepted:true,...out}});}catch(e){reply({success:false,error:{code:'INTERNAL_ERROR',message:e.message}});}return;
+    }
     if(data.type==='registerParent'){
       if(event.source!==window.parent||window.parent===window||data.version!==protocolVersion||!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;
       if(savePacket&&savePacket.origin!==event.origin)return;

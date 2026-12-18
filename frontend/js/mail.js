@@ -9,6 +9,7 @@ const ML = {
   folder: "INBOX",
   folders: [],    // name 是服务器原始路径；count 为 null 表示数量未知
   folderAccount: "", folderError: "", folderSeq: 0,
+  displayAccount: "",
   folderCountRevisions: new Map(), // Prevent an older directory response replacing a newer list count.
   displayFolders: null, // null = not configured, [] = none; both show no folders
   items: [],
@@ -50,7 +51,7 @@ function mlResetMailboxView() {
   ML.readData=null;
   ML.folderCountRevisions.clear();
   Object.assign(ML, { folder: "INBOX", folders: [], items: [], total: null,
-    folderError: "", folderAccount: "", displayFolders: null, hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
+    folderError: "", folderAccount: "", displayAccount: "", displayFolders: null, hasMore: false, loading: false, page: 1, uid: 0, q: "", view: "none", draft: null });
   ++ML.folderSeq;
   ++ML.loadSeq;
   ++ML.readSeq;
@@ -117,6 +118,7 @@ async function mlRefreshAccounts() {
       ML.accounts = r.data.accounts || [];
       ML.active = r.data.active || "";
       ML.displayFolders = Array.isArray(r.data.display_folders) ? r.data.display_folders : null;
+      ML.displayAccount = ML.active;
     }
   } catch (e) {
     /* 服务没起来时静默，登录页照常显示 */
@@ -128,7 +130,8 @@ async function mlRefreshFolders() {
   if (ML.demo || ML.folderAccount !== account) {
     ML.folderCountRevisions.clear();
     ML.folders = []; ML.folderError = ""; ML.folderAccount = account;
-    ML.displayFolders = ML.demo?.displayFolders ?? null;
+    if (ML.demo) ML.displayFolders = ML.demo?.displayFolders ?? null;
+    else if (ML.displayAccount !== account) ML.displayFolders = null;
   }
   if (ML.demo) return;
   const countRevisions = new Map(ML.folderCountRevisions);
@@ -143,6 +146,7 @@ async function mlRefreshFolders() {
         ? {...folder, count: old.count} : folder;
     });
     ML.displayFolders = Array.isArray(r.data.display_folders) ? r.data.display_folders : null;
+    ML.displayAccount = account;
     ML.folderError = "";
   } catch (e) {
     if (ML.demo || account !== ML.active || seq !== ML.folderSeq) return;
@@ -177,12 +181,16 @@ async function mlPaint() {
     return;
   }
   mlShell(); // Settings remain available while only selected-folder counts refresh.
-  await mlRefreshFolders();
+  const initialFolder = ML.folder;
+  const folderRefresh = mlRefreshFolders();
+  const initialLoad = initialFolder ? mlLoad() : Promise.resolve();
+  await folderRefresh;
   mlStartOfflineCache(false);
   if (!ML.demo && !ML.autoDisabled && ML.displayFolders?.length) mlStartAutoRefresh();
   mlRepaintTabs(); // Settings may reveal a new account or previously empty selection.
   mlStartAutoRefresh();
-  return mlLoad();
+  if (ML.folder !== initialFolder) return mlLoad();
+  return initialLoad;
 }
 
 /* ---------------- 登录页 ---------------- */
@@ -467,6 +475,7 @@ async function mlFolderSettings() {
       if (!dialog.isConnected || account !== ML.active || demo !== ML.demo) return;
       ++ML.folderSeq; // A directory request begun before this save must not overwrite the new list.
       ML.displayFolders = Array.isArray(r.data?.display_folders) ? r.data.display_folders : null;
+      ML.displayAccount = account;
       if (!demo) await mlRefreshFolders();
       mlEnsureVisibleFolder();
       mlStartOfflineCache(true);
@@ -484,9 +493,17 @@ function mlSentPath() {
   return selectable.find(f => f.role === 'sent')?.name || selectable.find(f => /^(sent|sent items|sent mail|已发送|已发送邮件)$/i.test(mlFolderLabel(f.name)))?.name || 'Sent';
 }
 
+// Configured folders are shown immediately as placeholders with a loading count while the folder tree request is in flight.
+function mlPlaceholderFolders() {
+  if (ML.demo) return [];
+  const existing = new Set(ML.folders.map(f => f.name));
+  return (Array.isArray(ML.displayFolders) ? ML.displayFolders : [])
+    .filter(name => name && !existing.has(name))
+    .map(name => ({name, count: null, countLoading: true, selectable: true, delimiter: "", depth: 0}));
+}
 // Display preferences are not permissions: only navigation/collect choices are filtered.
 function mlAllFolders() {
-  const folders = ML.demo ? [{name: "INBOX", count: ML.demo.inbox.length}, {name: "Sent", role: "sent", count: ML.demo.sent.length}] : [...ML.folders];
+  const folders = ML.demo ? [{name: "INBOX", count: ML.demo.inbox.length}, {name: "Sent", role: "sent", count: ML.demo.sent.length}] : [...ML.folders, ...mlPlaceholderFolders()];
   if (!folders.some(f => f.name.toUpperCase() === "INBOX")) folders.unshift({name: "INBOX"});
   return folders;
 }
@@ -499,7 +516,8 @@ function mlIsFolderVisible(name) {
 function mlVisibleFolders() { return mlAllFolders().filter(f => mlIsFolderVisible(f.name)); }
 function mlEnsureVisibleFolder() {
   const folders = mlVisibleFolders().filter(f => f.selectable !== false);
-  const next = folders.some(f => f.name === ML.folder) ? ML.folder : (folders[0]?.name || "");
+  const preferred = (Array.isArray(ML.displayFolders) ? ML.displayFolders : []).map(name => folders.find(f => f.name === name)).find(Boolean);
+  const next = folders.some(f => f.name === ML.folder) ? ML.folder : (preferred?.name || folders[0]?.name || "");
   if (next === ML.folder) return false;
   ML.folder = next; ML.uid = 0; ML.items = []; ML.total = null;
   ML.q = ""; ML.hasMore = false; ML.loading = false;
@@ -540,7 +558,7 @@ function mlFoldersHtml() {
     return `<button type="button" class="ml-folder-node ${on ? "on" : ""}" data-folder="${mlEsc(f.name)}" style="${indent}" data-depth="${depth}"
       aria-current="${on ? "page" : "false"}" aria-controls="ml-list" onclick="mlPickFolder(this.dataset.folder)" title="${title}">
       <span class="ml-folder-name">${label}</span>
-      ${Number.isInteger(f.count) ? `<span class="ml-tab-badge" title="邮件总数：${f.count}" aria-label="邮件总数：${f.count}">${f.count}</span>` : ""}
+      ${Number.isInteger(f.count) ? `<span class="ml-tab-badge" title="邮件总数：${f.count}" aria-label="邮件总数：${f.count}">${f.count}</span>` : (f.countLoading && !ML.folderError ? `<span class="ml-tab-badge is-loading" title="正在加载邮件数量" aria-label="正在加载邮件数量">加载中</span>` : "")}
     </button>`;
   }).join("");
   return items ? `<div class="ml-folder-section">${notice}${items}</div>` : notice;
@@ -581,6 +599,7 @@ function mlRepaintTabs() {
 }
 
 function mlShell() {
+  mlEnsureVisibleFolder();
   const root = document.getElementById("ml-root");
   const mailbox = ML.demo ? "演示收件箱" : (mlAcc()?.email || "");
   root.innerHTML = `

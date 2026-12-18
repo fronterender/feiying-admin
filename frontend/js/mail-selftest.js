@@ -133,6 +133,21 @@ async function runChecks() {
     await check('完整路径不重复补 INBOX','路径不变',()=>mlResolveFolderNames('INBOX/发货清单').names[0]===SHIP?'路径不变':'路径错误');
     await check('手工输入多目录保存并隐藏收件箱','仅2个目录，收件箱不显示',async()=>{await setVisible([SHIP,ACK]);return buttons().length===2 && buttons().every(b=>[SHIP,ACK].includes(b.dataset.folder)) && !el('ml-tabs').textContent.includes('收件箱')?'仅2个目录，收件箱不显示':'名单过滤失败'});
     await check('保存后刷新仍按名单显示','2个目录',async()=>{await mlPaint();return `${buttons().length}个目录`});
+    await check('打开模块默认加载已配置文件夹，数量先显示加载中','2 个目录，默认发货加载中→加载完成',async()=>{
+      const accounts=ML.accounts.slice(), active=ML.active;
+      mlResetMailboxView();
+      ML.autoDisabled=true; ML.active=active; ML.accounts=accounts;
+      ML.displayFolders=[SHIP,ACK]; ML.displayAccount=active;
+      let release; holdFolders=new Promise(resolve=>release=resolve);
+      const opening=mlPaint();
+      await nextTurn(); await nextTurn();
+      const during={buttons:buttons().length,selected:buttons().find(b=>b.classList.contains('on'))?.dataset.folder,loading:buttons().filter(b=>b.querySelector('.ml-tab-badge')?.textContent==='加载中').length,ids:ids().length,folder:ML.folder,listRequests};
+      release(); holdFolders=null;
+      await opening; await nextTurn();
+      const after={buttons:buttons().length,badges:buttons().map(b=>b.querySelector('.ml-tab-badge')?.textContent),selected:buttons().find(b=>b.classList.contains('on'))?.dataset.folder,ids:ids().length,folder:ML.folder};
+      const ok=during.buttons===2&&during.selected===SHIP&&during.loading===2&&during.ids>0&&during.folder===SHIP&&during.listRequests>=1&&after.buttons===2&&after.badges.length===2&&after.badges.every(t=>t&&t!=='加载中')&&after.selected===SHIP&&after.ids>0&&after.folder===SHIP;
+      return ok?'2 个目录，默认发货加载中→加载完成':JSON.stringify({during,after});
+    });
     await check('数据收集只提供名单内目录','2个选项',async()=>{mlCollectOpen();const d=document.querySelector('.ml-collect');const n=d.querySelectorAll('[data-collect-project="shipping_sn"] [data-collect-root]').length;d.close();return `${n}个选项`});
     await check('清空名单恢复选择提示且不加载其他邮件','选择提示，无目录邮件',async()=>{const n=listRequests;await setVisible([]);return !buttons().length&&!ids().length&&!ML.hasMore&&!ML.folder&&el('ml-view').textContent.includes('请选择文件夹')&&!el('ml-messages').textContent&&listRequests===n?'选择提示，无目录邮件':'提示缺失或仍读取未选目录';});
     await check('切换账号不串显示设置','新账号未设置不显示',async()=>{ML.active='other-fixture';await mlRefreshFolders();mlRepaintTabs();const ok=!buttons().length&&ML.displayFolders===null&&el('ml-view').textContent.includes('请选择文件夹');ML.active='fixture';await mlRefreshFolders();mlRepaintTabs();return ok?'新账号未设置不显示':'设置串账号'});

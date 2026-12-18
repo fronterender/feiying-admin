@@ -38,6 +38,8 @@ const PDFV = {
   cmpB: null,         // 比对右（待确认）PDFDocumentProxy
   cmpZoom: 1,
   diff: [],           // 差异块
+  externalVersions: null, // 父网页通过 postMessage 提供的版本列表 [{id,label}]
+  externalVersionId: null, // 外部版本列表中当前选中项的 id
 };
 
 /* ---------------- 页面骨架 ---------------- */
@@ -163,6 +165,7 @@ function renderPdf() {
   pdInitLib();
   pdBlankDocument();
   pdSyncWho();
+  if(PDFV.externalVersions?.length)pdVerBadge();
   const seq = PDFV.openSeq;
   pdLoadFiles().then(() => { if (seq === PDFV.openSeq && document.getElementById('pd-work')) return pdAfterLoad(); });
 }
@@ -1244,12 +1247,73 @@ async function pdOpenDocxView() {
 /* ---------------- 版本徽标 / 待确认条 ---------------- */
 
 
-/* 版本下拉：列全部历史版本，点一个就只读查看它 */
+function pdExternalVersions() {
+  return Array.isArray(PDFV.externalVersions) && PDFV.externalVersions.length ? PDFV.externalVersions : [];
+}
+function pdExternalSelected() {
+  const list = pdExternalVersions();
+  return list.find((it) => String(it.id) === String(PDFV.externalVersionId)) || list[0] || null;
+}
+function pdSetExternalVersions(versions, currentId) {
+  const list = Array.isArray(versions) ? versions.map((it) => ({id: it.id, label: it.label})) : [];
+  if (!list.length) {
+    PDFV.externalVersions = null; PDFV.externalVersionId = null;
+    pdVerMenuClose(); pdVerBadge();
+    return {count: 0, currentId: null};
+  }
+  const prev = PDFV.externalVersionId;
+  let chosen = currentId !== undefined && currentId !== null ? list.find((it) => String(it.id) === String(currentId)) : null;
+  if (!chosen && prev !== null && prev !== undefined) chosen = list.find((it) => String(it.id) === String(prev));
+  if (!chosen) chosen = list[0];
+  PDFV.externalVersions = list;
+  PDFV.externalVersionId = chosen.id;
+  pdVerMenuClose(); pdVerBadge();
+  return {count: list.length, currentId: chosen.id};
+}
+function pdSelectExternalVersion(index) {
+  const item = pdExternalVersions()[index];
+  if (!item) return;
+  pdVerMenuClose();
+  PDFV.externalVersionId = item.id;
+  pdVerBadge();
+  const bridge = window.PDFMessageBridge;
+  if (!bridge || typeof bridge.selectVersion !== "function") {
+    pdToast("已选择版本：" + item.label);
+    return;
+  }
+  try {
+    bridge.selectVersion(item);
+    pdToast("已选择版本：" + item.label);
+  } catch (e) {
+    pdToast("已选择版本：" + item.label + "，但通知父网页失败：" + e.message);
+  }
+}
+
+/* 版本下拉：父网页提供版本列表时优先展示外部版本；否则列本机历史版本，点一个只读查看 */
 function pdVerMenu() {
   const m = document.getElementById("pd-vermenu");
   const btn = document.getElementById("pd-ver");
-  if (!m || !btn || PDFV.unsaved) return;
+  if (!m || !btn) return;
   if (m.style.display !== "none") { m.style.display = "none"; return; }
+  const ext = pdExternalVersions();
+  if (ext.length) {
+    const active = pdExternalSelected();
+    const rows = ext.map((it, index) => {
+      const on = !!active && String(active.id) === String(it.id);
+      return '<div class="pd-vermenu-i' + (on ? " on" : "") + '" data-ext-index="' + index + '" onclick="pdSelectExternalVersion(' + index + ')">' +
+        '<b>' + escapeHtml(it.label) + '</b>' +
+        '<span class="tag">' + (on ? "已选" : "") + '</span>' +
+        '</div>';
+    }).join("");
+    document.getElementById("pd-vermenu-list").innerHTML = rows;
+    const r = btn.getBoundingClientRect();
+    m.style.display = "";
+    m.style.left = Math.round(Math.min(r.left, window.innerWidth - 260)) + "px";
+    m.style.top = Math.round(r.bottom + 6) + "px";
+    setTimeout(() => document.addEventListener("click", pdVerMenuClose, { once: true }), 0);
+    return;
+  }
+  if (PDFV.unsaved) return;
   const meta = (PDFV.files || []).find((f) => f.id === (PDFV.cur || {}).id);
   if (!meta) return;
   const curV = meta.current || 1;
@@ -1293,6 +1357,14 @@ function pdPdfDirty(){if(PDFV.kind!=='pdf')return false;const p=pdRevisionPayloa
 function pdVerBadge() {
   const el = document.getElementById("pd-ver");
   if (!el) return;
+  const ext = pdExternalVersions();
+  if (ext.length) {
+    const sel = pdExternalSelected();
+    el.style.display = ""; el.classList.toggle("ro", !!PDFV.readonly);
+    el.textContent = (sel ? sel.label : "版本") + " ▾";
+    el.title = "切换外部容器提供的版本";
+    return;
+  }
   if (!PDFV.cur) { el.style.display = "none"; return; }
   el.style.display = "";
   el.classList.toggle("ro", !!PDFV.readonly);
