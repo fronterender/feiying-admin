@@ -20,7 +20,7 @@ const PDFV = {
   hideAnnots: false,
   side: false,
   author: window.parent!==window ? "" : (localStorage.getItem("pd-author") || "李延平"),
-  manualUser: null, manualUserBusy: false,
+  manualUser: null, manualUserBusy: false, userLookupBusy:false, userLookupError:'',
   docxIns: {},         // 本地插入：{ rid: [{ pos, text, at }] }
   docxComments: [],    // 本地批注：[{ id, rid, start, end, text, quote, author, at }]
   docxCaret: null,     // 光标：{ rid, pos, afterIns }
@@ -163,7 +163,7 @@ function renderPdf() {
   </div>`;
   pdInitLib();
   pdBlankDocument();
-  pdSyncWho();
+  pdSyncWho();void pdRefreshParentUser();
   if(PDFV.externalVersions?.length)pdVerBadge();
   const seq = PDFV.openSeq;
   pdLoadFiles().then(() => { if (seq === PDFV.openSeq && document.getElementById('pd-work')) return pdAfterLoad(); });
@@ -503,7 +503,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
     pdToast("打开失败：" + (e && e.message ? e.message : e));
     if(seq===PDFV.openSeq){PDFV.doc=null;pdShowEmpty();}
   } finally {
-    if(seq===PDFV.openSeq)pdSetLoading(false);
+    if(seq===PDFV.openSeq){pdSetLoading(false);void pdRefreshParentUser();}
   }
 }
 
@@ -592,7 +592,17 @@ function pdManualAnnotationContext(){return {id:PDFV.cur?.id,version:PDFV.ver||1
 function pdManualAnnotationCheck(c){
   if(!c.id||PDFV.cur?.id!==c.id||(PDFV.ver||1)!==c.version||PDFV.openSeq!==c.seq||PDFV.doc!==c.doc||PDFV.kind!==c.kind||PDFV.externalVersionId!==c.externalVersionId||PDFV.readonly||PDFV.cmp||PDFV.revisionBusy)throw Error('查询人员期间文档或版本已变化，未提交评注，请在当前文档重新操作');
 }
-function pdUseManualUser(user){PDFV.manualUser=user;PDFV.author=user.name;pdSyncWho();}
+function pdUseManualUser(user){PDFV.manualUser=user;PDFV.author=user.name;PDFV.userLookupError='';pdSyncWho();
+  // Update draft headers only: rebuilding cards would lose focus or typed content.
+  for(const a of PDFV.annots||[])if(a.draft&&!a.author){const card=document.querySelector('.pd-card[data-id="'+a.id+'"]');const who=card?.querySelector('.pd-card-who'),avatar=card?.querySelector('.pd-avatar');if(who)who.textContent=user.name;if(avatar)avatar.textContent=user.name.slice(0,1);}
+}
+async function pdRefreshParentUser(){
+  if(window.parent===window||PDFV.userLookupBusy||!document.getElementById('pd-who')||typeof window.PDFMessageBridge?.getCurrentUser!=='function')return;
+  const seq=PDFV.openSeq;PDFV.userLookupBusy=true;PDFV.userLookupError='';pdSyncWho();
+  try{const user=await window.PDFMessageBridge.getCurrentUser();if(seq===PDFV.openSeq)pdUseManualUser(user);}
+  catch(e){if(seq===PDFV.openSeq){PDFV.userLookupError=e.message;PDFV.manualUser=null;pdSyncWho();}}
+  finally{PDFV.userLookupBusy=false;pdSyncWho();if(seq!==PDFV.openSeq&&PDFV.cur)void pdRefreshParentUser();}
+}
 function pdSyncWho() {
   const b = document.getElementById("pd-who");
   if (!b || b.querySelector("input")) return;
@@ -602,12 +612,12 @@ function pdSyncWho() {
     t = document.getElementById("pd-who-t");
   }
   const embedded=window.parent!==window;
-  t.textContent = embedded?(PDFV.manualUser?.name||'待查询登录用户'):(PDFV.author||'审阅人');
-  b.title = embedded?'主动评注时向父容器查询当前登录用户；不可手动替换人员':'审阅人：'+(PDFV.author||'')+'\n批注和删除修订都记在这个名字下，点击可改';
+  t.textContent = embedded?(PDFV.manualUser?.name||(PDFV.userLookupBusy?'正在查询登录用户…':PDFV.userLookupError?'用户查询失败，点击重试':'待查询登录用户')):(PDFV.author||'审阅人');
+  b.title = embedded?(PDFV.userLookupError||'文档打开时自动查询父容器登录用户，提交评注时再次核对；点击可重新查询'):'审阅人：'+(PDFV.author||'')+'\n批注和删除修订都记在这个名字下，点击可改';
 }
 
 function pdEditAuthor() {
-  if(window.parent!==window){pdToast('评注人员由父容器当前登录用户提供，提交评注时自动查询');return;}
+  if(window.parent!==window){void pdRefreshParentUser();return;}
   const b = document.getElementById("pd-who");
   if (!b || b.querySelector("input")) return;
   const old = PDFV.author || "";
@@ -2046,7 +2056,7 @@ function pdCardEl(a, y) {
   el.style.top = y + "px";
   el.dataset.id = a.id;
   const time = a.source==='ai' ? pdShortTime(a.time || "") : a.time || "";
-  const who = a.author || (a.draft&&window.parent!==window?'待查询登录用户':'我');
+  const who = a.author || (a.draft&&window.parent!==window?(PDFV.manualUser?.name||'待查询登录用户'):'我');
   el.innerHTML = `
     <div class="pd-card-hd">
       <span class="pd-avatar">${escapeHtml(who.slice(0, 1))}</span>
@@ -2102,7 +2112,7 @@ function pdAddAnnot(pageNo, normRects, text) {
     rects: normRects,
     text,
     note: "",
-    author: window.parent!==window?'':PDFV.author,
+    author: window.parent!==window?(PDFV.manualUser?.name||''):PDFV.author,
     time: pdNow(),
     draft: true,
   };
@@ -2811,36 +2821,10 @@ async function pdApplyAiAnnotationsAndSave(annotations,options={}){
   if(typeof pdToast==='function')pdToast('已添加 '+fresh.length+' 条AI批注，未自动保存或创建新版本');
   return {docId:id,saved:false,draft:true,added:fresh.length,previousVersion:base,currentVersion:base,version:base,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,source:'ai',role:a.role||'AI 审阅'}))};
 }
-/** Save one immutable snapshot after the message bridge has drained an AI batch. */
+/** Legacy entry now only acknowledges an applied batch; it never saves or increments a version. */
 async function pdCommitAiAnnotationBatch(job){
-  const fail=(code,message)=>{throw Object.assign(Error(message),{code});};
-  if(PDFV.manualSave)fail('SAVE_UNKNOWN','手动保存尚未确认，请先重试原保存按钮');
-  if(job.result)return job.result;
-  if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)fail('DOCUMENT_CHANGED','批注批次对应文档已切换，未保存其他文档');
-  if(PDFV.revisionBusy||PDFV.pending||PDFV.readonly||PDFV.cmp||PDFV.annotsLoadError)fail('NOT_READY','当前文档不可保存批注批次，请先处理待定版本或退出比对');
-  if(PDFV.annots.some(a=>a.draft))fail('DRAFT_PENDING','存在未确认的手动批注，本批次未保存');
-  if(!job.payload)job.payload=PDFV.kind==='docx'?{base_version:job.base,request_id:job.requestId,annots:JSON.parse(JSON.stringify(PDFV.docxComments)),file_drop:[],operator:job.operator||'AI 助手',role:'AI 批注汇总'}:{...pdRevisionPayload(job.requestId),operator:job.operator||'AI 助手',role:'AI 批注汇总'};
-  if(PDFV.kind==='docx'&&job.payload.docx_edits===undefined){job.payload.docx_edits=JSON.parse(JSON.stringify(PDFV.docxEdits||{}));job.payload.docx_ins=JSON.parse(JSON.stringify(PDFV.docxIns||{}));}
-  if(PDFV.revisionRequest&&PDFV.revisionRequest.payload.request_id!==job.requestId)fail('SAVE_UNKNOWN','存在其他尚未确认的版本请求，未再次创建版本');
-  PDFV.revisionRequest={id:job.id,payload:job.payload};PDFV.revisionBusy=true;
-  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),30000);
-  try{
-    let response,result;
-    try{response=await fetch(API_BASE+'/api/modules/pdf/revision/'+encodeURIComponent(job.id),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(job.payload),cache:'no-store',signal:controller.signal});}
-    catch{fail('SAVE_UNKNOWN','整批批注保存结果未知；请重发同一批次结束消息核对，不要换批次编号');}
-    if(response.status===404||response.status===405)fail('BACKEND_UNSUPPORTED','当前后端不支持批次版本保存，请更新后端后重试同一批次');
-    try{result=await response.json();}catch{fail('SAVE_UNKNOWN','整批批注保存回执无法读取，请重试同一批次');}
-    if(!response.ok||result?.success!==true)fail(response.status>=500?'SAVE_UNKNOWN':'SAVE_FAILED',result?.message||'整批批注保存失败');
-    const data=result.data,v=data?.current;
-    if(data?.saved!==true||data.requestId!==job.requestId||!Number.isSafeInteger(v)||v!==job.base+1||data.version?.v!==v)fail('SAVE_UNKNOWN','未收到匹配的本机版本保存确认，请核对后重试同一批次');
-    if(data.latestCurrent!==undefined&&data.latestCurrent!==v)fail('SAVE_UNKNOWN','服务器已有其他更新版本，请先核对原批次');
-    if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)fail('DOCUMENT_CHANGED','本机批次已保存，但页面已切换，请重新打开原文档');
-    const file=PDFV.files.find(d=>d.id===job.id);if(file){file.current=v;file.versions=file.versions||[];if(!file.versions.some(x=>x.v===v))file.versions.push(data.version);}
-    PDFV.savedAnnots=JSON.parse(JSON.stringify(job.payload.annots));PDFV.savedFileDrop=[...job.payload.file_drop];
-    PDFV.ver=v;PDFV.viewVer=null;PDFV.revisionRequest=null;pdVerBadge();
-    job.result={docId:job.id,saved:true,localSaved:true,parentSaved:false,saveScope:'local',draft:false,previousVersion:job.base,currentVersion:v,version:v,batchId:job.batchId,added:job.added,documentType:PDFV.kind||'pdf',annotationCount:job.payload.annots.length};
-    return job.result;
-  }finally{clearTimeout(timer);PDFV.revisionBusy=false;}
+  if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)throw Object.assign(Error('批次对应文档已变化'),{code:'DOCUMENT_CHANGED'});
+  return {applied:true,saved:false,localSaved:false,parentSaved:false,versionCreated:false,added:job.added,batchId:job.batchId,currentVersion:job.base,version:job.base};
 }
 async function pdSaveCurrentVersion(){return pdSaveVersionAction('current');}
 async function pdSaveVersionAction(saveMode){

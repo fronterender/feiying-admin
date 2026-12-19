@@ -1649,6 +1649,7 @@ pub async fn send(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
     let Some(acc) = active_account() else {
         return ApiResponse::fail("先登录邮箱");
     };
+    if let Some(account)=body.get("account").and_then(Value::as_str){if account!=acc.id{return ApiResponse::fail("邮箱账号已变化，未发送草稿");}}
     if acc.password.is_empty() {
         return ApiResponse::fail("密码没保存，请重新登录");
     }

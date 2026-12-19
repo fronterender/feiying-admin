@@ -97,7 +97,7 @@ function renderTopModule(m) {
       <span class="sep">›</span>
       <span class="current">${escapeHtml(m.meta.title)}</span>
     </div>
-    <div class="top-actions">${m.meta.key==='mail'?'<label class="ml-cache-option" title="触发场景：①从关闭切换为开启时，执行一次发货&amp;SN表汇总，再按已保存的多维表格配置同步发货清单总表；②开启期间，仅A-A项目发货文件夹本身收到新邮件时再次执行，子文件夹及其他目录不触发。需已开启缓存、保存归集文件夹与同步配置，并保持邮箱页面连接。"><input type="checkbox" id="ml-auto-sync-toggle" aria-label="自动同步：开启时执行一次，之后仅A-A项目发货文件夹的新邮件触发" onchange="mlAutoToggle(this.checked).catch(e=>toast(e.message))">自动同步</label>':''}${m.meta.key === 'audit_app' ? '' : `
+    <div class="top-actions">${m.meta.key==='mail'?'<label class="ml-cache-option" title="触发场景：①从关闭切换为开启时，执行一次发货&amp;SN表汇总，再按已保存的多维表格配置同步发货清单总表；②开启期间，仅A-A项目发货文件夹本身收到新邮件时再次执行，子文件夹及其他目录不触发。需已开启缓存、保存归集文件夹与同步配置，并保持邮箱页面连接。"><input type="checkbox" id="ml-auto-sync-toggle" aria-label="自动同步：开启时执行一次，之后仅A-A项目发货文件夹的新邮件触发" onchange="mlAutoToggle(this.checked).catch(e=>toast(e.message))">自动同步</label><label class="ml-cache-option" title="开启后，仅A-A项目发货目录本身收到新邮件时，读取发货&amp;SN汇总缓存，按来源日期匹配并按送货机房生成本地草稿；不会自动发送。送货日期、交货日期在点击发送时按当天加一天填入。"><input type="checkbox" id="ml-auto-draft-toggle" onchange="mlDraftToggle(this.checked).catch(e=>toast(e.message))">自动草稿</label>':''}${m.meta.key === 'audit_app' ? '' : `
       <button class="btn-plain" onclick="${m.meta.key === 'file_view' ? 'showFilesUsage()' : m.meta.key === 'blessing' ? 'showBlessingUsage()' : m.meta.key === 'ai_usage' ? 'showAiUsageHelp()' : 'showUsage()'}">📄 使用说明</button>
       <button class="icon-btn" title="通知" onclick="toast('暂无新通知')">🔔</button>`}
     </div>`;
