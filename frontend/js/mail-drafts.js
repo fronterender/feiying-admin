@@ -1,5 +1,20 @@
 /* Local mailbox drafts. New-mail tasks create drafts only; sending always requires a user click. */
 const ML_DRAFT_QUEUE=new Map();let ML_DRAFT_RUNNING=false;
+const mlDraftTasksKey=account=>JSON.stringify(['mail-auto-draft-tasks-v1',account]);
+async function mlDraftTaskPatch(account,key,patch){
+  if(!navigator.locks?.request)throw Error('浏览器不支持任务锁，无法保存草稿任务');
+  await navigator.locks.request('platform.mail.draft-tasks.'+account,async()=>{
+    const rows=await mlCollectCacheGet(mlDraftTasksKey(account))||[],previous=rows.find(t=>t.key===key),now=Date.now();
+    const task={...(previous||{key,createdAt:now,steps:[]}),...patch,updatedAt:now};
+    if(patch.step&&task.steps.at(-1)?.text!==patch.step)task.steps=[...task.steps,{at:now,text:patch.step}];
+    await mlCollectCachePut(mlDraftTasksKey(account),[task,...rows.filter(t=>t.key!==key)]);
+  });
+  window.dispatchEvent(new CustomEvent('mail-draft-tasks-updated',{detail:{account}}));
+}
+async function mlDraftTaskStep(account,event,step,status='processing',extra={}){
+  await mlDraftTaskPatch(account,event.key,{folder:event.folder,subject:event.subject,day:event.day,status,step,...extra});
+  mlDraftLog(account,step+' · '+(event.subject||'（无主题）'));
+}
 const mlDraftStoreKey=account=>JSON.stringify(['mail-draft-box-v1',account]);
 const mlDraftEventsKey=account=>JSON.stringify(['mail-auto-draft-events-v1',account]);
 function mlDraftEnabled(account=ML.active){return !!account&&localStorage.getItem(JSON.stringify(['mail-auto-draft-enabled-v1',account]))==='true';}
@@ -23,11 +38,16 @@ function mlDraftGroups(report,day){
   }
   return {groups,matched};
 }
-async function mlDraftOnNewMail(account,data){
+async function mlDraftOnNewMail(account,data,cacheReady=Promise.resolve(true)){
   if(data.type!=='new-mail'||!mlDraftEnabled(account)||account!==ML.active||ML.demo||!mlDraftTriggerMatches(data.folder))return;
   if(!Number.isInteger(data.uid_validity)||data.uid_validity<1)throw Error('收信事件缺少有效UIDVALIDITY，未生成草稿');
+  const ready=Promise.resolve(cacheReady);ready.catch(()=>{});
   if(!ML_DRAFT_QUEUE.has(account))ML_DRAFT_QUEUE.set(account,new Map());const queue=ML_DRAFT_QUEUE.get(account);
-  for(const item of data.items||[]){if(!Number.isInteger(item.uid)||item.uid<1)continue;const key=JSON.stringify([account,data.folder,data.uid_validity,item.uid]);queue.set(key,{key,folder:data.folder,uid:item.uid,day:mlDraftDay(item.date||item.sent_at),subject:item.subject||''});}
+  const done=await mlCollectCacheGet(mlDraftEventsKey(account))||[];
+  for(const item of data.items||[]){if(!Number.isInteger(item.uid)||item.uid<1)continue;const key=JSON.stringify([account,data.folder,data.uid_validity,item.uid]);if(done.includes(key)||queue.has(key))continue;
+    const event={key,folder:data.folder,uid:item.uid,day:mlDraftDay(item.date||item.sent_at),subject:item.subject||'',cacheReady:ready};
+    await mlDraftTaskStep(account,event,'已收到新邮件，待生成草稿','pending');queue.set(key,event);
+  }
   if(Number(data.count||0)>(data.items||[]).length)mlDraftLog(account,'收信事件仅含部分邮件，未提供的邮件不会猜测生成草稿','error');
   await mlDraftDrain();
 }
@@ -39,12 +59,19 @@ async function mlDraftDrain(){
     while(queue.size){mlDraftCheck(account);if(!mlDraftEnabled(account))break;
       const [key,event]=queue.entries().next().value;if(!mlDraftTriggerMatches(event.folder))throw Error('触发目录已变化，未生成草稿');
       const done=await mlCollectCacheGet(mlDraftEventsKey(account))||[];if(done.includes(key)){queue.delete(key);continue;}
+      try{
+      await mlDraftTaskStep(account,event,'1/5 等待所在文件夹后台缓存更新','waiting');
+      const ready=await event.cacheReady;event.cacheReady=Promise.resolve(true);if(ready===false)throw Error('缓存未开启或所在目录尚未缓存，未生成草稿');
+      mlDraftCheck(account);if(!mlDraftEnabled(account))throw Error('自动草稿已关闭，任务未完成');
       if(!event.day)throw Error('新邮件日期无效，未按当前日期猜测生成草稿');
       const roots=mlReadCollectFolderPreference(account,'shipping_sn');if(!roots?.length)throw Error('请先保存发货&SN表汇总的文件夹设置');
-      mlDraftLog(account,'正在执行发货&SN表汇总（仅读缓存） · '+event.subject);
+      await mlDraftTaskStep(account,event,'2/5 读取发货&SN表汇总的文件夹缓存');
       const report=await mlFolderCacheExecute(account,'shipping_sn',roots,null);mlDraftCheck(account);
       if(!mlCollectCacheValid('shipping_sn',report))throw Error('发货&SN缓存未完整，未生成草稿');
+      await mlDraftTaskStep(account,event,'3/5 按新邮件日期匹配来源记录 · '+event.day);
       const {groups,matched}=mlDraftGroups(report,event.day);
+      await mlDraftTaskStep(account,event,'4/5 按送货机房分组 · '+matched+' 行 / '+groups.size+' 个机房','processing',{matchedRows:matched,draftCount:groups.size});
+      await mlDraftTaskStep(account,event,'5/5 保存本地草稿（不会自动发送）');
       await navigator.locks.request('platform.mail.drafts.'+account,async()=>{
         mlDraftCheck(account);if(!mlDraftEnabled(account))return;
         const box=await mlCollectCacheGet(mlDraftStoreKey(account))||[],next=box.slice();
@@ -61,18 +88,27 @@ async function mlDraftDrain(){
       });
       if(!mlDraftEnabled(account))break;queue.delete(key);
       mlDraftLog(account,'草稿生成完成 · 日期 '+event.day+' · 匹配 '+matched+' 行 · '+groups.size+' 个送货机房（未发送）','done');
+      await mlDraftTaskStep(account,event,groups.size?'已完成：生成 '+groups.size+' 封草稿':'已完成：无匹配记录，未生成草稿','completed',{matchedRows:matched,draftCount:groups.size,finishedAt:Date.now()});
       window.dispatchEvent(new CustomEvent('mail-drafts-updated',{detail:{account}}));
+      }catch(e){await mlDraftTaskStep(account,event,'处理失败：'+e.message,'failed',{error:e.message});throw e;}
     }
   });}catch(e){mlDraftLog(account,'自动草稿停止：'+e.message+'；待处理事件保留，可稍后重试','error');}
   finally{ML_DRAFT_RUNNING=false;}
 }
-window.addEventListener('mail-folder-cache-ready',event=>{if(event.detail?.account===ML.active&&mlDraftEnabled())void mlDraftDrain();});
+async function mlDraftRetry(){
+  const account=ML.active;if(!mlDraftEnabled(account))throw Error('请先开启自动草稿');
+  if(!ML_DRAFT_QUEUE.has(account))ML_DRAFT_QUEUE.set(account,new Map());const queue=ML_DRAFT_QUEUE.get(account);
+  const tasks=await mlCollectCacheGet(mlDraftTasksKey(account))||[];
+  for(const t of tasks)if(t.status!=='completed'&&t.key&&mlDraftTriggerMatches(t.folder)){let p;try{p=JSON.parse(t.key);}catch{continue;}if(p[0]!==account||p[1]!==t.folder)continue;queue.set(t.key,{key:t.key,folder:t.folder,uid:p[3],day:t.day,subject:t.subject,cacheReady:Promise.resolve(true)});}
+  return mlDraftDrain();
+}
+window.addEventListener('mail-folder-cache-ready',event=>{if(event.detail?.account===ML.active&&mlDraftEnabled()){const queue=ML_DRAFT_QUEUE.get(ML.active);for(const task of queue?.values()||[])task.cacheReady=Promise.resolve(true);void mlDraftDrain();}});
 function mlDraftTable(draft,date){const fields=['订单号','送货机房','型号','数量','送货日期','交货日期'];const rows=draft.rows.map(r=>[...r,date||'发送时自动填入',date||'发送时自动填入']);return '<table style="border-collapse:collapse;width:100%"><thead><tr>'+fields.map(f=>'<th style="border:1px solid #ddd;padding:8px;text-align:left">'+mlEsc(f)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td style="border:1px solid #ddd;padding:8px">'+mlEsc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';}
 async function mlDraftBoxOpen(){
   const account=ML.active;if(!account||ML.demo){toast('请先登录正式邮箱');return;}
   const existing=document.getElementById('ml-draft-box');if(existing?.open)return;
   const dialog=document.createElement('dialog');dialog.id='ml-draft-box';dialog.className='ml-folder-cache-history-dialog';dialog.style.width='min(1100px,calc(100vw - 32px))';
-  dialog.innerHTML='<div class="ml-folder-cache-history-head"><h2>草稿箱（本地）</h2><button class="ml-btn" type="button" data-close>关闭</button></div><p>草稿保存在当前浏览器、当前邮箱下，不自动发送。送货日期和交货日期在点击发送时按本机当天日期加一天填入。</p><div style="display:flex;gap:16px;min-height:280px;max-height:65vh;overflow:auto"><div data-drafts style="min-width:180px;max-width:260px"></div><div data-editor style="flex:1;min-width:350px"></div></div><p data-status role="status" aria-live="polite"></p>';
+  dialog.innerHTML='<div class="ml-folder-cache-history-head"><h2>草稿箱（本地）</h2><button class="ml-btn" type="button" data-close>关闭</button></div><p>草稿保存在当前浏览器、当前邮箱下，不自动发送。送货日期和交货日期在点击发送时按本机当天日期加一天填入。</p><section><h3>草稿生成任务</h3><div data-tasks role="status" aria-live="polite" style="max-height:200px;overflow:auto">正在读取任务…</div><button type="button" class="ml-btn" data-retry>重试待生成任务</button></section><div style="display:flex;gap:16px;min-height:280px;max-height:65vh;overflow:auto"><div data-drafts style="min-width:180px;max-width:260px"></div><div data-editor style="flex:1;min-width:350px"></div></div><p data-status role="status" aria-live="polite"></p>';
   document.body.appendChild(dialog);dialog.querySelector('[data-close]').onclick=()=>dialog.close();let selected='',busy=false,generation=0;
   const message=s=>{if(dialog.isConnected)dialog.querySelector('[data-status]').textContent=s;};
   const check=()=>{mlDraftCheck(account);if(!dialog.isConnected)throw Error('草稿窗口已关闭，未发送');};
@@ -100,6 +136,16 @@ async function mlDraftBoxOpen(){
       });}catch(e){message(e.message);}finally{busy=false;if(dialog.isConnected)void load();}
     };
   }
-  // Do not replace an editor while users type. Newly generated drafts appear after reopen/selection.
-  dialog.addEventListener('close',()=>{generation++;dialog.remove();},{once:true});dialog.showModal();await load();
+  let taskGeneration=0;
+  const paintTasks=async event=>{if(event&&event.detail?.account!==account)return;const seq=++taskGeneration;const tasks=await mlCollectCacheGet(mlDraftTasksKey(account))||[];if(seq!==taskGeneration||!dialog.isConnected||account!==ML.active)return;
+    const labels={pending:'待生成',waiting:'等待缓存',processing:'处理中',completed:'已完成',failed:'生成失败'};
+    dialog.querySelector('[data-tasks]').innerHTML=tasks.length?'<table style="width:100%;border-collapse:collapse"><thead><tr><th>邮件名 / 文件夹</th><th>邮件日期</th><th>状态</th><th>当前处理步骤</th></tr></thead><tbody>'+tasks.map(t=>'<tr><td>'+mlEsc(t.subject||'（无主题）')+'<br><small>'+mlEsc(mlFolderLabel(t.folder||''))+'</small></td><td>'+mlEsc(t.day||'待确认')+'</td><td>'+mlEsc(labels[t.status]||t.status)+'</td><td>'+mlEsc(t.step||'待生成')+'<details><summary>步骤记录</summary>'+t.steps.map(s=>'<div>'+mlEsc(new Date(s.at).toLocaleTimeString('zh-CN',{hour12:false})+' · '+s.text)+'</div>').join('')+'</details></td></tr>').join('')+'</tbody></table>':'暂无生成任务。开启自动草稿后，目标文件夹收到新邮件会先建立待生成记录。';
+  };
+  const taskEvent=event=>{void paintTasks(event).catch(e=>message('读取草稿任务失败：'+e.message));};
+  window.addEventListener('mail-draft-tasks-updated',taskEvent);
+  dialog.querySelector('[data-retry]').onclick=async()=>{try{await mlDraftRetry();await paintTasks();}catch(e){message(e.message);}};
+  const draftEvent=event=>{if(event.detail?.account===account&&!busy)message('有新草稿生成，重新打开草稿箱即可查看；当前编辑内容未替换');};
+  window.addEventListener('mail-drafts-updated',draftEvent);
+  // Update task steps only; never rebuild a user-edited draft on background events.
+  dialog.addEventListener('close',()=>{generation++;taskGeneration++;window.removeEventListener('mail-draft-tasks-updated',taskEvent);window.removeEventListener('mail-drafts-updated',draftEvent);dialog.remove();},{once:true});dialog.showModal();await Promise.all([load(),paintTasks()]);
 }

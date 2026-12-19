@@ -423,6 +423,7 @@ function pdShowEmpty() {
 }
 
 async function pdOpenDoc(id, name, fresh, viewVer) {
+  if(typeof pdAiBeforeSwitch==='function'&&!await pdAiBeforeSwitch())return;
   if(PDFV.revisionBusy){pdToast('正在保存新版本，请等待保存结果后切换');return;}
   pdMarqClear();
   if(PDFV.requestedId!==null && id!==PDFV.requestedId)return;
@@ -459,7 +460,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   }
   const curV = (meta && meta.current) || 1;
   PDFV.viewVer = viewVer && viewVer !== curV ? viewVer : null;
-  PDFV.readonly = !!PDFV.viewVer;
+  PDFV.readonly = !!PDFV.viewVer||!!PDFV.externalHistoryView;
   PDFV.ver = PDFV.viewVer || curV;
   PDFV.pending = (meta && meta.pending) || null;
   // 还没点过「保存」的项目：文件只在 pending 位，current = 0
@@ -1316,7 +1317,8 @@ function pdExternalSelected() {
   const list = pdExternalVersions();
   return list.find((it) => String(it.id) === String(PDFV.externalVersionId)) || list[0] || null;
 }
-function pdSetExternalVersions(versions, currentId) {
+function pdSetExternalVersions(versions, currentId,historyView) {
+  if(historyView!==undefined){PDFV.externalHistoryView=historyView;PDFV.readonly=historyView||!!PDFV.viewVer;}
   const list = Array.isArray(versions) ? versions.map((it) => {
     const v = {id: it.id, label: it.label};
     for (const k of ['createdAt', 'operator', 'role','versionNumber']) if (it[k]) v[k] = it[k];
@@ -1341,19 +1343,12 @@ async function pdSelectExternalVersion(index) {
   const item = pdExternalVersions()[index];
   if (!item) return;
   pdVerMenuClose();
-  PDFV.externalVersionId = item.id;
-  pdVerBadge();
-  const bridge = window.PDFMessageBridge;
-  if (!bridge || typeof bridge.selectVersion !== "function") {
-    pdToast("已选择版本：" + item.label);
-    return;
-  }
-  try {
-    bridge.selectVersion(item);
-    pdToast("已选择版本：" + item.label);
-  } catch (e) {
-    pdToast("已选择版本：" + item.label + "，但通知父网页失败：" + e.message);
-  }
+  const bridge=window.PDFMessageBridge;if(!bridge?.selectVersion){pdToast('父容器版本加载组件未就绪');return;}
+  const old=PDFV.externalVersionId;PDFV.externalVersionId = item.id;
+  try{bridge.selectVersion(item);}catch(e){PDFV.externalVersionId=old;pdToast('版本切换通知失败：'+e.message);return;}
+  PDFV.externalHistoryView=item.versionNumber===1;PDFV.readonly=!!PDFV.externalHistoryView;
+  pdVerBadge();pdToast('已请求父容器加载版本：'+item.label);
+  return;
 }
 
 /* 版本下拉：父网页提供版本列表时优先展示外部版本；否则列本机历史版本，点一个只读查看 */
@@ -2963,7 +2958,7 @@ async function pdCompare() {
   if (stage) stage.style.display = "none";
   if (side) side.style.display = "none";
   PDFV.cmp = true;
-  PDFV.cmpRev = null;PDFV.annotationDiff={added:[],deleted:[]};PDFV.diff=[];
+  PDFV.cmpRev = null;PDFV.annotationDiff={added:[],deleted:[],modified:[]};PDFV.diff=[];PDFV.diffFilter='all';
   const at = document.getElementById("pd-cmp-a-t");
   const bt = document.getElementById("pd-cmp-b-t");
   if (at) at.textContent = "旧版本 v" + PDFV.ver + "（当前）";
@@ -2985,8 +2980,8 @@ async function pdCompare() {
     const [ta, tb, aa, ab] = await Promise.all([pdExtractText(a), pdExtractText(b),pdComparisonAnnots(a,{system:PDFV.annots.filter(x=>!x.draft),drop:PDFV.fileDrop||[]}),pdComparisonAnnots(b)]);
     PDFV.diff = pdBuildDiff(ta, tb);PDFV.annotationDiff=pdAnnotationChanges(aa,ab);
     pdRenderDiff();pdDrawCmpAnnotChanges();
-    const changes=PDFV.diff.length+PDFV.annotationDiff.added.length+PDFV.annotationDiff.deleted.length;
-    pdToast(changes?"正文差异 "+PDFV.diff.length+" 处 · 新增批注 "+PDFV.annotationDiff.added.length+" 条 · 删除批注 "+PDFV.annotationDiff.deleted.length+" 条":"正文与批注均一致");
+    const changes=PDFV.diff.length+PDFV.annotationDiff.added.length+PDFV.annotationDiff.deleted.length+(PDFV.annotationDiff.modified?.length||0);
+    pdToast(changes?"正文差异 "+PDFV.diff.length+" 处 · 新增批注 "+PDFV.annotationDiff.added.length+" 条 · 删除批注 "+PDFV.annotationDiff.deleted.length+" 条 · 修改批注 "+(PDFV.annotationDiff.modified?.length||0)+" 条":"正文与批注均一致");
   } catch (e) {
     pdToast("比对失败：" + (e && e.message ? e.message : e));
     const list=document.getElementById('pd-diff-list');if(list)list.textContent='比对未完成：'+(e?.message||e)+'。无法据此判断批注一致。';
@@ -3001,7 +2996,7 @@ async function pdCompareDocx() {
   if (cmp) cmp.style.display = "";
   if (stage) stage.style.display = "none";
   if (side) side.style.display = "none";
-  PDFV.cmp = true;
+  PDFV.cmp = true;PDFV.diffFilter='all';
   const at = document.getElementById("pd-cmp-a-t");
   const bt = document.getElementById("pd-cmp-b-t");
   if (at) at.textContent = "旧版本 v" + PDFV.ver + "（当前）";
@@ -3376,7 +3371,13 @@ function pdAnnotationSignature(a){
 function pdAnnotationChanges(oldList,newList){
   const pool=new Map();newList.forEach((a,i)=>{const k=pdAnnotationSignature(a),list=pool.get(k)||[];list.push(i);pool.set(k,list);});const used=new Set(),deleted=[];
   for(const a of oldList){const ids=pool.get(pdAnnotationSignature(a));if(ids?.length)used.add(ids.shift());else deleted.push(a);}
-  return {deleted,added:newList.filter((_,i)=>!used.has(i))};
+  const added=newList.filter((_,i)=>!used.has(i)),modified=[],paired=new Set();
+  const anchor=a=>JSON.stringify([Number(a.page),String(a.author||'').trim(),pdAnnotationSignature({...a,note:''})]);
+  const remaining=deleted.filter(old=>{const candidates=added.map((a,i)=>({a,i})).filter(({a,i})=>!paired.has(i)&&anchor(a)===anchor(old));
+    if(candidates.length!==1||deleted.filter(a=>anchor(a)===anchor(old)).length!==1)return true;
+    const {a,i}=candidates[0];paired.add(i);modified.push({before:old,after:a});return false;
+  });
+  return {deleted:remaining,added:added.filter((_,i)=>!paired.has(i)),modified};
 }
 async function pdComparisonAnnots(doc,{system=[],drop=[]}={}){
   const keep=new Set(['Highlight','Underline','StrikeOut','Squiggly','Text','FreeText','Ink','Square','Circle','Stamp','Caret']);const out=system.map(a=>({...a,sub:'Highlight'}));
@@ -3394,13 +3395,19 @@ async function pdComparisonAnnots(doc,{system=[],drop=[]}={}){
     }
   }return out;
 }
-function pdAnnotationDiffHtml(diff){
-  return [['deleted','删除批注','del'],['added','新增批注','add']].map(([key,title,cls])=>'<section class="pd-annot-diff-group"><h4>'+title+'（'+diff[key].length+'）</h4>'+(!diff[key].length?'<p class="pd-annot-diff-none">无'+title+'</p>':diff[key].map((a,i)=>'<button type="button" class="pd-diff-item '+cls+'" onclick="pdJumpAnnotationDiff(\''+key+'\','+i+')"><div class="pd-diff-h"><span class="t '+cls+'">第 '+a.page+' 页</span><span class="p">'+escapeHtml(a.author||'未标注人员')+'</span></div><div class="pd-diff-line '+cls+'">'+escapeHtml(a.note||'（无批注文字）')+'</div><small>'+escapeHtml(a.time||'')+'</small></button>').join(''))+'</section>').join('');
+function pdDiffFilter(kind){if(!['all','add','mod','del'].includes(kind))return;PDFV.diffFilter=kind;pdRenderDiff();}
+function pdDiffTabs(annotation,items){
+  const counts={add:items.filter(d=>d.kind==='add').length+(annotation?.added.length||0),del:items.filter(d=>d.kind==='del').length+(annotation?.deleted.length||0),mod:items.filter(d=>d.kind==='mod').length+(annotation?.modified?.length||0)};counts.all=counts.add+counts.del+counts.mod;
+  const active=PDFV.diffFilter||'all';return '<div class="pd-diff-tabs" role="tablist" aria-label="差异分类">'+[['all','全部'],['add','新增'],['mod','修改'],['del','删除']].map(([key,title])=>'<button type="button" role="tab" aria-selected="'+(active===key)+'" aria-controls="pd-diff-results" class="'+(active===key?'on':'')+'" onclick="pdDiffFilter(\''+key+'\')">'+title+'（'+counts[key]+'）</button>').join('')+'</div>';
 }
-function pdJumpAnnotationDiff(kind,index){const a=PDFV.annotationDiff?.[kind]?.[index];if(a)pdJumpCmpPage(a.page);}
+function pdAnnotationDiffHtml(diff,filter='all'){
+  const modified=(filter==='all'||filter==='mod')?'<section class="pd-annot-diff-group"><h4>修改批注（'+(diff.modified?.length||0)+'）</h4>'+((diff.modified||[]).map((m,i)=>'<button type="button" class="pd-diff-item mod" onclick="pdJumpAnnotationDiff(\'modified\','+i+')"><div class="pd-diff-h"><span class="t mod">第 '+m.after.page+' 页 · 修改批注</span></div><div class="pd-diff-line del"><b>旧</b>'+escapeHtml(m.before.note||'（无批注文字）')+'</div><div class="pd-diff-line add"><b>新</b>'+escapeHtml(m.after.note||'（无批注文字）')+'</div></button>').join('')||'<p class="pd-annot-diff-none">无修改批注</p>')+'</section>':'';
+  return modified+[['deleted','删除批注','del'],['added','新增批注','add']].filter(([, ,cls])=>filter==='all'||filter===cls).map(([key,title,cls])=>'<section class="pd-annot-diff-group"><h4>'+title+'（'+diff[key].length+'）</h4>'+(!diff[key].length?'<p class="pd-annot-diff-none">无'+title+'</p>':diff[key].map((a,i)=>'<button type="button" class="pd-diff-item '+cls+'" onclick="pdJumpAnnotationDiff(\''+key+'\','+i+')"><div class="pd-diff-h"><span class="t '+cls+'">第 '+a.page+' 页</span><span class="p">'+escapeHtml(a.author||'未标注人员')+'</span></div><div class="pd-diff-line '+cls+'">'+escapeHtml(a.note||'（无批注文字）')+'</div><small>'+escapeHtml(a.time||'')+'</small></button>').join(''))+'</section>').join('');
+}
+function pdJumpAnnotationDiff(kind,index){const a=PDFV.annotationDiff?.[kind]?.[index];if(a)pdJumpCmpPage(a.after?.page||a.page);}
 function pdDrawCmpAnnotChanges(){
-  for(const [kind,column]of [['deleted','a'],['added','b']])for(const a of PDFV.annotationDiff?.[kind]||[]){const sheet=document.querySelector('#pd-cmp-'+column+' .pd-cmp-page[data-page="'+a.page+'"]');if(!sheet)continue;
-    for(const r of a.rects||[]){const el=document.createElement('div');el.className='pd-cmp-annot-change '+kind;el.style.left=r.x*100+'%';el.style.top=r.y*100+'%';el.style.width=r.w*100+'%';el.style.height=r.h*100+'%';el.title=(kind==='added'?'新增批注：':'删除批注：')+(a.note||'');sheet.append(el);}
+  for(const [kind,column]of [['deleted','a'],['added','b'],['modified-old','a'],['modified-new','b']])for(const a of kind.startsWith('modified')?(PDFV.annotationDiff?.modified||[]).map(m=>kind==='modified-old'?m.before:m.after):PDFV.annotationDiff?.[kind]||[]){const sheet=document.querySelector('#pd-cmp-'+column+' .pd-cmp-page[data-page="'+a.page+'"]');if(!sheet)continue;
+    for(const r of a.rects||[]){const el=document.createElement('div');el.className='pd-cmp-annot-change '+kind;el.style.left=r.x*100+'%';el.style.top=r.y*100+'%';el.style.width=r.w*100+'%';el.style.height=r.h*100+'%';el.title=(kind.startsWith('modified')?'修改批注：':kind==='added'?'新增批注：':'删除批注：')+(a.note||'');sheet.append(el);}
   }
 }
 function pdRenderDiff() {
@@ -3408,10 +3415,12 @@ function pdRenderDiff() {
   const cnt = document.getElementById("pd-diff-n");
   if (!list) return;
   const items = PDFV.diff || [],annotation=PDFV.kind==='pdf'&&PDFV.annotationDiff?PDFV.annotationDiff:null;
-  const annotationCount=annotation?annotation.added.length+annotation.deleted.length:0;
+  const annotationCount=annotation?annotation.added.length+annotation.deleted.length+(annotation.modified?.length||0):0;
+  const filter=PDFV.diffFilter||'all',tabs=pdDiffTabs(annotation,items),prefix=tabs+'<div id="pd-diff-results" role="tabpanel">',suffix='</div>';
+  const visible=items.map((d,i)=>({d,i})).filter(({d})=>filter==='all'||d.kind===filter);
   if (cnt) cnt.textContent = items.length + " 处正文 · "+annotationCount+" 条批注";
   if (!items.length) {
-    list.innerHTML = (annotation?pdAnnotationDiffHtml(annotation):'')+'<div class="pd-diff-empty">正文内容一致'+(annotation&&!annotationCount?'，批注也一致':'')+'</div>';
+    list.innerHTML = prefix+(annotation?pdAnnotationDiffHtml(annotation,filter):'')+'<div class="pd-diff-empty">'+(filter==='all'?'正文内容一致'+(annotation&&!annotationCount?'，批注也一致':''):'此分类没有正文差异')+'</div>'+suffix;
     return;
   }
   const nd = items.filter((d) => d.kind === "del").length;
@@ -3427,7 +3436,7 @@ function pdRenderDiff() {
       rev.del.map((t) => pdClip(t, 10)).join("、") + "），是旧版文件里就有的，不算版本差异</div>"
     : "";
   const sum = '<div class="pd-diff-sum">新版本共 ' + items.length + " 处改动（" + parts.join(" · ") + "），点任一条定位</div>" + revNote;
-  list.innerHTML = (annotation?pdAnnotationDiffHtml(annotation):'')+sum + items.map((d, i) => {
+  list.innerHTML = prefix+(annotation?pdAnnotationDiffHtml(annotation,filter):'')+sum+(visible.length?'':'<div class="pd-diff-empty">此分类没有正文差异</div>') + visible.map(({d,i}) => {
     const cls = d.kind === "mod" ? "mod" : d.kind === "add" ? "add" : "del";
     const head = d.kind === "mod" ? "修改" : d.kind === "add" ? "新增" : "删除";
     const where = d.page ? "第 " + d.page + " 页" : (d.seg ? "第 " + d.seg + " 段" : "全文");
@@ -3441,7 +3450,7 @@ function pdRenderDiff() {
       '<div class="pd-diff-h"><span class="t ' + cls + '">' + head + '</span><span class="p">' + where + " · " + (i + 1) + "/" + items.length + "</span></div>" +
       oldRow + newRow +
       "</div>";
-  }).join("");
+  }).join("")+suffix;
 }
 
 /** 点差异条目：PDF 跳到那一页，Word 滚到那一段并闪一下。 */

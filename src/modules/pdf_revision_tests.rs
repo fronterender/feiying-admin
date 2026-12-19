@@ -8,6 +8,14 @@ fn setup()->(Temp,Vec<PdfDoc>,Vec<u8>){
  let list=vec![PdfDoc{id:"fixture".into(),name:"test".into(),kind:"pdf".into(),pdf_name:"test.pdf".into(),size:raw.len() as u64,current:1,versions:vec![PdfVersion{v:1,file:"fixture.pdf".into(),size:raw.len() as u64,..Default::default()}],..Default::default()}];std::fs::write(dir.0.join("index.json"),serde_json::to_string(&list).unwrap()).unwrap();(dir,list,raw)
 }
 fn request(base:u32,id:&str)->SaveRevision{SaveRevision{base_version:base,request_id:id.into(),annots:json!([{"id":"a","page":1,"rects":[{"x":0.1,"y":0.2,"w":0.2,"h":0.05}],"note":"保存的批注"}]),file_drop:vec![],operator:String::new(),role:String::new(),docx_edits:Value::Null,docx_ins:Value::Null}}
+#[test]fn automatic_ai_v2_is_created_once_and_current_save_survives_reload(){
+ let(dir,mut list,raw)=setup();let first=ensure_ai_version_in(&dir.0,&mut list,"fixture").unwrap();assert_eq!(first["current"],2);assert_eq!(list[0].versions.len(),2);
+ let again=ensure_ai_version_in(&dir.0,&mut list,"fixture").unwrap();assert_eq!(again["created"],false);assert_eq!(list[0].versions.len(),2);
+ let original_side=std::fs::read(dir.0.join("fixture.annots.json")).unwrap();saved_current_in(&dir.0,&mut list,"fixture",&request(2,"ai-one")).unwrap();
+ let mut q=request(2,"ai-two");q.annots.as_array_mut().unwrap().push(json!({"id":"b","page":1,"rects":[{"x":0.2,"y":0.2,"w":0.1,"h":0.1}],"note":"second AI"}));saved_current_in(&dir.0,&mut list,"fixture",&q).unwrap();
+ let mut reloaded:Vec<PdfDoc>=serde_json::from_slice(&std::fs::read(dir.0.join("index.json")).unwrap()).unwrap();ensure_ai_version_in(&dir.0,&mut reloaded,"fixture").unwrap();assert_eq!(reloaded[0].current,2);assert_eq!(reloaded[0].versions.len(),2);
+ let annotations:Value=serde_json::from_slice(&std::fs::read(dir.0.join("fixture.v2.annots.json")).unwrap()).unwrap();assert_eq!(annotations["annots"].as_array().unwrap().len(),2);assert_eq!(std::fs::read(dir.0.join("fixture.annots.json")).unwrap(),original_side);assert_eq!(std::fs::read(dir.0.join("fixture.pdf")).unwrap(),raw);
+}
 #[test]fn current_save_keeps_version_and_bytes_and_is_idempotent(){
  let(dir,mut list,raw)=setup();let q=request(1,"current-first");let out=saved_current_in(&dir.0,&mut list,"fixture",&q).unwrap();assert_eq!(out["current"],1);assert_eq!(list[0].versions.len(),1);assert_eq!(std::fs::read(dir.0.join("fixture.pdf")).unwrap(),raw);assert!(!dir.0.join("fixture.v2.pdf").exists());
  saved_current_in(&dir.0,&mut list,"fixture",&q).unwrap();let mut next=request(1,"current-next");next.annots[0]["note"]=json!("new");saved_current_in(&dir.0,&mut list,"fixture",&next).unwrap();assert!(saved_current_in(&dir.0,&mut list,"fixture",&q).is_err());assert_eq!(list[0].current,1);

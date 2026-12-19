@@ -118,7 +118,7 @@
     const params=new URLSearchParams(location.search),origins=params.getAll('postMessageOrigin').filter(allowedOrigin);
     return event.origin===location.origin||origins.includes(event.origin);
   }
-  function ready(){return !!(document.querySelector('.pd-root')&&PDFV.cur?.id&&(PDFV.kind==='docx'?PDFV.docxModel:PDFV.doc)&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
+  function ready(){return !!(document.querySelector('.pd-root')&&PDFV.cur?.id&&(PDFV.kind==='docx'?PDFV.docxModel:PDFV.doc)&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy&&!PDFV.aiStorageBusy);}
   function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.kind==='docx'?(PDFV.docxModel?1:0):PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,documentType:PDFV.kind||'pdf',annotationCount:PDFV.kind==='docx'?(PDFV.docxComments||[]).length:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{currentUserQuery:true,manualAnnotationRequiresParentUser:true,addAiAnnotations:true,wordAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:false,aiBatchSave:false,aiAnnotationsApplyOnly:false,aiSameVersionAutoSave:true,aiInitialVersion:2,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
@@ -233,7 +233,8 @@
       const ok=(typeof currentId==='string'&&currentId.trim().length>0)||(Number.isSafeInteger(currentId)&&currentId>=0);
       if(!ok||!seen.has(String(currentId)))throw error('INVALID_CURRENT_VERSION','currentId必须匹配版本列表中的一个id');
     }else currentId=undefined;
-    return {versions,currentId};
+    if(p.historyView!==undefined&&typeof p.historyView!=='boolean')throw error('INVALID_HISTORY_VIEW','historyView必须为布尔值');
+    return {versions,currentId,historyView:p.historyView};
   }
   function aiTime(raw){
     if(raw===undefined)return undefined;
@@ -303,7 +304,7 @@
       const reply=result=>{if(!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;try{event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'setVersions',...result},event.origin);}catch{}};
       let parsed;try{parsed=validatedVersions(data);}catch(e){reply({success:false,error:{code:e.code||'INVALID_MESSAGE',message:e.message}});return;}
       if(typeof pdSetExternalVersions!=='function'){reply({success:false,error:{code:'NOT_READY',message:'PDF版本界面尚未加载'}});return;}
-      try{const out=pdSetExternalVersions(parsed.versions,parsed.currentId);reply({success:true,data:{accepted:true,...out}});}catch(e){reply({success:false,error:{code:'INTERNAL_ERROR',message:e.message}});}return;
+      try{const out=pdSetExternalVersions(parsed.versions,parsed.currentId,parsed.historyView);reply({success:true,data:{accepted:true,...out}});}catch(e){reply({success:false,error:{code:'INTERNAL_ERROR',message:e.message}});}return;
     }
     if(data.type==='registerParent'){
       if(event.source!==window.parent||window.parent===window||data.version!==protocolVersion||!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;
@@ -328,7 +329,10 @@
         reply({success:false,error:{code:e.code||'INVALID_MESSAGE',message:e.message}});return;
       }
       const key=event.origin+'\n'+data.requestId,old=entries.get(key),fingerprint=JSON.stringify([data.type,parsed]);
-      if(old){if(old.source!==event.source||old.fingerprint!==fingerprint){reply({success:false,error:{code:'REQUEST_ID_CONFLICT',message:'requestId已用于不同消息'}});return;}old.promise.then(async result=>{if(result.success&&old.batch&&!old.batch.explicit){const final=await (old.batch.final?.success?Promise.resolve(old.batch.final):old.batch.closed?flushAiBatch(old.batch):waitAiBatch(old.batch));reply(final.success?{success:true,data:{...result.data,...final.data}}:final);}else reply(result);});return;}
+      if(old){if(old.source!==event.source||old.fingerprint!==fingerprint){reply({success:false,error:{code:'REQUEST_ID_CONFLICT',message:'requestId已用于不同消息'}});return;}old.promise.then(async result=>{
+        if(result.success&&result.data.localSaved&&savePacket){try{await saveToParent();result.data.parentSaved=true;delete result.data.parentError;}catch(e){result.data.parentSaved=false;result.data.parentError={code:e.code||'PARENT_SAVE_UNKNOWN',message:e.message};}}
+        if(result.success&&old.batch&&!old.batch.explicit){const final=await (old.batch.final?.success?Promise.resolve(old.batch.final):old.batch.closed?flushAiBatch(old.batch):waitAiBatch(old.batch));reply(final.success?{success:true,data:{...result.data,...final.data}}:final);}else reply(result);
+      });return;}
       if(entries.size>=500||(!aiTimes.has(key)&&aiTimes.size>=500)){reply({success:false,error:{code:'REQUEST_LIMIT',message:'本页已处理500次消息，请核对后重新打开页面'}});return;}
       // Freeze the loaded/loading document on receipt: queued AI messages cannot
       // silently attach to a document the user switches to while waiting.
@@ -348,7 +352,7 @@
           if(typeof pdApplyAiAnnotationsAndSave!=='function')throw error('NOT_READY','PDF批注接收功能尚未加载');
           if(!job.id)job.id=docId;if(!job.doc)job.doc=PDFV.doc;job.base=version;
           const result=await pdApplyAiAnnotationsAndSave(annotations,{requestId:data.requestId});
-          const saved=typeof pdPersistAiCurrent==='function'?await pdPersistAiCurrent('ai-'+pdAiStableToken(data.requestId)):null;
+          const saved=typeof pdPersistAiCurrent==='function'?await pdPersistAiCurrent('ai-'+pdAiStableToken(data.requestId)).catch(e=>{throw error('SAVE_FAILED',e.message);}):null;
           return {success:true,data:{...result,...(saved||{}),applied:true,snapshot:typeof pdRevisionPayload==='function'?pdRevisionPayload('ai-parent-'+pdAiStableToken(data.requestId)):null}};
         }catch(e){return {success:false,error:{code:e.code||'INTERNAL_ERROR',message:e.message||'AI批注自动保存失败'}};}
       };
@@ -356,8 +360,9 @@
       const entry={source:event.source,fingerprint,promise,batch:job};entries.set(key,entry);
       promise.then(async result=>{
         if(result.success&&result.data.localSaved&&window.PDFMessageBridge.canSave()){
-          try{if(typeof pdSyncAiInitialParent==='function')await pdSyncAiInitialParent();await saveToParent(result.data.snapshot,{saveMode:'current',previousVersion:result.data.currentVersion,currentVersion:result.data.currentVersion,externalVersionId:PDFV.externalVersionId||null,operator:parsed.annotations[0]?.author||'AI 助手',savedAt:new Date().toISOString(),reason:'aiAnnotation'});result.data.parentSaved=true;}catch(e){result.data.parentSaved=false;result.data.parentError={code:e.code||'PARENT_SAVE_UNKNOWN',message:e.message};}
+          try{if(typeof pdSyncAiInitialParent==='function')await pdSyncAiInitialParent();await saveToParent(result.data.snapshot,{saveMode:'current',previousVersion:result.data.currentVersion,currentVersion:result.data.currentVersion,externalVersionId:PDFV.externalVersionId||null,operator:parsed.annotations[0]?.author||'AI 助手',savedAt:new Date().toISOString(),reason:'aiAnnotation',versionKey:'ai-review-v2'});result.data.parentSaved=true;}catch(e){result.data.parentSaved=false;result.data.parentError={code:e.code||'PARENT_SAVE_UNKNOWN',message:e.message};}
         }
+        if(result.success&&PDFV.cur?.id===job.id&&PDFV.openSeq===job.seq)job.externalVersionId=PDFV.externalVersionId;
         delete result.data?.snapshot;
         job.pending--;if(result.success){job.added+=result.data.added;job.localSaved=!!result.data.localSaved;job.parentSaved=!!result.data.parentSaved;result.data={...result.data,batchId:job.batchId,savePending:false,versionCreated:false,applied:true};}else job.errors.set(data.requestId,result.error);
         if(!result.success&&['SAVE_UNKNOWN','SAVE_FAILED','NOT_READY','READONLY','PENDING_VERSION','DRAFT_PENDING','DOCUMENT_CHANGED'].includes(result.error?.code)&&entries.get(key)===entry)entries.delete(key);

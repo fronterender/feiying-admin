@@ -720,7 +720,7 @@ function mlStartAutoRefresh() {
     const watched = states.filter(s => s.status === 'watching').length;
     ML.liveStatus = errors.length ? errors.map(s => s.message).join('；') : watched ? `邮件推送已连接 · ${watched} 个文件夹` : '正在连接邮件推送…';
     mlPaintLiveStatus();
-    if (data.type === 'new-mail') { const refresh=typeof mlFolderCacheNewMail==='function'?mlFolderCacheNewMail(account,data):Promise.resolve(false);refresh.then(updated=>{if(updated&&typeof mlAutoOnNewMail==='function')mlAutoOnNewMail(account,data);if(updated&&typeof mlDraftOnNewMail==='function')void mlDraftOnNewMail(account,data).catch(e=>mlDraftLog(account,e.message,'error'));}).catch(e=>{if(typeof mlFolderCacheLog==='function')mlFolderCacheLog(account,e.message,'error');});mlNotifyNewMail(data); mlQueueLiveUpdate(); }
+    if (data.type === 'new-mail') { const refresh=typeof mlFolderCacheNewMail==='function'?mlFolderCacheNewMail(account,data):Promise.resolve(false);if(typeof mlDraftOnNewMail==='function')void mlDraftOnNewMail(account,data,refresh).catch(e=>mlDraftLog(account,e.message,'error'));refresh.then(updated=>{if(updated&&typeof mlAutoOnNewMail==='function')mlAutoOnNewMail(account,data);}).catch(e=>{if(typeof mlFolderCacheLog==='function')mlFolderCacheLog(account,e.message,'error');});mlNotifyNewMail(data); mlQueueLiveUpdate(); }
     if (data.type === 'change') mlQueueLiveUpdate();
   };
   source.onerror = () => { if (source === ML.liveSource) { ML.liveStatus = '邮件推送连接中断，正在重连…'; mlPaintLiveStatus(); } };
@@ -1954,8 +1954,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.72';
-  dialog.title='邮件数据收集 6.72 · 执行无扫描入口';
+  dialog.dataset.collectVersion='6.73';
+  dialog.title='邮件数据收集 6.73 · 执行无扫描入口';
   const collectFolders = mlVisibleFolders(),preferredFolders={},folderPreferenceErrors={};
   for(const project of ['shipping_sn','lingyun','logistics']){try{preferredFolders[project]=mlCollectFolderSelection(demo?'demo':ML.active,project,ML.folder,collectFolders);}catch(e){preferredFolders[project]=[];folderPreferenceErrors[project]=e.message;}}
   const projectOptions=project=>collectFolders.concat((preferredFolders[project]||[]).filter(name=>!collectFolders.some(f=>f.name===name)).map(name=>({name,unavailable:true})));
@@ -2031,7 +2031,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=文件夹编号定位并仅读取结果；版本=6.72/cache16；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=文件夹编号定位并仅读取结果；版本=6.73/cache16；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };

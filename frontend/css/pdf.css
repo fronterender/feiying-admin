@@ -1022,8 +1022,14 @@ h1.dx-p { font-size: 25px; letter-spacing: 3px; margin: 6px 0 16px; }
 .pd-ver { cursor: pointer; user-select: none; }
 .pd-ver:hover { background: #e2ecff; }
 /* Annotation version changes are additive overlays; original page content stays intact. */
+/* Difference tabs filter both text edits and annotation edits. */
+.pd-diff-tabs{display:flex;position:sticky;top:-8px;z-index:4;gap:3px;background:#fff;border-bottom:1px solid #e5e6eb;padding:7px 0;margin-bottom:8px}
+.pd-diff-tabs button{flex:1;border:0;border-bottom:2px solid transparent;background:transparent;cursor:pointer;padding:8px 1px;font-size:11px;color:#646a73;white-space:nowrap}
+.pd-diff-tabs button.on{color:#3370ff;border-bottom-color:#3370ff;font-weight:600}
+.pd-diff-tabs button:focus-visible{outline:2px solid #3370ff;outline-offset:-2px}
 .pd-annot-diff-group h4{margin:10px 4px;font-size:13px;color:#1f2329}.pd-annot-diff-none{margin:6px;color:#86909c;font-size:12px}
 .pd-annot-diff-group button.pd-diff-item{display:block;width:100%;text-align:left;font:inherit;background:white;cursor:pointer;box-sizing:border-box}.pd-annot-diff-group small{font-size:11px;color:#86909c}
+.pd-cmp-annot-change.modified-old,.pd-cmp-annot-change.modified-new{border-color:#f0a020;background:rgba(240,160,32,.12)}
 .pd-cmp-annot-change{position:absolute;pointer-events:none;box-sizing:border-box;border:2px solid;z-index:2}.pd-cmp-annot-change.added{border-color:#24a148;background:rgba(36,161,72,.12)}.pd-cmp-annot-change.deleted{border-color:#dc3545;background:rgba(220,53,69,.12)}
 
 .pd-ver.ro { background: #fff4e6; border-color: #ffd8a8; color: #a15c00; }

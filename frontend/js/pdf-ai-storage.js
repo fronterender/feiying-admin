@@ -22,6 +22,7 @@ function pdAiStorageMeta(data){const meta=PDFV.files.find(f=>f.id===PDFV.cur?.id
 function pdEnsureAiVersion(){
  const c={id:PDFV.cur?.id,seq:PDFV.openSeq,doc:PDFV.doc,kind:PDFV.kind};
  const work=async()=>{pdAiStorageCheck(c);if(PDFV.pending||PDFV.unsaved||PDFV.annotsLoadError)throw Error('文档尚未加载完成，未建立AI版本');
+ if(PDFV.externalHistoryView)return {saved:true,created:false,current:PDFV.ver};
  if(PDFV.ver>=2)return {saved:true,created:false,current:PDFV.ver};
  PDFV.aiStorageBusy=true;
  try{const data=await pdAiStorageRequest('ensure-ai-version/'+encodeURIComponent(c.id),{});pdAiStorageCheck(c);if(!data?.saved||data.current<2||data.version?.v!==data.current)throw Error('AI版本保存回执无效');pdAiStorageMeta(data);if(PDFV.kind==='pdf')await pdLoadAnnots(c.id);return data;}finally{PDFV.aiStorageBusy=false;}};
@@ -32,7 +33,7 @@ function pdPersistAiCurrent(requestId){
  const key=JSON.stringify([c.id,requestId]);
  const work=async()=>{pdAiStorageCheck(c);PDFV.aiStorageBusy=true;
  try{
- let job=PD_AI_PENDING.get(key);if(!job){const payload=PDFV.kind==='docx'?{base_version:PDFV.ver,request_id:requestId,annots:JSON.parse(JSON.stringify(PDFV.docxComments)),file_drop:[],docx_edits:JSON.parse(JSON.stringify(PDFV.docxEdits||{})),docx_ins:JSON.parse(JSON.stringify(PDFV.docxIns||{})),operator:'AI 助手',role:'AI 批注版'}:{...pdRevisionPayload(requestId),operator:'AI 助手',role:'AI 批注版'};job={payload,version:PDFV.ver};PD_AI_PENDING.set(key,job);}
+ let job=PD_AI_PENDING.get(key);if(!job&&[...PD_AI_PENDING.keys()].some(k=>JSON.parse(k)[0]===c.id))throw Error('上次AI批注保存尚未确认，请重试原消息，未覆盖旧结果');if(!job){const payload=PDFV.kind==='docx'?{base_version:PDFV.ver,request_id:requestId,annots:JSON.parse(JSON.stringify(PDFV.docxComments)),file_drop:[],docx_edits:JSON.parse(JSON.stringify(PDFV.docxEdits||{})),docx_ins:JSON.parse(JSON.stringify(PDFV.docxIns||{})),operator:'AI 助手',role:'AI 批注版'}:{...pdRevisionPayload(requestId),operator:'AI 助手',role:'AI 批注版'};job={payload,version:PDFV.ver};PD_AI_PENDING.set(key,job);}
  if(PDFV.ver!==job.version)throw Error('保存结果未确认时版本已变化，未覆盖其他版本');
  const data=await pdAiStorageRequest('save-current/'+encodeURIComponent(c.id),job.payload);pdAiStorageCheck(c);if(!data?.saved||data.current!==job.version||data.requestId!==requestId)throw Error('当前版本批注保存回执不匹配');
  PDFV.savedAnnots=JSON.parse(JSON.stringify(job.payload.annots));PDFV.savedFileDrop=[...job.payload.file_drop];PD_AI_PENDING.delete(key);pdVerBadge();
@@ -40,4 +41,4 @@ function pdPersistAiCurrent(requestId){
  }finally{PDFV.aiStorageBusy=false;}};
  const result=PD_AI_IO.then(work,work);PD_AI_IO=result.catch(()=>{});return result;
 }
-async function pdAiBeforeSwitch(){await PD_AI_IO;if(PDFV.aiStorageBusy||[...PD_AI_PENDING.keys()].some(k=>JSON.parse(k)[0]===PDFV.cur?.id)){pdToast('当前AI批注尚未保存成功，请重试原消息后再切换版本');return false;}return true;}
+async function pdAiBeforeSwitch(){if(!PDFV.cur)return true;await PD_AI_IO;if(PD_AI_PARENT_INIT)try{await PD_AI_PARENT_INIT;}catch{pdToast('父容器AI版本保存尚未确认，请重试保存后再切换');return false;}if(window.PDFMessageBridge?.retryPending()){pdToast('父容器保存尚未确认，暂不能切换版本');return false;}if(PDFV.aiStorageBusy||[...PD_AI_PENDING.keys()].some(k=>JSON.parse(k)[0]===PDFV.cur?.id)){pdToast('当前AI批注尚未保存成功，请重试原消息后再切换版本');return false;}return true;}
