@@ -96,7 +96,28 @@
     window.parent.postMessage({channel,version:protocolVersion,type:'versionSelected',payload},target);
     return true;
   }
-  window.PDFMessageBridge={saveToParent,selectVersion,notifySaved:payload=>{const origin=parentTargetOrigin();if(origin)window.parent.postMessage({channel,version:protocolVersion,type:'documentSaved',payload},origin);},canSave:()=>window.parent!==window&&!!parentOrigin,retryPending:()=>!!savePacket||!!saveWait||savePreparing};
+  const userRequests=new Map();
+  function getCurrentUser(){
+    if(window.parent===window)return Promise.reject(error('NO_PARENT','当前页面未嵌入父容器'));
+    const origin=parentTargetOrigin();if(!origin)return Promise.reject(error('PARENT_NOT_READY','请配置postMessageOrigin或由父容器先发送registerParent'));
+    if(userRequests.size>=20)return Promise.reject(error('USER_QUERY_BUSY','人员查询过多，请等待当前请求完成'));
+    const requestId=crypto.randomUUID();
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{userRequests.delete(requestId);reject(error('USER_QUERY_TIMEOUT','父容器当前登录用户查询超时，评注草稿已保留，请重试'));},10000);
+      userRequests.set(requestId,{origin,resolve,reject,timer});
+      try{window.parent.postMessage({channel,version:protocolVersion,type:'getCurrentUser',requestId,payload:{purpose:'manualAnnotation',documentType:PDFV.kind||'pdf'}},origin);}catch(e){clearTimeout(timer);userRequests.delete(requestId);reject(error('USER_QUERY_SEND_FAILED','无法向父容器查询登录用户'));}
+    });
+  }
+  function consumeCurrentUser(event){
+    const data=event.data;if(data?.type!=='currentUserResult')return false;
+    const pending=userRequests.get(data.requestId);
+    if(!pending||event.source!==window.parent||event.origin!==pending.origin||data.version!==protocolVersion||typeof data.success!=='boolean')return true;
+    let user,problem;
+    if(!data.success)problem=error('USER_QUERY_FAILED',typeof data.error?.message==='string'?data.error.message.slice(0,300):'父容器未能取得当前登录用户');
+    else {const name=data.data?.user?.name;if(typeof name!=='string'||!name.trim()||name.length>100||/[\x00-\x1f\x7f]/.test(name))problem=error('INVALID_CURRENT_USER','父容器必须返回有效的data.user.name（1–100字符）');else user={name:name.trim()};}
+    clearTimeout(pending.timer);userRequests.delete(data.requestId);if(problem)pending.reject(problem);else pending.resolve(user);return true;
+  }
+  window.PDFMessageBridge={getCurrentUser,saveToParent,selectVersion,notifySaved:payload=>{const origin=parentTargetOrigin();if(origin)window.parent.postMessage({channel,version:protocolVersion,type:'documentSaved',payload},origin);},canSave:()=>window.parent!==window&&!!parentOrigin,retryPending:()=>!!savePacket||!!saveWait||savePreparing};
   const error=(code,message)=>Object.assign(Error(message),{code});
   function allowedOrigin(raw){try{const u=new URL(raw);return ['http:','https:'].includes(u.protocol)&&u.origin===raw&&!u.username&&!u.password;}catch{return false;}}
   function trust(event){
@@ -107,7 +128,7 @@
     return event.origin===location.origin||origins.includes(event.origin);
   }
   function ready(){return !!(document.querySelector('.pd-root')&&PDFV.cur?.id&&(PDFV.kind==='docx'?PDFV.docxModel:PDFV.doc)&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
-  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.kind==='docx'?(PDFV.docxModel?1:0):PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,documentType:PDFV.kind||'pdf',annotationCount:PDFV.kind==='docx'?(PDFV.docxComments||[]).length:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{addAiAnnotations:true,wordAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:true,aiBatchSave:true,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
+  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.kind==='docx'?(PDFV.docxModel?1:0):PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,documentType:PDFV.kind||'pdf',annotationCount:PDFV.kind==='docx'?(PDFV.docxComments||[]).length:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{currentUserQuery:true,manualAnnotationRequiresParentUser:true,addAiAnnotations:true,wordAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:true,aiBatchSave:true,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
     if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
@@ -283,6 +304,7 @@
   window.addEventListener('message',event=>{
     if(event.data?.channel!==channel||!trust(event))return;
     if(event.source===window.parent)parentMessageOrigin=event.origin;
+    if(consumeCurrentUser(event))return;
     if(consumeSaveResult(event))return;
     const data=event.data;
     if(data.type==='setVersions'){
@@ -295,7 +317,7 @@
       if(event.source!==window.parent||window.parent===window||data.version!==protocolVersion||!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;
       if(savePacket&&savePacket.origin!==event.origin)return;
       parentOrigin=event.origin;
-      event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'registerParent',success:true,data:{registered:true,savePdf:true,saveModes:['current','newVersion'],documentSaved:true}},event.origin);return;
+      event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'registerParent',success:true,data:{registered:true,savePdf:true,saveModes:['current','newVersion'],documentSaved:true,currentUserQuery:true,currentUserQueryTimeoutMs:10000}},event.origin);return;
     }
     if(data.type==='completeAiAnnotations'){
       const reply=result=>{try{event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:data.type,...result},event.origin);}catch{}};

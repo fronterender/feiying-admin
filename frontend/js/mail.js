@@ -606,11 +606,15 @@ function mlShell() {
     <div class="ml-gap"></div>
     <button class="ml-btn" onclick="mlRefreshMailbox(this)">刷新</button>
     <button type="button" class="ml-btn" onclick="mlFolderSettings()">显示文件夹</button>
-    <span id="ml-auto-collect-status" role="status" style="font-size:12px">A-A项目发货：等待新邮件自动归集</span><button type="button" class="ml-btn" onclick="mlAutoRetry().catch(e=>toast(e.message))">重试自动任务</button><button type="button" class="ml-btn" onclick="mlAutoCopyLog().catch(e=>toast(e.message))">复制自动 LOG</button>
-    <label class="ml-cache-option"><input type="checkbox" id="ml-folder-cache-toggle" checked onchange="mlFolderCacheToggle(this.checked).catch(e=>toast(e.message))">开启缓存</label><span id="ml-folder-cache-status" role="status" style="font-size:12px">等待后台缓存检查</span>
+    <span id="ml-auto-collect-status" role="status" style="font-size:12px">${typeof mlAutoEnabled==='function'&&mlAutoEnabled()?'A-A项目发货：等待新邮件自动归集':'自动同步已关闭'}</span><button type="button" class="ml-btn" onclick="mlAutoRetry().catch(e=>toast(e.message))">重试自动任务</button><button type="button" class="ml-btn" onclick="mlAutoCopyLog().catch(e=>toast(e.message))">复制自动 LOG</button>
     <button class="ml-btn" onclick="mlCollectOpen()">数据收集</button>
     <button class="ml-btn primary" onclick="mlCompose()">写信</button>
     <button class="ml-btn" onclick="mlLogout()">${ML.demo ? "返回登录" : "退出"}</button>
+  </div>
+  <div class="ml-folder-cache-bar" aria-label="邮箱后台缓存">
+    <label class="ml-cache-option"><input type="checkbox" id="ml-folder-cache-toggle" ${typeof mlFolderCacheEnabled==='function'&&mlFolderCacheEnabled()?'checked':''} onchange="mlFolderCacheToggle(this.checked).catch(e=>toast(e.message))">开启缓存</label>
+    <button type="button" class="ml-btn" id="ml-folder-cache-history" onclick="mlFolderCacheHistoryOpen().catch(e=>toast(e.message))">缓存执行历史</button>
+    <span id="ml-folder-cache-status" role="status" aria-live="polite">${typeof mlFolderCacheEnabled==='function'&&!mlFolderCacheEnabled()?'缓存已关闭，已有结果保留':'等待后台缓存检查'}</span>
   </div>
   <div class="ml-main">
     <div class="ml-list-wrap">
@@ -626,6 +630,7 @@ function mlShell() {
   mlViewEmpty();
   const listEl = document.getElementById("ml-list");
   if (listEl) listEl.addEventListener("scroll", mlOnScroll);
+  if(typeof mlAutoPaintToggle==='function')mlAutoPaintToggle();
   mlStartAutoRefresh();if(typeof mlFolderCacheStart==='function'&&ML.folders.length)mlFolderCacheStart();
 }
 
@@ -1946,8 +1951,8 @@ function mlCollectOpen() {
   const dialog = document.createElement("dialog");
   dialog.className = "ml-collect";
   dialog.setAttribute("aria-labelledby", "ml-collect-title");
-  dialog.dataset.collectVersion='6.68';
-  dialog.title='邮件数据收集 6.68 · 执行无扫描入口';
+  dialog.dataset.collectVersion='6.71';
+  dialog.title='邮件数据收集 6.71 · 执行无扫描入口';
   const collectFolders = mlVisibleFolders(),preferredFolders={},folderPreferenceErrors={};
   for(const project of ['shipping_sn','lingyun','logistics']){try{preferredFolders[project]=mlCollectFolderSelection(demo?'demo':ML.active,project,ML.folder,collectFolders);}catch(e){preferredFolders[project]=[];folderPreferenceErrors[project]=e.message;}}
   const projectOptions=project=>collectFolders.concat((preferredFolders[project]||[]).filter(name=>!collectFolders.some(f=>f.name===name)).map(name=>({name,unavailable:true})));
@@ -2023,7 +2028,7 @@ function mlCollectOpen() {
   };
   const beginLiveRun=(target,chosen,range)=>{
     liveLogging=true;liveLogs=[];livePending.clear();liveLastProgress='';liveStarted=liveLastAt=Date.now();liveEnded=0;liveList.replaceChildren();liveCount.textContent='共 0 条';copyLogButtons.forEach(b=>b.disabled=true);livePanel.hidden=false;livePanel.open=true;
-    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=文件夹编号定位并仅读取结果；版本=6.68/cache16；页面=${location.origin+location.pathname}`;
+    liveMeta=`目标=${projectTitle(target)}；文件夹=${chosen.join('、')||'无'}；时间筛选=${range?mlTimeRangeText(range):'无'}；缓存方式=文件夹编号定位并仅读取结果；版本=6.71/cache16；页面=${location.origin+location.pathname}`;
     clearInterval(liveHeartbeat);liveHeartbeat=setInterval(()=>{if(!liveLogging)return;const pending=[...livePending.values()].map(r=>r.message+'（'+Math.round((Date.now()-r.at)/1000)+'秒）');appendLiveLog({message:'[等待诊断] 已运行 '+Math.round((Date.now()-liveStarted)/1000)+' 秒 · 距上次实际进展 '+Math.round((Date.now()-liveLastAt)/1000)+' 秒 · '+(pending.length?'正在等待：'+pending.join('；'):'当前阶段：'+(states[target]?.status||liveLastProgress||'尚未返回进度')),status:'wait'});},10000);
     appendLiveLog({at:Date.now(),message:'开始执行：'+liveMeta,status:'start'});
   };
@@ -2035,7 +2040,7 @@ function mlCollectOpen() {
     toast(copied?'执行日志已复制，可以直接粘贴发给助手排查':'复制失败，请手动选中日志复制');
   };
   copyLogButtons.forEach(b=>b.onclick=copyLiveLog);
-  if(typeof MLMailCache!=='undefined'&&typeof MLMailCache.onLog==='function')unsubMailLog=MLMailCache.onLog((rec,acct)=>{if((liveLogging||ML_COLLECT_OWNER==='auto')&&String(acct)===String(account)){if(ML_COLLECT_OWNER==='auto')livePanel.hidden=false;appendLiveLog(rec);if((runningProject==='shipping_sn'||ML_COLLECT_OWNER==='auto')&&rec.mail_result){const row=rec.mail_result;scannedMails.set(JSON.stringify([row.folder,row.uid]),row);paintScan();}}});
+  if(typeof MLMailCache!=='undefined'&&typeof MLMailCache.onLog==='function')unsubMailLog=MLMailCache.onLog((rec,acct)=>{if(liveLogging&&String(acct)===String(account)){appendLiveLog(rec);if(runningProject==='shipping_sn'&&rec.mail_result){const row=rec.mail_result;scannedMails.set(JSON.stringify([row.folder,row.uid]),row);paintScan();}}});
   const tabs = [...dialog.querySelectorAll(".ml-collect-tabs:not(.ml-lingyun-tabs) [role=tab]")];
   const lingyunTablist=dialog.querySelector('.ml-lingyun-tabs'),lingyunTabs=[...lingyunTablist.querySelectorAll('[role=tab]')];
   let lingyunFilter='contains';const lingyunPages={contains:0,other:0};
@@ -2118,6 +2123,7 @@ function mlCollectOpen() {
     grid.setAttribute("aria-labelledby", key==='lingyun'?'ml-lingyun-'+lingyunFilter:`ml-collect-${key}`);
     grid.setAttribute("aria-busy", String(isRunning));
     pager.hidden = true;
+    if(!data&&!isRunning&&!state?.warn){grid.innerHTML='<p class="ml-collect-empty">尚未执行。请选择文件夹后点击对应项目的“执行”，再展示该文件夹的缓存结果；打开面板不会自动加载上次结果。</p>';return;}
     if(key==='lingyun'){
       if(!table?.fields?.length||!table.rows.length){const tr=data?.time_filters?.lingyun?mlTimeRangeText(data.time_filters.lingyun):'';grid.innerHTML='<p class="ml-collect-empty">'+mlEsc(isRunning?'正在扫描凌云商务邮件…':state?.warn?'扫描尚未完整，请查看未完成项，不能据此判断没有匹配记录。':data?(tr?'所选时间范围（'+tr+'）内未收集到标题包含“凌云光技术股份有限公”的邮件。':'未收集到标题包含“凌云光技术股份有限公”的邮件。'):'请选择凌云商务文件夹后执行。标题包含“凌云光技术股份有限公”即纳入，每封邮件一条记录，收件人、全部抄送人、主题和机房地址放在四列中；“送货机房”或“IDC”统一取第一个有效值，不拼接；不读取转发信息。')+'</p>';return;}
       const filtered=table.rows.filter(row=>row.group===lingyunFilter);
@@ -2282,13 +2288,12 @@ function mlCollectOpen() {
   };
   for(const button of runButtons)button.onclick=()=>executeProject(button.dataset.projectRun).catch(e=>{status.textContent=e.message;status.classList.add('warn');});
   dialog.querySelector('form').onsubmit=event=>event.preventDefault();
-  const restoreAutoReports=async event=>{if(event&&event.detail?.account!==account)return;if(busy||clearing||account!==ML.active||demo)return;for(const project of ['shipping_sn','lingyun','logistics']){try{const cached=await mlCollectCacheGet(mlCollectCacheKey(account,project));if(busy||clearing||!dialog.isConnected||account!==ML.active)return;if(cached&&mlCollectCacheValid(project,cached.data)){states[project]={report:cached.data,warn:false,status:'已加载最近归集结果 · '+projectTitle(project)};}}catch(e){appendLiveLog({message:'恢复归集结果失败：'+e.message,status:'error'});}}paint();};
-  window.addEventListener('mail-auto-collect-complete',restoreAutoReports);
-  dialog.addEventListener('close',()=>window.removeEventListener('mail-auto-collect-complete',restoreAutoReports),{once:true});
+  // Opening this panel only restores settings, never old reports or background results.
+  // Background tasks keep their own cache/history; display changes require Execute.
   for(const button of clearButtons){const clear=button.onclick;button.onclick=()=>mlAutoCollectLock(account,clear).catch(e=>toast(e.message));}
   const uploadChanged=shippingFile.onchange;shippingFile.onchange=()=>mlAutoCollectLock(account,uploadChanged).catch(e=>toast(e.message));
   syncOptions();paint();
-  dialog.showModal();void restoreAutoReports();
+  dialog.showModal();
 }
 
 /* ---------------- 账号操作 ---------------- */

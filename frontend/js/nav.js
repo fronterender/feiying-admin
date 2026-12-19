@@ -97,7 +97,7 @@ function renderTopModule(m) {
       <span class="sep">›</span>
       <span class="current">${escapeHtml(m.meta.title)}</span>
     </div>
-    <div class="top-actions">${m.meta.key === 'audit_app' ? '' : `
+    <div class="top-actions">${m.meta.key==='mail'?'<label class="ml-cache-option" title="开启后立即归集并同步；后续仅A-A项目发货目录的新邮件触发"><input type="checkbox" id="ml-auto-sync-toggle" onchange="mlAutoToggle(this.checked).catch(e=>toast(e.message))">自动同步</label>':''}${m.meta.key === 'audit_app' ? '' : `
       <button class="btn-plain" onclick="${m.meta.key === 'file_view' ? 'showFilesUsage()' : m.meta.key === 'blessing' ? 'showBlessingUsage()' : m.meta.key === 'ai_usage' ? 'showAiUsageHelp()' : 'showUsage()'}">📄 使用说明</button>
       <button class="icon-btn" title="通知" onclick="toast('暂无新通知')">🔔</button>`}
     </div>`;

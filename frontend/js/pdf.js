@@ -19,7 +19,8 @@ const PDFV = {
   annotMode: true,    // 批注模式：选中文字直接写批注
   hideAnnots: false,
   side: false,
-  author: localStorage.getItem("pd-author") || "李延平",
+  author: window.parent!==window ? "" : (localStorage.getItem("pd-author") || "李延平"),
+  manualUser: null, manualUserBusy: false,
   docxIns: {},         // 本地插入：{ rid: [{ pos, text, at }] }
   docxComments: [],    // 本地批注：[{ id, rid, start, end, text, quote, author, at }]
   docxCaret: null,     // 光标：{ rid, pos, afterIns }
@@ -579,6 +580,19 @@ window.addEventListener("beforeunload", () => { pdFlushDocxEdits(); });
 const PD_WHO_ICON =
   '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.4"/><path d="M5.4 20c0-3.4 3-5.6 6.6-5.6s6.6 2.2 6.6 5.6"/></svg>';
 
+async function pdManualAnnotationUser(){
+  if(window.parent===window)return {name:PDFV.author||'审阅人'};
+  PDFV.manualUser=null;pdSyncWho();
+  const bridge=window.PDFMessageBridge;if(typeof bridge?.getCurrentUser!=='function')throw Error('父容器人员查询组件未加载，评注草稿已保留，请刷新页面');
+  const user=await bridge.getCurrentUser();
+  if(!user||typeof user.name!=='string'||!user.name.trim())throw Error('尚未取得父容器登录用户姓名，评注草稿已保留');
+  return {name:user.name.trim()};
+}
+function pdManualAnnotationContext(){return {id:PDFV.cur?.id,version:PDFV.ver||1,seq:PDFV.openSeq,doc:PDFV.doc,kind:PDFV.kind,externalVersionId:PDFV.externalVersionId};}
+function pdManualAnnotationCheck(c){
+  if(!c.id||PDFV.cur?.id!==c.id||(PDFV.ver||1)!==c.version||PDFV.openSeq!==c.seq||PDFV.doc!==c.doc||PDFV.kind!==c.kind||PDFV.externalVersionId!==c.externalVersionId||PDFV.readonly||PDFV.cmp||PDFV.revisionBusy)throw Error('查询人员期间文档或版本已变化，未提交评注，请在当前文档重新操作');
+}
+function pdUseManualUser(user){PDFV.manualUser=user;PDFV.author=user.name;pdSyncWho();}
 function pdSyncWho() {
   const b = document.getElementById("pd-who");
   if (!b || b.querySelector("input")) return;
@@ -587,11 +601,13 @@ function pdSyncWho() {
     b.innerHTML = PD_WHO_ICON + '<span id="pd-who-t"></span>';
     t = document.getElementById("pd-who-t");
   }
-  t.textContent = PDFV.author || "审阅人";
-  b.title = "审阅人：" + (PDFV.author || "") + "\n批注和删除修订都记在这个名字下，点击可改";
+  const embedded=window.parent!==window;
+  t.textContent = embedded?(PDFV.manualUser?.name||'待查询登录用户'):(PDFV.author||'审阅人');
+  b.title = embedded?'主动评注时向父容器查询当前登录用户；不可手动替换人员':'审阅人：'+(PDFV.author||'')+'\n批注和删除修订都记在这个名字下，点击可改';
 }
 
 function pdEditAuthor() {
+  if(window.parent!==window){pdToast('评注人员由父容器当前登录用户提供，提交评注时自动查询');return;}
   const b = document.getElementById("pd-who");
   if (!b || b.querySelector("input")) return;
   const old = PDFV.author || "";
@@ -2030,7 +2046,7 @@ function pdCardEl(a, y) {
   el.style.top = y + "px";
   el.dataset.id = a.id;
   const time = a.source==='ai' ? pdShortTime(a.time || "") : a.time || "";
-  const who = a.author || "我";
+  const who = a.author || (a.draft&&window.parent!==window?'待查询登录用户':'我');
   el.innerHTML = `
     <div class="pd-card-hd">
       <span class="pd-avatar">${escapeHtml(who.slice(0, 1))}</span>
@@ -2086,7 +2102,7 @@ function pdAddAnnot(pageNo, normRects, text) {
     rects: normRects,
     text,
     note: "",
-    author: PDFV.author,
+    author: window.parent!==window?'':PDFV.author,
     time: pdNow(),
     draft: true,
   };
@@ -2112,18 +2128,27 @@ function pdDraftInput(id, v) {
   if (a) a.note = v;
 }
 
-function pdCommit(id) {
+async function pdCommit(id) {
+  if(PDFV.manualUserBusy||PDFV.readonly||PDFV.cmp||PDFV.revisionBusy)return;
   const a = PDFV.annots.find((x) => x.id === id);
   if (!a) return;
   const ta = document.querySelector(`.pd-card[data-id="${id}"] textarea`);
   if (ta) a.note = ta.value.trim();
   if (!a.note) { pdDiscard(id); return; }
-  delete a.draft;
-  a.time = pdNow();
-  PDFV.activeId = a.id;
-  pdDrawAllAnnots();
-  pdScheduleSave();
-  pdToast("已添加批注");
+  const context=pdManualAnnotationContext();PDFV.manualUserBusy=true;
+  try{
+    pdToast(window.parent!==window?'正在查询父容器当前登录用户…':'正在提交评注…');
+    const user=await pdManualAnnotationUser();pdManualAnnotationCheck(context);
+    if(!PDFV.annots.includes(a)||!a.draft)throw Error('评注草稿已取消或发生变化，未提交');
+    pdUseManualUser(user);a.author=user.name;
+    delete a.draft;
+    a.time = pdNow();
+    PDFV.activeId = a.id;
+    pdDrawAllAnnots();
+    pdScheduleSave();
+    pdToast('已添加批注 · '+user.name);
+  }catch(e){pdToast('评注未提交：'+e.message);}
+  finally{PDFV.manualUserBusy=false;}
 }
 
 function pdDiscard(id) {
@@ -2432,7 +2457,7 @@ function pdRenderCmDraft() {
   if (!d) { box.innerHTML = ""; return; }
   box.innerHTML = `<div class="pd-cm-draft">
       <div class="pd-cm-quote">${escapeHtml(d.quote || "")}</div>
-      <textarea id="pd-cm-input" placeholder="写批注…"></textarea>
+      <textarea id="pd-cm-input" placeholder="写批注…">${escapeHtml(d.text||'')}</textarea>
       <div class="pd-cm-ft">
         <button class="pd-mini" onclick="pdDocxCommentCancel()">取消</button>
         <button class="pd-mini primary" onclick="pdDocxCommentSave()">批注</button>
@@ -2440,6 +2465,7 @@ function pdRenderCmDraft() {
     </div>`;
   const ta = document.getElementById("pd-cm-input");
   if (ta) {
+    ta.oninput=()=>{if(PDFV.docxCmDraft===d)d.text=ta.value;};
     ta.focus();
     ta.addEventListener("keydown", (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") pdDocxCommentSave();
@@ -2489,12 +2515,20 @@ function pdDocxCommentCancel() {
   pdRenderCmDraft();
 }
 
-function pdDocxCommentSave() {
+async function pdDocxCommentSave() {
+  if(PDFV.manualUserBusy||PDFV.readonly||PDFV.cmp||PDFV.revisionBusy)return;
   const ta = document.getElementById("pd-cm-input");
   const text = ((ta && ta.value) || "").trim();
   const d = PDFV.docxCmDraft;
   if (!d || !d.hits || !d.hits.length) { PDFV.docxCmDraft = null; pdRenderCmDraft(); return; }
   if (!text) { pdToast("写点批注内容再保存"); if (ta) ta.focus(); return; }
+  d.text=text;
+  const context=pdManualAnnotationContext();PDFV.manualUserBusy=true;
+  try{
+    pdToast(window.parent!==window?'正在查询父容器当前登录用户…':'正在提交评注…');
+    const user=await pdManualAnnotationUser();pdManualAnnotationCheck(context);
+    if(PDFV.docxCmDraft!==d)throw Error('评注草稿已取消或变化，未提交');
+    pdUseManualUser(user);
   const h = d.hits[0];
   const last = d.hits[d.hits.length - 1];
   const endPos = h.rid === last.rid ? last.e : h.e;
@@ -2530,6 +2564,8 @@ function pdDocxCommentSave() {
   pdRenderCmDraft();
   pdRenderSideWord(true);
   pdToast("批注已加上");
+  }catch(e){pdToast('评注未提交：'+e.message);}
+  finally{PDFV.manualUserBusy=false;}
 }
 
 document.addEventListener("click", (e) => {
@@ -2808,6 +2844,7 @@ async function pdCommitAiAnnotationBatch(job){
 }
 async function pdSaveCurrentVersion(){return pdSaveVersionAction('current');}
 async function pdSaveVersionAction(saveMode){
+  if(PDFV.manualUserBusy){pdToast('正在查询评注人员，请等待评注提交完成后保存');return;}
   if(!['current','newVersion'].includes(saveMode)||PDFV.revisionBusy)return;
   if(saveMode==='newVersion'&&PDFV.pending&&PDFV.cur){
     const id=PDFV.cur.id,base=PDFV.ver,next=PDFV.pending.v;await pdCommitVersion();

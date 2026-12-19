@@ -4,6 +4,27 @@ let ML_FOLDER_CACHE_TIMER=null,ML_FOLDER_CACHE_ACCOUNT='',ML_FOLDER_CACHE_RUNNIN
 const ML_FOLDER_CACHE_EVENTS=new Map();
 const mlFolderCacheIndexKey=account=>JSON.stringify(['mail-folder-cache-index-v1',account]);
 const mlFolderCacheRecordKey=(account,id)=>JSON.stringify(['mail-folder-cache-result-v1',account,id]);
+const mlFolderCacheHistoryKey=account=>JSON.stringify(['mail-folder-cache-history-v1',account]);
+async function mlFolderCacheHistorySave(account,run){
+  const key=mlFolderCacheHistoryKey(account),stored=await mlCollectCacheGet(key),rows=Array.isArray(stored)?stored:[];
+  await mlCollectCachePut(key,[structuredClone(run),...rows.filter(r=>r.id!==run.id)].slice(0,200));
+  window.dispatchEvent(new CustomEvent('mail-folder-cache-history',{detail:{account}}));
+}
+async function mlFolderCacheHistoryOpen(){
+  const account=ML.active;if(!account)return;
+  const existing=document.getElementById('ml-folder-cache-history-dialog');if(existing){existing.showModal();return;}
+  const dialog=document.createElement('dialog');dialog.id='ml-folder-cache-history-dialog';dialog.className='ml-folder-cache-history-dialog';
+  dialog.innerHTML='<div class="ml-folder-cache-history-head"><h2>缓存执行历史</h2><button type="button" class="ml-btn" data-close>关闭</button></div><p>仅显示当前邮箱的实际后台执行记录，最多保留最近200次；关闭窗口不会中断缓存任务。</p><div class="ml-folder-cache-history-body" data-history role="status">正在读取本地历史…</div>';
+  document.body.appendChild(dialog);dialog.querySelector('[data-close]').onclick=()=>dialog.close();
+  let generation=0;
+  const paint=async event=>{if(event&&event.detail?.account!==account)return;const seq=++generation;
+    const data=await mlCollectCacheGet(mlFolderCacheHistoryKey(account));if(seq!==generation||!dialog.isConnected||account!==ML.active)return;
+    const rows=Array.isArray(data)?data:[],time=n=>n?new Date(n).toLocaleString('zh-CN',{hour12:false}):'—';
+    dialog.querySelector('[data-history]').innerHTML=rows.length?'<table><thead><tr><th>开始时间</th><th>触发方式</th><th>处理目录 / 结果</th><th>执行状态</th><th>耗时</th></tr></thead><tbody>'+rows.map(r=>'<tr><td>'+mlEsc(time(r.startedAt))+'</td><td>'+mlEsc(r.trigger)+'</td><td>'+mlEsc((r.folders||[]).map(f=>f.name+'：'+f.status+(Number.isSafeInteger(f.count)?'（'+f.count+'封）':'')).join('\n')||r.message||'等待处理目录')+'</td><td>'+mlEsc(r.finishedAt?r.status:r.status==='执行中'?'执行中（若页面已关闭或刷新，原任务可能已中断）':r.status)+'</td><td>'+mlEsc(r.finishedAt?Math.max(0,Math.round((r.finishedAt-r.startedAt)/1000))+'秒':'—')+'</td></tr>').join('')+'</tbody></table>':'尚无缓存执行历史。开启缓存后，后台检查和新邮件触发的执行记录会显示在这里。';
+  };
+  const refresh=event=>{void paint(event).catch(e=>{if(dialog.isConnected)dialog.querySelector('[data-history]').textContent='历史读取失败：'+e.message;});};
+  window.addEventListener('mail-folder-cache-history',refresh);dialog.addEventListener('close',()=>{generation++;window.removeEventListener('mail-folder-cache-history',refresh);dialog.remove();},{once:true});dialog.showModal();await paint();
+}
 function mlFolderCacheEnabled(account=ML.active){return localStorage.getItem(JSON.stringify(['mail-folder-cache-enabled-v1',account]))!=='false';}
 function mlFolderCacheCheck(account){if(account!==ML.active||ML.demo)throw Error('账号已切换，停止缓存更新');if(!mlFolderCacheEnabled(account))throw Error('缓存已关闭，停止后续缓存更新');}
 function mlFolderCacheLog(account,message,status='progress'){
@@ -12,7 +33,7 @@ function mlFolderCacheLog(account,message,status='progress'){
 }
 async function mlFolderCacheToggle(enabled){
   localStorage.setItem(JSON.stringify(['mail-folder-cache-enabled-v1',ML.active]),String(!!enabled));
-  if(enabled){mlFolderCacheStart();}else{mlFolderCacheStop();mlFolderCacheLog(ML.active,'缓存已关闭；执行仍只读取已有缓存，不会回退扫描');}
+  if(enabled){mlFolderCacheLog(ML.active,'缓存已开启，后台将按配置目录检查；可查看缓存执行历史');mlFolderCacheStart();}else{mlFolderCacheStop();mlFolderCacheLog(ML.active,'缓存已关闭；执行仍只读取已有缓存，不会回退扫描');}
 }
 function mlFolderCacheStop(){if(ML_FOLDER_CACHE_TIMER)clearInterval(ML_FOLDER_CACHE_TIMER);ML_FOLDER_CACHE_TIMER=null;ML_FOLDER_CACHE_ACCOUNT='';}
 function mlFolderCacheStart(){
@@ -37,28 +58,34 @@ async function mlFolderCacheTick(account,eventsOnly){
   if(account!==ML.active||ML.demo||!mlFolderCacheEnabled(account))return;
   if(!navigator.locks?.request){mlFolderCacheLog(account,'浏览器不支持任务锁，缓存未更新','error');return;}
   ML_FOLDER_CACHE_RUNNING=true;
+  const history={id:crypto.randomUUID(),startedAt:Date.now(),trigger:eventsOnly?'新邮件':'定时 / 启用检查',status:'执行中',folders:[],message:''};
+  const saveHistory=()=>mlFolderCacheHistorySave(account,history).catch(e=>mlFolderCacheLog(account,'历史保存失败：'+e.message,'error'));
+  const trackFolder=async(node,work)=>{const row={name:mlFolderLabel(node.name),status:'执行中'};history.folders.push(row);await saveHistory();
+    try{const updated=await work();row.status=updated?'缓存已更新':'缓存已复用';const index=await mlCollectCacheGet(mlFolderCacheIndexKey(account)),entry=index?.[node.name],cached=entry?await mlCollectCacheGet(mlFolderCacheRecordKey(account,entry.id)):null;if(Number.isSafeInteger(cached?.count))row.count=cached.count;return updated;}
+    catch(e){row.status='失败：'+e.message;throw e;}finally{await saveHistory();}
+  };
   try{await navigator.locks.request('platform.mail.collect.'+account,async()=>{
-    mlFolderCacheCheck(account);const updatedFolders=new Set();
+    mlFolderCacheCheck(account);await saveHistory();const updatedFolders=new Set();
     if(!eventsOnly){
       const scheduleKey=JSON.stringify(['mail-folder-cache-schedule-v1',account]),schedule=await mlCollectCacheGet(scheduleKey),due=!schedule?.lastExecutedAt||Date.now()-schedule.lastExecutedAt>=ML_FOLDER_CACHE_INTERVAL;
       const roots=[...new Set(['shipping_sn','lingyun','logistics'].flatMap(p=>mlReadCollectFolderPreference(account,p)||[]))];
       const nodes=due&&roots.length?mlCollectScopes(roots):[];
       if(due){const index=await mlCollectCacheGet(mlFolderCacheIndexKey(account))||{};for(const node of nodes)if(!index[node.name])index[node.name]={id:crypto.randomUUID(),name:node.name,delimiter:node.delimiter||'',selectable:node.selectable!==false,parent:node.parent||''};await mlCollectCachePut(mlFolderCacheIndexKey(account),index);await mlCollectCachePut(scheduleKey,{lastExecutedAt:Date.now(),folders:nodes.map(n=>n.name)});}
       for(const node of nodes){mlFolderCacheCheck(account);if(node.selectable===false)continue;
-        try{if(await mlFolderCacheUpdate(account,node,false))updatedFolders.add(node.name);}catch(e){mlFolderCacheLog(account,node.name+' · 更新失败：'+e.message,'error');}
+        try{if(await trackFolder(node,()=>mlFolderCacheUpdate(account,node,false)))updatedFolders.add(node.name);}catch(e){mlFolderCacheLog(account,node.name+' · 更新失败：'+e.message,'error');}
       }
     }
     const completedEvents=[];
     const queue=ML_FOLDER_CACHE_EVENTS.get(account);
     while(queue?.size){const [folder,event]=queue.entries().next().value;queue.delete(folder);
       try{mlFolderCacheCheck(account);const node=ML.folders.find(f=>f.name===folder);if(!node)throw Error('收信目录不存在');
-        await mlFolderCacheUpdate(account,node,event.data);updatedFolders.add(node.name);completedEvents.push(event);
+        await trackFolder(node,()=>mlFolderCacheUpdate(account,node,event.data));updatedFolders.add(node.name);completedEvents.push(event);
       }catch(e){event.waiters.forEach(w=>w.reject(e));mlFolderCacheLog(account,folder+' · 收信缓存失败：'+e.message,'error');}
     }
     try{if(updatedFolders.size)await mlFolderCacheRefreshDerived(account,updatedFolders);completedEvents.forEach(event=>event.waiters.forEach(w=>w.resolve(true)));}catch(e){completedEvents.forEach(event=>event.waiters.forEach(w=>w.reject(e)));throw e;}
-    const mode=mlFolderCacheEnabled(account)?'已完成后台缓存检查，执行只读缓存':'缓存已关闭';mlFolderCacheLog(account,mode+' · 下次定时检查约10分钟后');
-  });}catch(e){mlFolderCacheLog(account,e.message,'error');const queue=ML_FOLDER_CACHE_EVENTS.get(account);for(const event of queue?.values()||[])event.waiters.forEach(w=>w.reject(e));queue?.clear();}
-  finally{ML_FOLDER_CACHE_RUNNING=false;if(ML_FOLDER_CACHE_EVENTS.get(account)?.size&&account===ML.active&&mlFolderCacheEnabled(account))void mlFolderCacheTick(account,true);}
+    const mode=mlFolderCacheEnabled(account)?'已完成后台缓存检查，执行只读缓存':'缓存已关闭';history.status=history.folders.some(f=>f.status.startsWith('失败'))?'部分失败':mlFolderCacheEnabled(account)?'完成':'已关闭';history.message=history.folders.length?mode:'未到检查间隔或尚未配置目录，无需更新';mlFolderCacheLog(account,mode+' · 下次定时检查约10分钟后');
+  });}catch(e){history.status='失败 / 已停止';history.message=e.message;mlFolderCacheLog(account,e.message,'error');const queue=ML_FOLDER_CACHE_EVENTS.get(account);for(const event of queue?.values()||[])event.waiters.forEach(w=>w.reject(e));queue?.clear();}
+  finally{history.finishedAt=Date.now();await saveHistory();ML_FOLDER_CACHE_RUNNING=false;window.dispatchEvent(new CustomEvent('mail-folder-cache-ready',{detail:{account}}));if(ML_FOLDER_CACHE_EVENTS.get(account)?.size&&account===ML.active&&mlFolderCacheEnabled(account))void mlFolderCacheTick(account,true);}
 }
 async function mlFolderCacheUpdate(account,node,force){
   mlFolderCacheCheck(account);
