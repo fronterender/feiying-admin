@@ -1,5 +1,5 @@
 /* File-level local -> Drive synchronization. Browser grants local access; secrets stay on server. */
-const DRIVE_SYNC={authorizing:false,needsConsent:false,configLoaded:false,loading:false,handle:null,localName:'',credentials:[],entries:[],files:new Map(),plan:null,lastPlan:null,busy:false,stop:false,pauseRequested:false,paused:false,resumeWaiter:null,seq:0,credential:'',folder:'',folders:[],statuses:new Map(),demo:false};
+const DRIVE_SYNC={authorizing:false,needsConsent:false,configLoaded:false,loading:false,handle:null,localName:'',credentials:[],entries:[],files:new Map(),plan:null,lastPlan:null,busy:false,stop:false,pauseRequested:false,paused:false,resumeWaiter:null,messageText:'',messageError:false,seq:0,credential:'',folder:'',folders:[],statuses:new Map(),demo:false};
 const DS_CONFIG='platform.drive-sync.config.v1';
 let dsHandleDb=null;
 function dsConfig(){try{const c=JSON.parse(localStorage.getItem(DS_CONFIG)||'{}');return c&&typeof c==='object'&&!Array.isArray(c)?c:{}}catch{return {}}}
@@ -44,7 +44,7 @@ function dsEl(id){return document.getElementById(id);}
 function dsToken(raw){const text=String(raw||'').trim();if(/^[A-Za-z0-9_-]{1,256}$/.test(text))return text;try{const url=new URL(text);if(!/^https?:$/.test(url.protocol))return '';const match=url.pathname.match(/^\/drive\/folder\/([A-Za-z0-9_-]+)\/?$/);return match?match[1]:'';}catch{return '';}}
 function dsPath(path){return !!path&&path.length<=4096&&!/[\\\0\r\n]/.test(path)&&path.split('/').every(c=>c&&c!=='.'&&c!=='..');}
 function dsInvalidate(){DRIVE_SYNC.plan=null;DRIVE_SYNC.lastPlan=null;DRIVE_SYNC.statuses.clear();++DRIVE_SYNC.seq;dsPaint();}
-function dsMessage(text,error=false){const el=dsEl('ds-status');if(el){el.textContent=text;el.className=error?'hana-err':'hana-status';}}
+function dsMessage(text,error=false){DRIVE_SYNC.messageText=String(text||'');DRIVE_SYNC.messageError=!!error;const el=dsEl('ds-status');if(el){el.textContent=DRIVE_SYNC.messageText;el.className=error?'hana-err':'hana-status';}}
 function driveSyncRender(){
   // Reopening the tools panel must not cancel an active transfer.
   const root=dsEl('tool-panel-drive');if(!root)return;
@@ -54,7 +54,7 @@ function driveSyncRender(){
     <div class="tool-field tool-field-wide"><span>本地文件夹</span><div class="tools-acts"><button type="button" class="btn btn-light" id="ds-pick-folder" onclick="dsPickFolder()" title="选择本地文件夹"><span id="ds-local-name">选择本地文件夹</span></button></div></div>
   </div>
     <input id="ds-folder-input" type="file" multiple webkitdirectory hidden onchange="dsInputFolder(this)">
-    <div class="ds-execute"><button type="button" class="btn btn-light" id="ds-pause" hidden onclick="dsPauseToggle()">暂停同步</button><button type="button" class="btn btn-primary" id="ds-start" disabled onclick="dsExecute()">立即同步</button></div>
+    <div class="ds-execute"><button type="button" class="btn btn-light" id="ds-pause" hidden aria-controls="ds-status" title="等待当前文件完成并保存关联后暂停；继续时使用原同步任务" onclick="dsPauseToggle()">暂停同步</button><button type="button" class="btn btn-primary" id="ds-start" disabled onclick="dsExecute()">立即同步</button></div>
     <div id="ds-status" role="status" aria-live="polite"></div><div id="ds-consent" hidden><p class="ds-tip">需要补充用户授权。请先在飞书开放平台为此应用开通并发布“drive:drive”（云盘读写）及“offline_access”，再点击补充授权。只读权限不能创建文件夹或上传文件；已有有效授权不会被自动撤销。</p><button type="button" class="btn btn-light" id="ds-consent-button" onclick="dsAuthorizeMissing()">补充云盘用户授权</button></div><div id="ds-plan" class="ds-manifest"></div></div>`;
   DRIVE_SYNC.loading=true;dsPaint();
   return dsRestoreConfig().then(()=>dsCredentials()).finally(()=>{DRIVE_SYNC.loading=false;dsPaint();});
@@ -111,7 +111,8 @@ function dsPaint(){
   const consent=dsEl('ds-consent');if(consent)consent.hidden=!DRIVE_SYNC.needsConsent;
   const consentButton=dsEl('ds-consent-button');if(consentButton){consentButton.disabled=DRIVE_SYNC.busy||DRIVE_SYNC.authorizing;consentButton.textContent=DRIVE_SYNC.authorizing?'等待用户授权…':'补充云盘用户授权';}
   const start=dsEl('ds-start');if(start){start.disabled=DRIVE_SYNC.authorizing||DRIVE_SYNC.loading||DRIVE_SYNC.busy||(!entries.length&&!DRIVE_SYNC.handle&&!DRIVE_SYNC.localName)||DRIVE_SYNC.demo||!dsEl('ds-credential')?.value||!dsToken(dsEl('ds-folder')?.value);start.textContent=DRIVE_SYNC.busy?(DRIVE_SYNC.paused?'已暂停':DRIVE_SYNC.pauseRequested?'等待暂停…':'同步中…'):'立即同步';}
-  const pause=dsEl('ds-pause');if(pause){pause.hidden=!DRIVE_SYNC.busy;pause.disabled=DRIVE_SYNC.pauseRequested&&!DRIVE_SYNC.paused;pause.textContent=DRIVE_SYNC.paused?'继续同步':DRIVE_SYNC.pauseRequested?'等待当前文件完成…':'暂停同步';}
+  const pause=dsEl('ds-pause');if(pause){pause.hidden=!DRIVE_SYNC.busy;pause.disabled=(DRIVE_SYNC.pauseRequested&&!DRIVE_SYNC.paused)||(DRIVE_SYNC.paused&&!DRIVE_SYNC.pauseRequested);pause.textContent=DRIVE_SYNC.paused?(DRIVE_SYNC.pauseRequested?'继续同步':'正在继续…'):DRIVE_SYNC.pauseRequested?'等待当前文件完成…':'暂停同步';pause.title=DRIVE_SYNC.paused?'从剩余项继续，不重新上传已完成文件':'等待当前文件完成并保存关联后暂停';}
+  const status=dsEl('ds-status');if(status){status.textContent=DRIVE_SYNC.messageText;status.className=DRIVE_SYNC.messageError?'hana-err':'hana-status';}
   const preview=dsEl('ds-preview');if(preview)preview.disabled=DRIVE_SYNC.busy||!entries.length;
   const stop=dsEl('ds-stop');if(stop)stop.disabled=!DRIVE_SYNC.busy;
   for(const el of document.querySelectorAll('#tool-panel-drive input,#tool-panel-drive select,#tool-panel-drive .tools-acts button'))el.disabled=DRIVE_SYNC.authorizing||DRIVE_SYNC.busy||DRIVE_SYNC.loading;
@@ -181,7 +182,7 @@ async function dsPauseBoundary(done,total){
 }
 function dsPauseToggle(){
   if(!DRIVE_SYNC.busy||DRIVE_SYNC.stop)return;
-  if(DRIVE_SYNC.paused){DRIVE_SYNC.pauseRequested=false;DRIVE_SYNC.resumeWaiter?.();return;}
+  if(DRIVE_SYNC.paused){if(!DRIVE_SYNC.pauseRequested)return;DRIVE_SYNC.pauseRequested=false;dsPaint();dsMessage('正在继续原同步任务，已完成文件不会再次上传…');DRIVE_SYNC.resumeWaiter?.();return;}
   DRIVE_SYNC.pauseRequested=true;dsPaint();dsMessage('已请求暂停：等待当前文件完成并保存关联后暂停，不中断正在上传的文件。');
 }
 async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYNC.demo)return;
@@ -196,7 +197,9 @@ async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYN
     await dsCheckBackend();
     await dsPauseBoundary(0,0);
     dsMessage('正在读取本地文件夹的最新内容…');await dsPrepareLocal();
+    await dsPauseBoundary(0,DRIVE_SYNC.entries.length);if(DRIVE_SYNC.stop)return;
     const auth=await dsUserAuth(credential);
+    await dsPauseBoundary(0,DRIVE_SYNC.entries.length);
     if(DRIVE_SYNC.stop){dsMessage('已停止，尚未上传文件。');return;}
     dsMessage('用户：'+auth.name+' · 正在以用户身份核对目标目录…');
     plan=await dsApi('preview',{credential,state:auth.state,folder,entries:DRIVE_SYNC.entries});

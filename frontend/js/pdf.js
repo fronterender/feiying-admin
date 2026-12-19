@@ -61,7 +61,6 @@ function renderPdf() {
     <input type="file" id="pd-first-file" class="pd-file-input" accept=".pdf,.docx,application/pdf" onchange="pdOnFirstFile(this)">
     <div class="pd-work" id="pd-work">
     <div class="pd-bar">
-      <button type="button" class="pd-tool" onclick="pdUploadFirst(null)" title="打开一份 PDF 或 Word 文档">打开文档</button>
       <select class="pd-doc-switch" id="pd-doc-switch" aria-label="切换文档" onchange="pdOpenProject(this.value)"><option value="">未打开文档</option></select>
       <label class="pd-tool" id="pd-upload-version" for="pd-first-file" title="上传第一份文档">
         <svg viewBox="0 0 24 24"><path d="M12 16.4V4.6"/><path d="M8 8.6l4-4 4 4"/><path d="M4.6 19.4h14.8"/></svg>
@@ -105,9 +104,7 @@ function renderPdf() {
         加批注
       </button>
       </div>
-      <button type="button" class="pd-tool" id="pd-t-cmp" onclick="pdCompare()" title="对比当前版本与待确认新版本" style="display:none">对比差异</button>
       <div class="pd-spacer"></div>
-      <button class="pd-tool pd-who" id="pd-who" onclick="pdEditAuthor()" title="审阅人姓名：批注和删除修订都记在这个名字下，点击可改"></button>
       <button type="button" class="pd-tool" id="pd-save-current" onclick="pdSaveCurrentVersion()" title="保存当前版本，版本号不变">保存</button>
       <button type="button" class="pd-tool" id="pd-save-new" onclick="pdSaveVersionAction('newVersion')" title="创建下一版本并切换到新版本">保存为新版本</button>
       <button class="pd-tool" onclick="pdExportPdf()" title="导出当前 PDF（包含当前批注及删除修改，无批注也可导出）">
@@ -115,6 +112,7 @@ function renderPdf() {
         导出
       </button>
     </div>
+    <div id="pd-ai-save-status" hidden role="status" aria-live="polite" style="padding:8px 16px;background:#f5f7fa;font-size:12px"><span data-ai-save-text></span> <button type="button" class="pd-tool" data-ai-save-retry hidden onclick="pdRetryAiSave()">重试保存</button></div>
     <div class="pd-verbar" id="pd-verbar" style="display:none">
       <b id="pd-verbar-t">待确认新版本</b>
       <span id="pd-verbar-s"></span>
@@ -451,6 +449,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
   const meta = (PDFV.files || []).find((f) => f.id === id);
   const pdfName = (meta && meta.pdf_name) || "";
   PDFV.cur = { id: id, name: name, pdfName: pdfName };
+  PDFV.aiSaveStatus='';PDFV.aiSaveError='';const aiStatus=document.getElementById('pd-ai-save-status');if(aiStatus)aiStatus.hidden=true;
   PDFV.kind = (meta && meta.kind) === "docx" ? "docx" : "pdf";
   // 换文档就把侧栏的筛选词清掉，免得上一篇的关键字把这一篇的批注全过滤没了
   const _sq = document.getElementById("pd-side-q");
@@ -499,7 +498,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
       await pdLoadAnnots(id);if(seq!==PDFV.openSeq)return;
       await pdRenderAll();
     }
-    if(!PDFV.readonly&&!PDFV.pending&&!PDFV.unsaved&&typeof pdEnsureAiVersion==='function'){try{await pdEnsureAiVersion();if(typeof pdSyncAiInitialParent==='function')void pdSyncAiInitialParent().catch(e=>pdToast('本机AI版本已保存，父容器保存未确认：'+e.message));}catch(e){pdToast('AI版本准备未完成：'+e.message);}}
+    if(!PDFV.readonly&&!PDFV.pending&&!PDFV.unsaved&&typeof pdEnsureAiVersion==='function'){try{await pdEnsureAiVersion();if(typeof pdSyncAiInitialParent==='function')await pdSyncAiInitialParent();}catch(e){pdToast('初始AI版本保存未完成：'+e.message);}}
     if (fresh) pdToast("已打开：" + name);
   } catch (e) {
     pdToast("打开失败：" + (e && e.message ? e.message : e));
@@ -599,7 +598,8 @@ function pdUseManualUser(user){PDFV.manualUser=user;PDFV.author=user.name;PDFV.u
   for(const a of PDFV.annots||[])if(a.draft&&!a.author){const card=document.querySelector('.pd-card[data-id="'+a.id+'"]');const who=card?.querySelector('.pd-card-who'),avatar=card?.querySelector('.pd-avatar');if(who)who.textContent=user.name;if(avatar)avatar.textContent=user.name.slice(0,1);}
 }
 async function pdRefreshParentUser(){
-  if(window.parent===window||PDFV.userLookupBusy||!document.getElementById('pd-who')||typeof window.PDFMessageBridge?.getCurrentUser!=='function')return;
+  // Toolbar author badge is intentionally omitted; annotation authors still resolve from the parent.
+  if(window.parent===window||PDFV.userLookupBusy||typeof window.PDFMessageBridge?.getCurrentUser!=='function')return;
   const seq=PDFV.openSeq;PDFV.userLookupBusy=true;PDFV.userLookupError='';pdSyncWho();
   try{const user=await window.PDFMessageBridge.getCurrentUser();if(seq===PDFV.openSeq)pdUseManualUser(user);}
   catch(e){if(seq===PDFV.openSeq){PDFV.userLookupError=e.message;PDFV.manualUser=null;pdSyncWho();}}
@@ -2816,7 +2816,7 @@ async function pdApplyAiAnnotationsAndSave(annotations,options={}){
   PDFV.annots.push(...fresh);if(fresh.length)PDFV.activeId=fresh.at(-1).id;
   for(const a of fresh)pdPushHist({type:'add',a});
   pdDrawAllAnnots();if(PDFV.side)pdRenderSide();pdVerBadge();
-  if(typeof pdToast==='function')pdToast('已添加 '+fresh.length+' 条AI批注，未自动保存或创建新版本');
+  if(typeof pdToast==='function')pdToast('已添加 '+fresh.length+' 条AI批注，正在自动保存当前版本，不创建新版本');
   return {docId:id,saved:false,draft:true,added:fresh.length,previousVersion:base,currentVersion:base,version:base,annotations:additions.map(a=>({annotationId:a.id,page:a.page,rects:a.rects.map(r=>({...r})),text:a.text,note:a.note,author:a.author,time:a.time,source:'ai',role:a.role||'AI 审阅'}))};
 }
 /** Legacy entry now only acknowledges an applied batch; it never saves or increments a version. */
@@ -2824,7 +2824,7 @@ async function pdCommitAiAnnotationBatch(job){
   if(PDFV.cur?.id!==job.id||PDFV.doc!==job.doc||PDFV.openSeq!==job.seq||(PDFV.ver||1)!==job.base)throw Object.assign(Error('批次对应文档已变化'),{code:'DOCUMENT_CHANGED'});
   return {applied:true,saved:false,localSaved:false,parentSaved:false,versionCreated:false,added:job.added,batchId:job.batchId,currentVersion:job.base,version:job.base};
 }
-async function pdSaveCurrentVersion(){return pdSaveVersionAction('current');}
+async function pdSaveCurrentVersion(){if(typeof pdAiHasPendingSave==='function'&&pdAiHasPendingSave())return pdRetryAiSave();return pdSaveVersionAction('current');}
 async function pdSaveVersionAction(saveMode){
   if(PDFV.aiStorageBusy){pdToast('正在保存AI批注，请等待后再手动保存');return;}
   if(PDFV.manualUserBusy){pdToast('正在查询评注人员，请等待评注提交完成后保存');return;}

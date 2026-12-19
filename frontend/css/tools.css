@@ -134,7 +134,10 @@
 .ds-row { display:flex; justify-content:space-between; gap:16px; padding:8px 10px; border-bottom:1px solid var(--line); font-size:12px; }
 .ds-row span:first-child { overflow-wrap:anywhere; }
 .ds-row span:last-child { flex-shrink:0; color:var(--sub); }
-.ds-execute { display:flex; justify-content:flex-end; gap:8px; margin:12px 0; }
+.ds-execute { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.ds-execute #ds-pause:not([hidden]) { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
+.ds-execute #ds-pause[hidden] { display:none!important; }
+.ds-execute #ds-pause:disabled { opacity:.65; cursor:wait; }
 .tools-tabs { flex-wrap:wrap; }
 /* SAP HANA 租户数据库 */
 .hana-base-dialog { width:min(860px,92vw); max-height:88vh; overflow:auto; }
