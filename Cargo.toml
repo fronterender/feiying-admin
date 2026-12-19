@@ -21,9 +21,9 @@ liman = []
 # 企业查询：本机无头浏览器读取公开查询结果
 qcc = []
 # PDF 批注：仿 WPS 的划词高亮 + 引线批注卡片（文件与批注存本地数据目录）
-pdf = ["dep:zip"]
+pdf = ["dep:zip", "dep:lopdf"]
 # MD 邮箱：账号密码登录（IMAP 收件）+ SMTP 发信
-mail = ["dep:calamine", "dep:zip"]
+mail = ["dep:calamine", "dep:zip", "dep:imap", "dep:lettre", "dep:mail-parser"]
 # 占位卡片（数据报表 / 权限管理 / 消息通知 / 接口调试）
 stubs = []
 # 把 frontend/ 编进二进制：产出单个可执行文件，Windows 上就是单个 exe。
@@ -51,11 +51,11 @@ rustls-native-certs = "0.8"
 mysql_async = "0.37.1"
 hdbconnect = "0.33"
 rust-embed = { version = "8", optional = true }
-lopdf = "0.48.0"
+lopdf = { version = "0.48.0", optional = true }
 native-tls = "0.2"
-imap = { version = "2.4", features = ["native-tls"] }
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "builder", "hostname"] }
-mail-parser = { version = "1.0.5", features = ["full_encoding"] }
+imap = { version = "2.4", features = ["native-tls"], optional = true }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "native-tls", "builder", "hostname"], optional = true }
+mail-parser = { version = "1.0.5", features = ["full_encoding"], optional = true }
 encoding_rs = "0.8"
 calamine = { version = "0.40", features = ["chrono"], optional = true }
 zip = { version = "9.1", default-features = false, optional = true }

@@ -16,6 +16,7 @@ pub mod logs;
 pub mod ky_tracking;
 #[cfg(feature = "mail")]
 pub mod mail;
+#[cfg(feature = "pdf")]
 pub mod pdf;
 pub mod registry;
 pub mod stub;

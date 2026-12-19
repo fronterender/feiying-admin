@@ -69,7 +69,7 @@ jobs:
       - name: 4. 校验模块并编译（release）
         shell: pwsh
         run: |
-          $allowed = @('all','light','liman','blessing','audit_app','file_view','ai_usage','logs','stubs','pdf','mail')
+          $allowed = @('all','light','liman','blessing','audit_app','file_view','ai_usage','logs','stubs','pdf','mail','qcc')
           $mods = $env:MODULE -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
           if (-not $mods) { throw "MODULE 是空的，填一个模块名，例如 light" }
 
@@ -89,8 +89,19 @@ jobs:
           Write-Host "构建模块：$($mods -join ', ')  产物标记：$tag  单文件：$single"
           Write-Host "features：$feat"
 
-          cargo build --release --no-default-features --features $feat
-          if ($LASTEXITCODE -ne 0) { throw "cargo build 失败（exit $LASTEXITCODE）" }
+          # Keep the complete rustc error, not just the final PowerShell exception.
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo build --release --no-default-features --features $feat 2>&1 | Tee-Object -FilePath cargo-build.log
+          $buildExit = $LASTEXITCODE
+          if ($buildExit -ne 0) { throw "cargo build 失败（exit $buildExit）。请查看 cargo-build.log 中首个 error，不要按 unused dependency 警告删除依赖。" }
+
+      - name: 保存完整编译日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cargo-build-log
+          path: cargo-build.log
+          if-no-files-found: ignore
 
       - name: 5. 组装发布目录
         shell: pwsh

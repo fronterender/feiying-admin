@@ -1,6 +1,7 @@
 // 隐藏 Windows 的黑框
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod port_startup;
 mod ai;
 mod api_log;
 mod push;
@@ -196,77 +197,20 @@ async fn main() {
     crate::modules::blessing::spawn_refresh_loop(state.http.clone());
     let app = http::router(state);
 
-    // 3. 拿端口：被占用时不擅自处理 —— 打印占用者信息，交给用户决定
-    //    （结束旧进程、换端口、还是自己动手）。
+    // Reserve the actual listener before opening the browser. Never close an owner at startup.
     let listener = loop {
-        let addr = format!("{host}:{actual_port}");
-        match tokio::net::TcpListener::bind(&addr).await {
-            Ok(l) => break l,
-            Err(e) => {
-                let probe = format!("http://127.0.0.1:{actual_port}/api/ping");
-                let mut same_app_pid: Option<u32> = None;
-                if let Ok(resp) = reqwest::Client::new()
-                    .get(&probe)
-                    .timeout(Duration::from_secs(3))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(v) = resp.json::<serde_json::Value>().await {
-                            if v["data"]["app"] == "platform" {
-                                same_app_pid = v["data"]["pid"].as_u64().map(|x| x as u32);
-                            }
-                        }
-                    }
-                }
-                let pid = same_app_pid.or_else(|| listener_pid(actual_port));
-                let exe = pid.and_then(process_exe);
-                let same_app =
-                    same_app_pid.is_some() || exe.as_deref().map(is_same_program).unwrap_or(false);
-
-                match ask_port_conflict(actual_port, pid, exe.clone(), same_app, &e.to_string()) {
-                    PortChoice::Kill => {
-                        let Some(pid) = pid else {
-                            println!("拿不到占用进程的 pid，没法结束它；改用端口启动。");
-                            if !move_port(&host, &mut actual_port).await {
-                                std::process::exit(1);
-                            }
-                            continue;
-                        };
-                        let kill_err = kill_pid(pid);
-                        if !kill_err.is_empty() {
-                            println!("结束失败：{kill_err}");
-                            println!("可以自己到任务管理器结束 pid {pid}，或改用端口启动。");
-                        }
-                        let mut freed = false;
-                        for _ in 0..40 {
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                            if tokio::net::TcpListener::bind(&addr).await.is_ok() {
-                                freed = true;
-                                break;
-                            }
-                        }
-                        if freed {
-                            continue;
-                        }
-                        println!("端口 {actual_port} 仍然被占着，改用端口启动。");
-                        if !move_port(&host, &mut actual_port).await {
-                            std::process::exit(1);
-                        }
-                    }
-                    PortChoice::MovePort => {
-                        if !move_port(&host, &mut actual_port).await {
-                            std::process::exit(1);
-                        }
-                    }
-                    PortChoice::Exit => {
-                        println!("已退出，没有启动服务。");
-                        std::process::exit(0);
-                    }
-                }
-            }
+        match tokio::net::TcpListener::bind(format!("{host}:{actual_port}")).await {
+            Ok(listener) => break listener,
+            Err(e) if e.kind()==std::io::ErrorKind::AddrInUse => {
+                actual_port=actual_port.checked_add(1).filter(|p|u32::from(*p)<=u32::from(port)+10)
+                    .unwrap_or_else(||{eprintln!("端口 {port} 及后续10个端口均被占用，未关闭任何应用");std::process::exit(1)});
+            },
+            Err(e) => {eprintln!("服务监听失败：{e}，未关闭任何应用");std::process::exit(1);}
         }
     };
+    let (switch_tx,mut switch_rx)=tokio::sync::mpsc::channel::<port_startup::Handoff>(1);
+    port_startup::initialize(host.clone(),port,actual_port,switch_tx);
+    if actual_port!=port {println!("端口 {port} 已被占用，已使用 {actual_port}；可在浏览器提示中选择切换，未关闭占用应用");}
 
     let local_url = format!("http://127.0.0.1:{actual_port}");
 
@@ -284,7 +228,7 @@ async fn main() {
     println!("🔌 测试 MCP: {local_url}/api/mcp/test/<id>（与主服务共用端口）");
     if host == "0.0.0.0" {
         println!(
-            "🌐 监听所有网卡，局域网访问: http://{}:{port}",
+            "🌐 监听所有网卡，局域网访问: http://{}:{actual_port}",
             crate::test_mcp::lan_ip()
         );
         println!("   同网段设备可访问管理端（含凭证页）；只允许本机时设 PLATFORM_HOST=127.0.0.1");
@@ -306,8 +250,24 @@ async fn main() {
 
     // 长连接由用户在「凭证管理」里手动点「连接」，启动不做自动恢复
 
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await.expect("服务启动失败");
+    let initial_app=app.clone();
+    let mut servers=tokio::task::JoinSet::new();
+    servers.spawn(async move{axum::serve(listener,initial_app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await});
+    loop {
+        tokio::select! {
+            Some((listener,ack))=switch_rx.recv()=>{
+                let next=app.clone();
+                // Same process/state, no reinitialization or loss of background tasks.
+                servers.spawn(async move{axum::serve(listener,next.into_make_service_with_connect_info::<std::net::SocketAddr>()).await});
+                let _=ack.send(());
+                println!("当前应用已监听8899；原备用端口暂保留，以免中断在途请求");
+            },
+            result=servers.join_next()=>{
+                match result {Some(Ok(Ok(())))=>{},Some(Ok(Err(e)))=>eprintln!("服务监听结束：{e}"),Some(Err(e))=>eprintln!("服务任务异常：{e}"),None=>break}
+                if servers.is_empty(){break;}
+            }
+        }
+    }
 }
 
 /// 谁在监听这个端口（macOS / Linux 都用 lsof，拿不到就返回 None）。
@@ -332,90 +292,6 @@ fn win_sys(sub: &str) -> String {
     format!("{root}\\System32\\{sub}")
 }
 
-/// 端口冲突时用户的三个选择。
-enum PortChoice {
-    Kill,
-    MovePort,
-    Exit,
-}
-
-/// 端口被占用时问用户怎么办。没有可交互的控制台就直接退出，绝不自作主张。
-fn ask_port_conflict(
-    port: u16,
-    pid: Option<u32>,
-    exe: Option<String>,
-    same_app: bool,
-    bind_err: &str,
-) -> PortChoice {
-    use std::io::IsTerminal;
-
-    println!();
-    println!("⚠️  端口 {port} 已被占用，没有自动处理，请你决定怎么走。");
-    println!();
-    match (&pid, &exe) {
-        (Some(p), Some(x)) => println!("   占用进程：{x}  (pid {p})"),
-        (Some(p), None) => println!("   占用进程：pid {p}"),
-        _ => println!("   占用进程：查不到（{bind_err}）"),
-    }
-    if same_app {
-        println!("   判断：是本程序之前启动、还没退出的实例");
-        println!("   常见原因：双击过两次，或上次的窗口关了但进程还在后台");
-    } else if pid.is_some() {
-        println!("   判断：不是本程序，结束它可能影响别的软件");
-    }
-    println!();
-    println!("   [1] 结束这个进程，接管 {port}（只结束进程，不删文件）");
-    println!("   [2] 不结束它，改用下一个空闲端口启动");
-    println!("   [3] 退出，我自己处理");
-    println!();
-    println!("   自己处理：任务管理器 → 详细信息 → 找 platform.exe → 结束任务");
-    println!();
-
-    if !std::io::stdin().is_terminal() {
-        println!("当前没有可交互的控制台，按「退出」处理。");
-        return PortChoice::Exit;
-    }
-
-    // 等待秒数可用 PLATFORM_CONFLICT_WAIT 调（测试时用得上），默认 30 秒
-    let wait: u64 = std::env::var("PLATFORM_CONFLICT_WAIT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
-    println!("{wait} 秒内不选就退出。请输入 1 / 2 / 3：");
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        let _ = tx.send(line);
-    });
-    match rx.recv_timeout(Duration::from_secs(wait)) {
-        Ok(line) => match line.trim() {
-            "1" => PortChoice::Kill,
-            "2" => PortChoice::MovePort,
-            _ => PortChoice::Exit,
-        },
-        Err(_) => {
-            println!("等太久了，退出。");
-            PortChoice::Exit
-        }
-    }
-}
-
-/// 往后找一个空闲端口（最多试 10 个），成功后更新 actual_port。
-async fn move_port(host: &str, actual_port: &mut u16) -> bool {
-    let start = *actual_port;
-    for p in (start + 1)..=(start + 10) {
-        if tokio::net::TcpListener::bind(format!("{host}:{p}")).await.is_ok() {
-            *actual_port = p;
-            println!("改用端口 {p}");
-            return true;
-        }
-    }
-    eprintln!("{start}–{} 都被占用，服务起不来", start + 10);
-    false
-}
-
 /// 谁在监听这个端口：Windows 用 netstat，macOS / Linux 用 lsof。
 fn listener_pid(port: u16) -> Option<u32> {
     #[cfg(target_os = "windows")]
@@ -427,6 +303,7 @@ fn listener_pid(port: u16) -> Option<u32> {
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let needle = format!(":{port}");
+        let mut pids=std::collections::HashSet::new();
         for line in text.lines() {
             let l = line.trim();
             if !l.to_ascii_uppercase().contains("LISTENING") {
@@ -441,10 +318,10 @@ fn listener_pid(port: u16) -> Option<u32> {
                 continue;
             }
             if let Ok(pid) = cols[cols.len() - 1].parse::<u32>() {
-                return Some(pid);
+                pids.insert(pid);
             }
         }
-        None
+        if pids.len()==1 {pids.into_iter().next()} else {None}
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -457,12 +334,9 @@ fn listener_pid(port: u16) -> Option<u32> {
             .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
             .output()
             .ok()?;
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()?
-            .trim()
-            .parse::<u32>()
-            .ok()
+        let pids: std::collections::HashSet<u32> = String::from_utf8_lossy(&out.stdout)
+            .lines().filter_map(|line|line.trim().parse::<u32>().ok()).collect();
+        if pids.len()==1 {pids.into_iter().next()} else {None}
     }
 }
 
@@ -520,41 +394,4 @@ fn process_exe(pid: u32) -> Option<String> {
     }
 }
 
-/// 结束进程：Windows 用 taskkill，其他平台 kill -9。返回空串表示成功，否则是失败原因。
-fn kill_pid(pid: u32) -> String {
-    #[cfg(target_os = "windows")]
-    let out = std::process::Command::new(resolve_cmd(&[
-        win_sys("taskkill.exe"),
-        "taskkill".to_string(),
-    ]))
-    .args(["/PID", &pid.to_string(), "/F"])
-    .output();
-    #[cfg(not(target_os = "windows"))]
-    let out = std::process::Command::new(resolve_cmd(&[
-        "/bin/kill".to_string(),
-        "/usr/bin/kill".to_string(),
-        "kill".to_string(),
-    ]))
-    .args(["-9", &pid.to_string()])
-    .output();
-
-    match out {
-        Ok(o) if o.status.success() => String::new(),
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if err.is_empty() { stdout } else { err }
-        }
-        Err(e) => format!("结束进程的命令无法执行：{e}"),
-    }
-}
-
-/// 旧实例是不是「同一个程序」：比文件名（Windows 上带 .exe，大小写也不敏感）。
-fn is_same_program(exe: &str) -> bool {
-    let name = std::path::Path::new(exe)
-        .file_name()
-        .and_then(|x| x.to_str())
-        .unwrap_or("");
-    name.eq_ignore_ascii_case("platform") || name.eq_ignore_ascii_case("platform.exe")
-}
 

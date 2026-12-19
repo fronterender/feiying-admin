@@ -7,6 +7,7 @@ setInterval(() => { fetch(API_BASE + "/api/ping").catch(() => {}); }, 2000);
 
 window.onload = async () => {
   if (await handleOAuthCallback()) return;
+  if(typeof platformPortPrompt==='function')void platformPortPrompt();
   await loadModules();
   // 凭证加密存在后端 data/ 目录：启动先同步一次，顺便把老 localStorage 数据迁过去
   try { if (await credSync()) await credMigrateLocal(); } catch (e) { /* 服务未起时忽略 */ }

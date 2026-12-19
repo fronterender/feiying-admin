@@ -17,6 +17,8 @@ use crate::state::AppState;
 
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
+        .route("/api/startup/status", get(crate::port_startup::status))
+        .route("/api/startup/takeover", post(crate::port_startup::takeover))
         .route("/api/ping", get(health::ping))
         .route("/api/modules", get(module::list))
         .route("/api/modules/:key/enable", post(module::enable))
