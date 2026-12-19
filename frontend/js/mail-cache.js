@@ -1,7 +1,7 @@
 /* =========================================================
    MD 邮箱本地邮件缓存
-   - 建立连接不缓存；仅数据收集执行时扫描所选文件夹并缓存成功解析的KEY/value
-   - 数据收集按KEY查询本地解析缓存，未命中时按需并发解析邮件表格并回写缓存
+   - 后台只扫描数据收集指定目录；定时/收信更新目录结果，执行仅读取结果
+   - 邮件KEY/value逻辑不变，命中后复用成功解析（含不符合条件）结果
    ========================================================= */
 (function (scope) {
   'use strict';
@@ -460,7 +460,7 @@
     const allFolders = runtime()?.folders || [];
     const scopeNodes = options.scopeNodes||folderScope(allFolders, roots);
     if(!scopeNodes.length)throw Error('所选目录不在当前邮件列表中，请刷新目录后重试');
-    const { keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress,batchSessions);
+    const { keyMap } = options.keyMap?{keyMap:options.keyMap}:await supplementKeyList(account, db, scopeNodes, onProgress,batchSessions);
     emitLog(account, '开始并发扫描所选文件夹 · ' + roots.join('、') + ' · 共 ' + scopeNodes.length + ' 个目录 · 并发 ' + MAIL_COLLECT_CONCURRENCY, { kind: 'scan', roots });
     const issues = [];
     const scopeStates = scopeNodes.map(node => {
@@ -598,7 +598,7 @@
     const merged=mlMergeCollections(reports.filter(Boolean).map(data=>({folder:'',data})));merged.scope=reports.flatMap(r=>r?.scope||[]);merged.issues=reports.flatMap(r=>r?.issues||[]);merged.issue_count=merged.issues.length;merged.attachments=reports.flatMap(r=>r?.attachments||[]);merged.body_tables=reports.flatMap(r=>r?.body_tables||[]);merged.mail_results=reports.flatMap(r=>r?.mail_results||[]);
     for(const key of ['matching_mail','excel_files','parsed_files','attachment_count','cache_hits','cache_misses'])merged[key]=reports.reduce((n,r)=>n+(Number(r?.[key])||0),0);return merged;
   }
-  async function collectLingyun(account, roots, onProgress = () => {}, rawRange = null) {
+  async function collectLingyun(account, roots, onProgress = () => {}, rawRange = null, options={}) {
     if (typeof MLLingyun === 'undefined') throw Error('凌云商务规则未加载，请刷新页面');
     const accountChanged = () => { const m = runtime(); return !!(m && m.active && m.active !== account); };
     if (accountChanged()) throw Error('邮箱账号已切换');
@@ -606,8 +606,8 @@
     const rootList = Array.isArray(roots) ? roots : [roots];
     const db = await diagnostic(account,'打开本地解析缓存',{kind:'cache-open'},()=>withTimeout(()=>openDb(),15000,'打开本地解析缓存'));
     const allFolders = runtime()?.folders || [];
-    const scopeNodes = folderScope(allFolders, rootList);
-    const { keyMap } = await supplementKeyList(account, db, scopeNodes, onProgress);
+    const scopeNodes = options.scopeNodes||folderScope(allFolders, rootList);
+    const { keyMap } = options.keyMap?{keyMap:options.keyMap}:await supplementKeyList(account, db, scopeNodes, onProgress);
     const issues = [];
     const scopeStates = scopeNodes.map(node => {
       const state = { folder: node.name, selectable: node.selectable !== false, count: 0, bad: false, status: '', missing: false, items: [] };
@@ -834,7 +834,7 @@
   scope.MLMailCache = {
     DB, VERSION, buildFolderTree, folderScope, normalizeSentAt, mailFingerprint,
     syncInBackground, ensureSynced, syncNow: syncInBackground, scopesFor,
-    collectSubtree, collectShipping,shippingKey,collectLingyun, clearProject,deleteAccount, readMeta,
+    collectSubtree, collectShipping,shippingKey,collectLingyun, clearProject,deleteAccount, readMeta, batchRequest, fetchAllMails,keyMailEntry,
     syncKeyListInBackground, mailKeyOf, validParsedBundle,
     getKeyList: async account => await dbGet(await openDb(), STORE_KEYLISTS, accountKey(account)),
     getParsedMail: async (account, key) => await dbGet(await openDb(), STORE_PARSED, parsedKey(account, key)),

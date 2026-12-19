@@ -51,15 +51,12 @@ async function mlAutoPipeline(account,keys,stored){
     const roots={};for(const project of ['shipping_sn','logistics']){roots[project]=mlReadCollectFolderPreference(account,project);if(!roots[project]?.length)throw Error('请先设置并保存'+(project==='shipping_sn'?'发货&SN表汇总':'跨越物流截图')+'的文件夹');if(roots[project].some(root=>!mlIsFolderVisible(root)))throw Error('已保存的归集文件夹当前不在显示列表，请恢复显示，不自动替换');mlCollectScopes(roots[project]);}
     // All stages freeze the same roots and no time filter; no hidden UI dependency.
     progress('1/3 正在执行发货&SN表汇总');
-    let shipping=await mlCollectProjects(account,{shipping_sn:roots.shipping_sn,lingyun:[],logistics:[],ranges:{}},progress);check();mlAutoCompleteReport('shipping_sn',shipping);
+    let shipping=await mlFolderCacheExecute(account,'shipping_sn',roots.shipping_sn,null);check();mlAutoCompleteReport('shipping_sn',shipping);
     const lookup=await mlCollectCacheGet(mlShippingLookupKey(account));check();
-    shipping=mlNormalizeShippingOrderDates(mlNormalizeSnShipDates(mlEnrichSnWithShippingPo(mlEnrichShippingWithLookup(shipping,lookup).report).report));
+    progress('已读取发货&SN后台缓存');
     progress('2/3 正在执行跨越物流截图');
-    const logistics=await mlCollectProjects(account,{shipping_sn:[],lingyun:[],logistics:roots.logistics,ranges:{}},progress);check();mlAutoCompleteReport('logistics',logistics);
-    const ky=await mlEnrichShippingWithKy(shipping,logistics.logistics,progress);check();
-    const pickup=mlEnrichShippingPickup(ky.report,logistics.logistics,logistics.sources||[]);
-    if(ky.stats.error||ky.stats.conflict||pickup.stats.conflict||shipping.shipping_lookup_stats?.conflict)throw Error('物流查询或关联存在错误/冲突，未自动同步，请查看日志');
-    shipping=pickup.report;
+    const logistics=await mlFolderCacheExecute(account,'logistics',roots.logistics,null);check();mlAutoCompleteReport('logistics',logistics);
+    if(shipping.shipping_ky_error||shipping.shipping_lookup_stats?.conflict||shipping.shipping_pickup_stats?.conflict||shipping.shipping_ky_stats?.conflict)throw Error('后台物流查询或关联存在错误/冲突，未自动同步');
     await mlCollectCachePut(mlCollectCacheKey(account,'shipping_sn'),{roots:mlCollectCacheRoots(roots.shipping_sn),range:{from:'',to:''},savedAt:Date.now(),data:shipping});check();
     await mlCollectCachePut(mlCollectCacheKey(account,'logistics'),{roots:mlCollectCacheRoots(roots.logistics),range:{from:'',to:''},savedAt:Date.now(),data:logistics});check();
     task={keys,shipping,snapshot:shipping.shipping.rows.length?mlShippingAppendSnapshot(shipping,false):null,sync:null};await save();
