@@ -768,6 +768,23 @@ fn saved_current_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str,q:&SaveRe
     std::fs::rename(temp,dir.join("index.json")).map_err(|_|"索引提交未确认")?;
     Ok(json!({"saved":true,"current":q.base_version,"requestId":q.request_id,"version":list[index].versions.iter().find(|v|v.v==q.base_version),"saveMode":"current"}))
 }
+/// Establish the dedicated AI review v2 once; reopening never creates v3.
+fn ensure_ai_version_in(dir:&std::path::Path,list:&mut Vec<PdfDoc>,id:&str)->Result<Value,String>{
+    let d=list.iter().find(|d|d.id==id).ok_or("文档不存在")?;
+    if d.pending.is_some()||!matches!(kind_of(d),"pdf"|"docx"){return Err("当前文档未就绪，未建立AI批注版本".into());}
+    if d.current>=2{let v=d.versions.iter().find(|v|v.v==d.current).ok_or("当前版本不存在")?;return Ok(json!({"saved":true,"created":false,"current":d.current,"version":v}));}
+    if d.current!=1{return Err("请先完成原文件上传".into());}
+    let side=dir.join(format!("{id}.annots.json"));
+    let value:Value=match std::fs::read(&side){Ok(b)=>serde_json::from_slice(&b).map_err(|_|"原版本批注读取失败")?,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>json!({}),Err(_)=>return Err("原版本批注不可读".into())};
+    let q=SaveRevision{base_version:1,request_id:"auto-ai-v2-initial".into(),annots:value.get("annots").cloned().unwrap_or(json!([])),file_drop:serde_json::from_value(value.get("fileDrop").cloned().unwrap_or(json!([]))).map_err(|_|"原版本删除标记无效")?,operator:"AI 助手".into(),role:"AI 批注版".into(),docx_edits:value.get("docxEdits").cloned().unwrap_or(Value::Null),docx_ins:value.get("docxIns").cloned().unwrap_or(Value::Null)};
+    let mut out=saved_revision_in(dir,list,id,&q)?;out["created"]=json!(true);Ok(out)
+}
+pub async fn ensure_ai_version(Path(id):Path<String>)->Json<ApiResponse<Value>>{
+    if !id_ok(&id){return ApiResponse::fail("文档标识无效")}
+    let _guard=UPLOAD_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut list:Vec<PdfDoc>=match std::fs::read(index_path()).ok().and_then(|b|serde_json::from_slice(&b).ok()){Some(l)=>l,None=>return ApiResponse::fail("文档索引不可读，未建立版本")};
+    match ensure_ai_version_in(&data_dir(),&mut list,&id){Ok(v)=>ApiResponse::ok(v),Err(e)=>ApiResponse::fail(e)}
+}
 pub async fn save_current(Path(id):Path<String>,body:Bytes)->Json<ApiResponse<Value>>{
     if body.len()>MAX_ANNOT_BYTES{return ApiResponse::fail("保存数据过大");}
     let q:SaveRevision=match serde_json::from_slice(&body){Ok(q)=>q,Err(_)=>return ApiResponse::fail("保存参数无效")};

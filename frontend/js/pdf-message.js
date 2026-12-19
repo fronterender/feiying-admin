@@ -12,7 +12,7 @@
       if(aiBatches.size>=100)throw error('BATCH_LIMIT','本页批次过多，请核对后重新打开');
       job={batchId,key,id:receipt.id,seq:receipt.seq,doc:receipt.doc,base:receipt.version,externalVersionId:receipt.externalVersionId,requestId:'aib-'+pdAiStableToken(key),operator:parsed.annotations[0]?.author,added:0,pending:0,errors:new Map(),explicit:!!parsed.batchId,closed:false,result:null,timer:null,waiting:[],source:event.source,origin:event.origin};aiBatches.set(key,job);
     }
-    if(job.source!==event.source||job.base!==receipt.version||job.externalVersionId!==receipt.externalVersionId||(job.id&&receipt.id&&job.id!==receipt.id))throw error('BATCH_CONFLICT','此批次已绑定另一文档或版本');
+    if(job.source!==event.source||(job.base!==receipt.version&&!(receipt.version===1&&job.base===2))||job.externalVersionId!==receipt.externalVersionId||(job.id&&receipt.id&&job.id!==receipt.id))throw error('BATCH_CONFLICT','此批次已绑定另一文档或版本');
     if(job.closed)throw error('BATCH_CLOSED','此批次已结束，新增批注请使用新的batchId');
     return job;
   }
@@ -26,7 +26,7 @@
     if(job.errors.size){const result={success:false,error:{code:'BATCH_INCOMPLETE',message:'部分AI批注未处理成功；已添加项保留，未保存或创建版本，请重试失败的原消息'},data:{batchId:job.batchId,saved:false,localSaved:false,added:job.added}};finishAiBatch(job,result);notifyAiBatch(job,result);return Promise.resolve(result);}
     job.closed=true;
     const same=PDFV.openSeq===job.seq&&PDFV.cur?.id===job.id&&(PDFV.ver||1)===job.base&&PDFV.externalVersionId===job.externalVersionId;
-    const result=same?{success:true,data:{batchId:job.batchId,applied:true,added:job.added,saved:false,localSaved:false,parentSaved:false,savePending:false,versionCreated:false,currentVersion:job.base,version:job.base,documentType:PDFV.kind||'pdf'}}:{success:false,error:{code:'DOCUMENT_CHANGED',message:'批次期间文档或版本已切换，未保存或创建版本'},data:{saved:false,versionCreated:false}};
+    const result=same?{success:true,data:{batchId:job.batchId,applied:true,added:job.added,saved:!!job.localSaved,localSaved:!!job.localSaved,parentSaved:!!job.parentSaved,savePending:false,versionCreated:false,currentVersion:job.base,version:job.base,documentType:PDFV.kind||'pdf'}}:{success:false,error:{code:'DOCUMENT_CHANGED',message:'批次期间文档或版本已切换，未保存或创建版本'},data:{saved:false,versionCreated:false}};
     finishAiBatch(job,result);notifyAiBatch(job,result);return Promise.resolve(result);
   }
   function scheduleAiBatch(job){if(job.pending||job.closed)return;if(job.explicit&&!job.ended)return;clearTimeout(job.timer);job.timer=setTimeout(()=>flushAiBatch(job),job.explicit?0:1200);}
@@ -119,7 +119,7 @@
     return event.origin===location.origin||origins.includes(event.origin);
   }
   function ready(){return !!(document.querySelector('.pd-root')&&PDFV.cur?.id&&(PDFV.kind==='docx'?PDFV.docxModel:PDFV.doc)&&!PDFV.annotsLoadError&&!PDFV.rendering&&!PDFV.remoteLoading&&!PDFV.unsaved&&!PDFV.readonly&&!PDFV.cmp&&!PDFV.revisionBusy);}
-  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.kind==='docx'?(PDFV.docxModel?1:0):PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,documentType:PDFV.kind||'pdf',annotationCount:PDFV.kind==='docx'?(PDFV.docxComments||[]).length:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{currentUserQuery:true,manualAnnotationRequiresParentUser:true,addAiAnnotations:true,wordAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:false,aiBatchSave:false,aiAnnotationsApplyOnly:true,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
+  function status(){return {ready:ready(),docId:PDFV.cur?.id||null,documentVersion:PDFV.ver||null,pages:PDFV.kind==='docx'?(PDFV.docxModel?1:0):PDFV.doc?.numPages||0,readonly:!!PDFV.readonly,rendering:!!PDFV.rendering,documentType:PDFV.kind||'pdf',annotationCount:PDFV.kind==='docx'?(PDFV.docxComments||[]).length:PDFV.annots.filter(a=>!a.draft).length,coordinateSystem:'normalized',coordinateOrigin:'top-left',capabilities:{currentUserQuery:true,manualAnnotationRequiresParentUser:true,addAiAnnotations:true,wordAnnotations:true,annotationTime:true,annotationRole:true,autoSaveLocalVersion:false,aiBatchSave:false,aiAnnotationsApplyOnly:false,aiSameVersionAutoSave:true,aiInitialVersion:2,aiBatchIdleMs:1200,completeAiAnnotations:true}};}
   function validated(data){
     if(!data||typeof data!=='object'||Array.isArray(data))throw error('INVALID_MESSAGE','消息必须为对象');
     if(data.version!==protocolVersion)throw error('UNSUPPORTED_VERSION','消息协议版本必须为1');
@@ -222,6 +222,7 @@
       const cleanMeta=(raw,name,max)=>{if(raw===undefined||raw===null)return '';if(typeof raw!=='string')throw error('INVALID_VERSION_META',name+'必须为字符串');const v=raw.trim();if(v.length>max||/[\x00-\x1f\x7f]/.test(v))throw error('INVALID_VERSION_META',name+'长度不超过'+max+'字符且不能包含控制字符');return v;};
       const createdAt=cleanTime(rawTime),operator=cleanMeta(rawOperator,'人员信息',80),role=cleanMeta(rawRole,'角色信息',40);
       const version={id,label:it.label.trim()};
+      if(Number.isSafeInteger(it.versionNumber)&&it.versionNumber>=1)version.versionNumber=it.versionNumber;
       if(createdAt)version.createdAt=createdAt;
       if(operator)version.operator=operator;
       if(role)version.role=role;
@@ -308,8 +309,8 @@
       if(event.source!==window.parent||window.parent===window||data.version!==protocolVersion||!/^[A-Za-z0-9_-]{1,96}$/.test(data.requestId||''))return;
       if(savePacket&&savePacket.origin!==event.origin)return;
       parentOrigin=event.origin;
-      event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'registerParent',success:true,data:{registered:true,savePdf:true,saveModes:['current','newVersion'],documentSaved:true,currentUserQuery:true,currentUserQueryTimeoutMs:10000,aiAnnotationsApplyOnly:true}},event.origin);
-      if(typeof pdRefreshParentUser==='function')void pdRefreshParentUser();return;
+      event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:'registerParent',success:true,data:{registered:true,savePdf:true,saveModes:['current','newVersion'],documentSaved:true,currentUserQuery:true,currentUserQueryTimeoutMs:10000,aiAnnotationsApplyOnly:false,aiSameVersionAutoSave:true}},event.origin);
+      if(typeof pdRefreshParentUser==='function')void pdRefreshParentUser();if(typeof pdSyncAiInitialParent==='function')void pdSyncAiInitialParent().catch(e=>pdToast(e.message));return;
     }
     if(data.type==='completeAiAnnotations'){
       const reply=result=>{try{event.source.postMessage({channel,version:protocolVersion,type:'result',requestId:data.requestId,action:data.type,...result},event.origin);}catch{}};
@@ -339,19 +340,26 @@
       const execute=async()=>{
         try{
           await waitPdfReady();
+          if(typeof pdEnsureAiVersion==='function')await pdEnsureAiVersion();
           const docId=PDFV.cur?.id,version=PDFV.ver||1;
-          if(!receipt.hadDocument||PDFV.openSeq!==receipt.seq||(receipt.id&&receipt.id!==docId)||(receipt.doc&&receipt.doc!==PDFV.doc)||version!==receipt.version||PDFV.externalVersionId!==receipt.externalVersionId)throw error('DOCUMENT_CHANGED','AI消息接收后文档或版本已切换，请重新核对当前文档');
+          const autoUpgrade=receipt.version===1&&version===2;
+          if(!receipt.hadDocument||PDFV.openSeq!==receipt.seq||(receipt.id&&receipt.id!==docId)||(receipt.doc&&receipt.doc!==PDFV.doc)||(!autoUpgrade&&version!==receipt.version)||PDFV.externalVersionId!==receipt.externalVersionId)throw error('DOCUMENT_CHANGED','AI消息接收后文档或版本已切换，请重新核对当前文档');
           if((parsed.docId!==undefined&&parsed.docId!==docId)||(parsed.documentVersion!==undefined&&parsed.documentVersion!==version))throw error('DOCUMENT_MISMATCH','指定ID/版本不是当前打开的文档');
           if(typeof pdApplyAiAnnotationsAndSave!=='function')throw error('NOT_READY','PDF批注接收功能尚未加载');
-          if(!job.id)job.id=docId;if(!job.doc)job.doc=PDFV.doc;
+          if(!job.id)job.id=docId;if(!job.doc)job.doc=PDFV.doc;job.base=version;
           const result=await pdApplyAiAnnotationsAndSave(annotations,{requestId:data.requestId});
-          return {success:true,data:result};
+          const saved=typeof pdPersistAiCurrent==='function'?await pdPersistAiCurrent('ai-'+pdAiStableToken(data.requestId)):null;
+          return {success:true,data:{...result,...(saved||{}),applied:true,snapshot:typeof pdRevisionPayload==='function'?pdRevisionPayload('ai-parent-'+pdAiStableToken(data.requestId)):null}};
         }catch(e){return {success:false,error:{code:e.code||'INTERNAL_ERROR',message:e.message||'AI批注自动保存失败'}};}
       };
       const promise=serial.then(execute,execute);serial=promise.then(()=>{},()=>{});
       const entry={source:event.source,fingerprint,promise,batch:job};entries.set(key,entry);
-      promise.then(result=>{
-        job.pending--;if(result.success){job.added+=result.data.added;result.data={...result.data,batchId:job.batchId,savePending:false,versionCreated:false,applied:true};}else job.errors.set(data.requestId,result.error);
+      promise.then(async result=>{
+        if(result.success&&result.data.localSaved&&window.PDFMessageBridge.canSave()){
+          try{if(typeof pdSyncAiInitialParent==='function')await pdSyncAiInitialParent();await saveToParent(result.data.snapshot,{saveMode:'current',previousVersion:result.data.currentVersion,currentVersion:result.data.currentVersion,externalVersionId:PDFV.externalVersionId||null,operator:parsed.annotations[0]?.author||'AI 助手',savedAt:new Date().toISOString(),reason:'aiAnnotation'});result.data.parentSaved=true;}catch(e){result.data.parentSaved=false;result.data.parentError={code:e.code||'PARENT_SAVE_UNKNOWN',message:e.message};}
+        }
+        delete result.data?.snapshot;
+        job.pending--;if(result.success){job.added+=result.data.added;job.localSaved=!!result.data.localSaved;job.parentSaved=!!result.data.parentSaved;result.data={...result.data,batchId:job.batchId,savePending:false,versionCreated:false,applied:true};}else job.errors.set(data.requestId,result.error);
         if(!result.success&&['SAVE_UNKNOWN','SAVE_FAILED','NOT_READY','READONLY','PENDING_VERSION','DRAFT_PENDING','DOCUMENT_CHANGED'].includes(result.error?.code)&&entries.get(key)===entry)entries.delete(key);
         if(job.explicit||!result.success)reply(result);else waitAiBatch(job).then(final=>reply(final.success?{success:true,data:{...result.data,...final.data}}:final));scheduleAiBatch(job);
       });

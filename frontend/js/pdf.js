@@ -498,6 +498,7 @@ async function pdOpenDoc(id, name, fresh, viewVer) {
       await pdLoadAnnots(id);if(seq!==PDFV.openSeq)return;
       await pdRenderAll();
     }
+    if(!PDFV.readonly&&!PDFV.pending&&!PDFV.unsaved&&typeof pdEnsureAiVersion==='function'){try{await pdEnsureAiVersion();if(typeof pdSyncAiInitialParent==='function')void pdSyncAiInitialParent().catch(e=>pdToast('本机AI版本已保存，父容器保存未确认：'+e.message));}catch(e){pdToast('AI版本准备未完成：'+e.message);}}
     if (fresh) pdToast("已打开：" + name);
   } catch (e) {
     pdToast("打开失败：" + (e && e.message ? e.message : e));
@@ -1318,7 +1319,7 @@ function pdExternalSelected() {
 function pdSetExternalVersions(versions, currentId) {
   const list = Array.isArray(versions) ? versions.map((it) => {
     const v = {id: it.id, label: it.label};
-    for (const k of ['createdAt', 'operator', 'role']) if (it[k]) v[k] = it[k];
+    for (const k of ['createdAt', 'operator', 'role','versionNumber']) if (it[k]) v[k] = it[k];
     return v;
   }) : [];
   if (!list.length) {
@@ -1335,7 +1336,8 @@ function pdSetExternalVersions(versions, currentId) {
   pdVerMenuClose(); pdVerBadge();
   return {count: list.length, currentId: chosen.id};
 }
-function pdSelectExternalVersion(index) {
+async function pdSelectExternalVersion(index) {
+  if(typeof pdAiBeforeSwitch==='function'&&!await pdAiBeforeSwitch())return;
   const item = pdExternalVersions()[index];
   if (!item) return;
   pdVerMenuClose();
@@ -1407,6 +1409,7 @@ function pdVerMenuClose() {
 }
 
 async function pdViewVer(n) {
+  if(typeof pdAiBeforeSwitch==='function'&&!await pdAiBeforeSwitch())return;
   pdVerMenuClose();
   if (!PDFV.cur) return;
   const meta = (PDFV.files || []).find((f) => f.id === PDFV.cur.id);
@@ -2828,6 +2831,7 @@ async function pdCommitAiAnnotationBatch(job){
 }
 async function pdSaveCurrentVersion(){return pdSaveVersionAction('current');}
 async function pdSaveVersionAction(saveMode){
+  if(PDFV.aiStorageBusy){pdToast('正在保存AI批注，请等待后再手动保存');return;}
   if(PDFV.manualUserBusy){pdToast('正在查询评注人员，请等待评注提交完成后保存');return;}
   if(!['current','newVersion'].includes(saveMode)||PDFV.revisionBusy)return;
   if(saveMode==='newVersion'&&PDFV.pending&&PDFV.cur){
