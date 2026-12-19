@@ -43,7 +43,7 @@ async function mlFolderCacheTick(account,eventsOnly){
       const scheduleKey=JSON.stringify(['mail-folder-cache-schedule-v1',account]),schedule=await mlCollectCacheGet(scheduleKey),due=!schedule?.lastExecutedAt||Date.now()-schedule.lastExecutedAt>=ML_FOLDER_CACHE_INTERVAL;
       const roots=[...new Set(['shipping_sn','lingyun','logistics'].flatMap(p=>mlReadCollectFolderPreference(account,p)||[]))];
       const nodes=due&&roots.length?mlCollectScopes(roots):[];
-      if(due)await mlCollectCachePut(scheduleKey,{lastExecutedAt:Date.now(),folders:nodes.map(n=>n.name)});
+      if(due){const index=await mlCollectCacheGet(mlFolderCacheIndexKey(account))||{};for(const node of nodes)if(!index[node.name])index[node.name]={id:crypto.randomUUID(),name:node.name,delimiter:node.delimiter||'',selectable:node.selectable!==false,parent:node.parent||''};await mlCollectCachePut(mlFolderCacheIndexKey(account),index);await mlCollectCachePut(scheduleKey,{lastExecutedAt:Date.now(),folders:nodes.map(n=>n.name)});}
       for(const node of nodes){mlFolderCacheCheck(account);if(node.selectable===false)continue;
         try{if(await mlFolderCacheUpdate(account,node,false))updatedFolders.add(node.name);}catch(e){mlFolderCacheLog(account,node.name+' · 更新失败：'+e.message,'error');}
       }
@@ -109,8 +109,13 @@ function mlFolderCacheMerge(parts,project){
 }
 async function mlFolderCacheRead(account,project,roots,range){
   if(account!==ML.active||ML.demo)throw Error('账号已切换，未读取其他账号缓存');
-  const nodes=mlCollectScopes(roots).filter(n=>n.selectable!==false),index=await mlCollectCacheGet(mlFolderCacheIndexKey(account))||{},parts=[];
-  for(const node of nodes){const entry=index[node.name],cached=entry?await mlCollectCacheGet(mlFolderCacheRecordKey(account,entry.id)):null;
+  if(!['shipping_sn','lingyun','logistics'].includes(project)||!Array.isArray(roots)||!roots.length)throw Error('请选择项目和文件夹');
+  const index=await mlCollectCacheGet(mlFolderCacheIndexKey(account))||{},selected=new Map(),parts=[];
+  // Resolve cached folder IDs and children from the committed index, not IMAP.
+  for(const root of roots){const entry=index[root];if(!entry)throw Error('文件夹缓存未就绪：'+mlFolderLabel(root)+'；执行不会扫描邮件');
+    for(const node of Object.values(index))if(node.name===root||(entry.delimiter&&node.name.startsWith(root+entry.delimiter)))selected.set(node.name,node);
+  }
+  for(const node of selected.values()){if(node.selectable===false)continue;const cached=await mlCollectCacheGet(mlFolderCacheRecordKey(account,node.id));
     if(!cached?.complete||cached.error||(project==='shipping_sn'&&(cached.results?.shipping_sn?.shipping_ky_error))||!mlCollectCacheValid(project,cached.results?.[project]))throw Error('文件夹缓存未就绪：'+mlFolderLabel(node.name)+(cached?.error?' · '+cached.error:'')+'；请开启缓存并等待后台更新，执行不会扫描邮件');
     parts.push(cached.results[project]);
   }
