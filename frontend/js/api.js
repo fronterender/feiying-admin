@@ -2,9 +2,22 @@
    接口层：本地服务 REST 封装 + 模块目录
    ========================================================= */
 
+/** 统一解析响应：空 body / 非 JSON 都给出可读错误，避免直接暴露 Response.json 异常。 */
+async function readJson(res) {
+  const text = await res.text();
+  if (!text.trim()) {
+    throw Error(`服务返回空响应（HTTP ${res.status}），该接口可能尚未部署到当前后端，请重启或更新服务后重试`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw Error(`服务返回无法解析的内容（HTTP ${res.status}），请确认当前后端为新版本`);
+  }
+}
+
 async function apiGet(url, options) {
   const res = await fetch(API_BASE + url, options);
-  return res.json();
+  return readJson(res);
 }
 
 async function apiPost(url, body, options) {
@@ -19,7 +32,7 @@ async function apiPost(url, body, options) {
       body: JSON.stringify(body || {}),
       ...(ctrl ? { signal: ctrl.signal } : {}),
     });
-    return await res.json();
+    return await readJson(res);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -32,7 +45,7 @@ async function apiSend(method, url, body) {
     headers: { "Content-Type": "application/json" },
     ...(body !== undefined ? { body: JSON.stringify(body || {}) } : {}),
   });
-  return res.json();
+  return readJson(res);
 }
 
 /** 拉取模块目录（元数据 + 开通状态），并刷新侧边栏。 */

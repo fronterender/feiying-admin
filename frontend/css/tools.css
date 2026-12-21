@@ -139,6 +139,21 @@
 .ds-execute #ds-pause[hidden] { display:none!important; }
 .ds-execute #ds-pause:disabled { opacity:.65; cursor:wait; }
 .tools-tabs { flex-wrap:wrap; }
+/* 本地文件夹多选树弹窗 */
+.ds-picker { display:flex; flex-direction:column; gap:12px; }
+.ds-picker-tip { font-size:12px; color:var(--sub); line-height:1.7; }
+.ds-picker-quota { margin-top:4px; font-size:12px; font-weight:600; color:var(--text); }
+.ds-tree { max-height:320px; overflow-y:auto; border:1px solid var(--line); border-radius:10px; padding:6px 0; }
+.ds-tree-group { padding:2px 0; }
+.ds-tree-root { font-size:12px; font-weight:600; color:var(--text); padding:6px 10px 2px; }
+.ds-tree-node { display:flex; align-items:center; gap:6px; border-radius:6px; padding-top:3px; padding-bottom:3px; }
+.ds-tree-node:hover { background:#f2f5fa; }
+.ds-tree-arrow { width:16px; flex:none; text-align:center; font-size:11px; color:var(--sub); cursor:pointer; }
+.ds-tree-arrow-empty { cursor:default; }
+.ds-tree-label { display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--text); cursor:pointer; }
+.ds-tree-label input { width:14px; height:14px; accent-color:var(--primary); }
+.ds-picker-acts { display:flex; align-items:center; gap:8px; justify-content:flex-end; }
+.ds-picker-spacer { flex:1; }
 /* SAP HANA 租户数据库 */
 .hana-base-dialog { width:min(860px,92vw); max-height:88vh; overflow:auto; }
 .hb-tabs { display:flex; gap:16px; border-bottom:1px solid var(--line); margin:12px 0 16px; }

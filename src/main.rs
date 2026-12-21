@@ -148,8 +148,7 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8899);
-    // 实际监听端口：默认 8899，被占用时可能自动往后挪
-    let mut actual_port = port;
+    // 始终绑定 8899（PLATFORM_PORT 可覆盖），不做端口后挪；旧实例关闭后独占该端口
 
     // 1. 空闲退出：默认关闭，仅当显式设置 PLATFORM_IDLE_EXIT_SECS 时才启用。
     //    刷新页面、切标签页都会短暂中断心跳，按“页面断开就退出”会把服务杀掉，
@@ -197,22 +196,29 @@ async fn main() {
     crate::modules::blessing::spawn_refresh_loop(state.http.clone());
     let app = http::router(state);
 
-    // Reserve the actual listener before opening the browser. Never close an owner at startup.
+    // 绑定监听：始终绑定首选端口（默认 8899）。被占用时先心跳核对是否本应用旧实例，
+    // 是则调其 /api/shutdown 优雅退出、轮询等待释放，再重试绑定；不是本应用或退出未果
+    // 一律不杀陌生进程、不后挪端口，直接退出由用户释放端口后重启。
     let listener = loop {
-        match tokio::net::TcpListener::bind(format!("{host}:{actual_port}")).await {
+        match tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
             Ok(listener) => break listener,
             Err(e) if e.kind()==std::io::ErrorKind::AddrInUse => {
-                actual_port=actual_port.checked_add(1).filter(|p|u32::from(*p)<=u32::from(port)+10)
-                    .unwrap_or_else(||{eprintln!("端口 {port} 及后续10个端口均被占用，未关闭任何应用");std::process::exit(1)});
+                println!("端口 {port} 被占用，正在关闭本应用旧实例…");
+                match port_startup::release_if_own_previous(port).await {
+                    Ok(())=>{ continue; }
+                    Err(reason)=>{
+                        eprintln!("{reason}；未启用备用端口，请释放端口 {port} 后重新启动。");
+                        std::process::exit(1);
+                    }
+                }
             },
             Err(e) => {eprintln!("服务监听失败：{e}，未关闭任何应用");std::process::exit(1);}
         }
     };
     let (switch_tx,mut switch_rx)=tokio::sync::mpsc::channel::<port_startup::Handoff>(1);
-    port_startup::initialize(host.clone(),port,actual_port,switch_tx);
-    if actual_port!=port {println!("端口 {port} 已被占用，已使用 {actual_port}；可在浏览器提示中选择切换，未关闭占用应用");}
+    port_startup::initialize(host.clone(),port,port,switch_tx);
 
-    let local_url = format!("http://127.0.0.1:{actual_port}");
+    let local_url = format!("http://127.0.0.1:{port}");
 
     // 4. 延迟打开默认浏览器（用真实端口）
     let open_url = local_url.clone();
@@ -228,7 +234,7 @@ async fn main() {
     println!("🔌 测试 MCP: {local_url}/api/mcp/test/<id>（与主服务共用端口）");
     if host == "0.0.0.0" {
         println!(
-            "🌐 监听所有网卡，局域网访问: http://{}:{actual_port}",
+            "🌐 监听所有网卡，局域网访问: http://{}:{port}",
             crate::test_mcp::lan_ip()
         );
         println!("   同网段设备可访问管理端（含凭证页）；只允许本机时设 PLATFORM_HOST=127.0.0.1");
