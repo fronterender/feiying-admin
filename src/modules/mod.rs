@@ -2,22 +2,28 @@
 pub mod ai_usage;
 pub mod audit_app;
 pub mod blessing;
-pub mod file_view;
-pub mod light;
 #[cfg(any(feature = "liman", feature = "qcc"))]
 mod chromium;
-#[cfg(feature = "qcc")]
-pub mod qcc;
+pub mod file_view;
+pub mod ky_tracking;
+pub mod light;
+pub mod light_base_sync;
 #[cfg(feature = "liman")]
 pub mod liman;
+#[cfg(feature = "light")]
+pub mod liman_alarm;
 #[cfg(feature = "liman")]
 pub mod liman_browser;
+#[cfg(feature = "lmbus")]
+pub mod lmbus;
 pub mod logs;
-pub mod ky_tracking;
 #[cfg(feature = "mail")]
 pub mod mail;
 #[cfg(feature = "pdf")]
 pub mod pdf;
+#[cfg(feature = "qcc")]
+pub mod qcc;
+pub mod region_base_sync;
 pub mod registry;
 pub mod stub;
 
@@ -126,6 +132,8 @@ pub trait WorkModule: Send + Sync {
         _input: serde_json::Value,
         _ctx: &ModuleContext,
     ) -> Result<serde_json::Value, ModuleError> {
-        Err(ModuleError::InvalidInput(format!("该模块不支持操作：{action}")))
+        Err(ModuleError::InvalidInput(format!(
+            "该模块不支持操作：{action}"
+        )))
     }
 }

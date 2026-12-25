@@ -13,6 +13,86 @@ function hanaBaseSnapshot(options={}){
   if(!indices.length)throw Error('没有可同步字段');
   return {columns:indices.map(([name])=>({name,label:table?hanaColumnLabel(name,table):name,hana_type:table?(HANA_COLUMNS.find(c=>String(c.name)===name)?.type||''):''})),rows:HANA_LAST_DATA.rows.map(row=>indices.map(([,i])=>row[i]??null)),simulation:false,...(typeof hanaIndexColumn==='function'?{index_column:hanaIndexColumn(table)}:{}),...(test?{test_data:true}:{})};
 }
+// All mapped fields are candidates; the filter kind is detected from actual field values.
+function hanaBaseDateKind(type){
+  const t=String(type||'').trim().toUpperCase();
+  if(t==='DATE')return 'date';
+  if(['TIMESTAMP','SECONDDATE','DATETIME','LONGDATE'].includes(t))return 'datetime';
+  return '';
+}
+function hanaBaseDateFields(columns=[]){
+  return (columns||[]).map(c=>({name:String(c?.name||''),type:String(c?.type||c?.hana_type||''),label:String(c?.label||(typeof hanaColumnLabel==='function'?hanaColumnLabel(c?.name):c?.name)||c?.name)}))
+    .filter(c=>c.name).map(c=>({...c,kind:hanaBaseDateKind(c.type)}));
+}
+function hanaBaseParseDate(raw){
+  const s=String(raw??'').trim();if(!s)return null;
+  let m=s.match(/^(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?$/),style='iso';
+  if(m)style=m[2]==='/'?'slash':'iso';
+  else{
+    m=s.match(/^(\d{4})(\d{2})(\d{2})(?:(\d{2})(\d{2})(\d{2}))?$/);style='compact';
+    if(!m)return null;
+    m=[m[0],m[1],'',m[2],m[3],m[4],m[5],m[6]];
+  }
+  const [y,mo,d,h=0,mi=0,se=0]=[m[1],m[3],m[4],m[5],m[6],m[7]].map((v,i)=>i<3?Number(v):Number(v||0));
+  const dt=new Date(Date.UTC(y,mo-1,d));
+  if(dt.getUTCFullYear()!==y||dt.getUTCMonth()!==mo-1||dt.getUTCDate()!==d||h>23||mi>59||se>59)return null;
+  const kind=m[5]!==undefined?'datetime':'date',minute=kind==='datetime'&&m[7]===undefined,p=n=>String(n).padStart(2,'0');
+  return {kind,style,minute,value:`${y}-${p(mo)}-${p(d)}`+(kind==='datetime'?` ${p(h)}:${p(mi)}:${p(se)}`:'')};
+}
+function hanaBaseDetectDateFormat(values){
+  const parsed=[];for(const raw of values||[]){if(raw==null||String(raw).trim()==='')continue;const p=hanaBaseParseDate(raw);if(!p)return {kind:'',style:'iso',minute:false,count:parsed.length};parsed.push(p);if(parsed.length>=50)break;}
+  if(!parsed.length)return {kind:'',style:'iso',minute:false,count:0};
+  const first=parsed[0];
+  if(parsed.some(p=>p.kind!==first.kind||p.style!==first.style||p.minute!==first.minute))return {kind:'',style:'iso',minute:false,count:parsed.length};
+  return {kind:first.kind,style:first.style,minute:first.minute,count:parsed.length};
+}
+function hanaBaseDateText(raw,kind,label='日期'){
+  const p=hanaBaseParseDate(raw);
+  if(!p)throw Error(label+'格式无效');
+  if(p.kind!==kind)throw Error(label+(kind==='date'?'应只包含日期':'必须包含时间'));
+  return p.value;
+}
+function hanaBaseDateLiteral(value,filter){
+  let out=value;
+  if(filter.style==='slash')out=out.replace(/-/g,'/');
+  if(filter.style==='compact')out=out.replace(/[-: ]/g,'');
+  if(filter.kind==='datetime'&&filter.minute)out=out.slice(0,filter.style==='compact'?12:16);
+  return out;
+}
+function hanaBaseNormalizeDateFilter(filter,columns=[]){
+  if(!filter||!String(filter.field||'').trim())return null;
+  const name=String(filter.field).trim();
+  const field=hanaBaseDateFields(columns).find(c=>c.name===name||c.name.toUpperCase()===name.toUpperCase());
+  if(!field)throw Error('过滤字段不在当前字段映射中');
+  const kind=filter.kind||field.kind,style=filter.style||'iso',minute=filter.minute===true;
+  if(!kind)throw Error('无法根据该字段的实际内容识别日期或日期时间格式');
+  if(!String(filter.start||'').trim()||!String(filter.end||'').trim())throw Error('选择过滤字段后，请填写开始和结束'+(kind==='date'?'日期':'日期时间'));
+  const start=hanaBaseDateText(filter.start,kind,'开始'+(kind==='date'?'日期':'日期时间'));
+  const end=hanaBaseDateText(filter.end,kind,'结束'+(kind==='date'?'日期':'日期时间'));
+  if(start>end)throw Error('开始'+(kind==='date'?'日期':'日期时间')+'不能晚于结束'+(kind==='date'?'日期':'日期时间'));
+  return {...field,kind,style,minute,start,end};
+}
+function hanaBaseDateFilterWhere(filter,columns=[]){
+  const f=hanaBaseNormalizeDateFilter(filter,columns);if(!f)return '';
+  const name='"'+f.name.replace(/"/g,'""')+'"',start=hanaBaseDateLiteral(f.start,f),end=hanaBaseDateLiteral(f.end,f);
+  return `${name} >= '${start}' AND ${name} <= '${end}'`;
+}
+function hanaBaseApplyDateFilter(snapshot,filter){
+  if(!filter||!String(filter.field||'').trim())return snapshot;
+  const columns=(snapshot?.columns||[]).map(c=>({...c,type:c.hana_type||c.type||''})),name=String(filter.field).trim();
+  const index=(snapshot.columns||[]).findIndex(c=>String(c.name)===name||String(c.name).toUpperCase()===name.toUpperCase());
+  if(index<0)throw Error('过滤字段不在当前同步快照中，请重新查询');
+  const detected=hanaBaseDetectDateFormat(snapshot.rows.map(row=>row[index]));
+  const f=hanaBaseNormalizeDateFilter({...filter,kind:filter.kind||detected.kind,style:filter.style||detected.style,minute:filter.minute===undefined?detected.minute:filter.minute},columns);
+  const rows=[];
+  for(let i=0;i<snapshot.rows.length;i++){
+    const raw=snapshot.rows[i][index];
+    if(raw==null||String(raw).trim()==='')continue;
+    let value;try{value=hanaBaseDateText(raw,f.kind,'字段值');}catch(e){throw Error(`第${i+1}行 · ${f.label}：${e.message}`);}
+    if(value>=f.start&&value<=f.end)rows.push(snapshot.rows[i]);
+  }
+  return {...snapshot,rows,date_filter:{field:f.name,label:f.label,kind:f.kind,start:f.start,end:f.end}};
+}
 function hanaBaseToken(raw){
   raw=String(raw||'').trim();if(/^[A-Za-z0-9_-]{1,256}$/.test(raw))return raw;
   const u=new URL(raw);const p=u.pathname.split('/').filter(Boolean);
@@ -149,7 +229,7 @@ async function hanaBaseManualMailSync(options){
 }
 async function hanaBaseOpen(options={}){
   if(document.querySelector('.hana-base-dialog'))return;
-  const isMail=options.module==='mail',snapshotFor=options.snapshot||(()=>hanaBaseSnapshot({allowTest:true})),sourceName=options.source||'SAP查询',cacheKey=options.cacheKey||'';
+  const isMail=options.module==='mail',snapshotSource=options.snapshot||(()=>hanaBaseSnapshot({allowTest:true})),snapshotFor=()=>{const raw=snapshotSource();return isMail?raw:hanaBaseApplyDateFilter(raw,readDateFilter());},sourceName=options.source||'SAP查询',cacheKey=options.cacheKey||'';
   const configOnly=isMail&&options.configOnly!==false;
   if(!configOnly&&isMail&&HANA_MAIL_BASE_ACTIVE.get(cacheKey)?.running){hanaBaseShowProgress(HANA_MAIL_BASE_ACTIVE.get(cacheKey));return;}
   if(!isMail&&HANA_BASE_ACTIVE?.running){hanaBaseShowProgress();return;}
@@ -162,6 +242,8 @@ async function hanaBaseOpen(options={}){
     <p data-identity>选择凭证后自动复用凭证管理的用户授权，后台续期，无需重复授权。</p>
     <div class="hb-field"><span>多维表格</span><div class="hb-base-connection"><input type="text" data-base-input aria-label="多维表格连接" placeholder="粘贴飞书多维表格链接或输入 app_token" autocomplete="off" disabled><div class="hb-base-detected" data-base-detected role="status" hidden></div><input type="hidden" data-base aria-label="目标多维表格标识" value=""></div></div>
     <label class="hb-field">数据表<select data-table aria-label="目标数据表" disabled><option value="">先输入并检测多维表格连接</option></select></label>
+    ${isMail?'':'<label class="hb-field">查询数量<span class="hb-query-limit"><input type="number" data-query-limit aria-label="同步查询数量" min="1" step="1" value="'+escapeHtml(String(typeof HANA_QUERY_LIMIT!=='undefined'?HANA_QUERY_LIMIT:20000))+'"><small>每次同步读取源表的最大行数</small></span></label>'}
+    ${isMail?'':'<div class="hb-field hb-date-filter-field"><span>日期过滤</span><div class="hb-date-filter"><select data-date-filter-field aria-label="日期过滤字段"><option value="">不过滤</option></select><label data-date-filter-start-wrap>开始<input type="date" data-date-filter-start aria-label="过滤开始值" disabled></label><label data-date-filter-end-wrap>结束<input type="date" data-date-filter-end aria-label="过滤结束值" disabled></label></div></div><p class="hb-date-filter-note" data-date-filter-note>可选：全部字段均可选择，选中后根据实际内容识别日期或日期时间。</p>'}
     <p data-inventory hidden></p><div data-preview class="hb-preview"></div><p data-status role="status" aria-live="polite" hidden></p>
     <div class="hana-alias-actions"><button class="btn btn-light" data-close>关闭</button><button class="btn btn-light" data-preview-button hidden style="display:none">同步前预览</button><button class="btn btn-primary" data-start disabled>立即同步</button><button class="btn btn-primary" data-mail-sync hidden>同步</button><button class="btn btn-light" data-stop hidden>停止后续批次</button></div></section><section data-history-panel role="tabpanel" hidden><div class="hb-buttons"><button class="btn btn-light" data-history-refresh>刷新历史</button><span data-history-count></span></div><p data-history-status role="status" aria-live="polite"></p><div data-history-list></div><button class="btn btn-light" data-history-more hidden>加载更多历史</button><div data-history-detail></div><div class="hana-alias-actions"><button class="btn btn-light" data-history-close>关闭</button></div></section>`;
   d.querySelectorAll('button').forEach(b=>b.type='button');
@@ -170,8 +252,55 @@ async function hanaBaseOpen(options={}){
   if(isTest)d.querySelector('[data-sync-panel]>p').textContent='当前来源为SAP测试数据，不是实际数据库查询。点击「立即同步」后会直接追加到所选多维表格；建议使用专用测试表，不覆盖旧记录。';
   if(configOnly){d.querySelector('h3').textContent='多维表格同步配置';d.querySelector('[data-tab-sync]').textContent='配置';d.querySelector('[data-start]').textContent='保存';d.querySelector('[data-sync-panel]>p').textContent='这里只保存同步配置；点击“同步”则按已保存配置追加发货清单总表的全部行和字段。修改凭证或目标后请先点击“保存”，同步不会自动保存未提交的配置。';}
   const el=s=>d.querySelector('[data-'+s+']');let auth=null,plan=null,snapshot=null,signature='',seq=0,running=false,starting=false,stop=false,closed=false,authTimer=null,needsConsent=false,completed=false;
+  const dateFields=isMail?[]:hanaBaseDateFields(typeof HANA_COLUMNS!=='undefined'?HANA_COLUMNS:[]);
+  let dateDetection={field:'',kind:'',style:'iso',minute:false,loading:false,error:''},dateDetectSeq=0;
+  function readDateFilter(){
+    if(isMail)return null;
+    const field=el('date-filter-field').value,detected=dateDetection.field===field?dateDetection:{};
+    return hanaBaseNormalizeDateFilter({field,start:el('date-filter-start').value,end:el('date-filter-end').value,kind:detected.kind,style:detected.style,minute:detected.minute},dateFields);
+  }
+  async function detectFilterField(field){
+    if(typeof hanaDetectDateFieldFormat==='function')return hanaDetectDateFieldFormat(field);
+    const data=typeof HANA_LAST_DATA!=='undefined'?HANA_LAST_DATA:null,index=data?.columns?.findIndex(c=>String(c)===field);
+    return hanaBaseDetectDateFormat(index>=0?data.rows.map(row=>row[index]):[]);
+  }
+  function readQueryLimit(){
+    if(isMail)return null;
+    const raw=el('query-limit').value.trim(),n=Number(raw);
+    if(!/^\d+$/.test(raw)||!Number.isSafeInteger(n)||n<1)throw Error('查询数量必须是正整数');
+    return n;
+  }
+  function queryLimitInvalid(){if(isMail)return false;try{readQueryLimit();return false;}catch{return true;}}
+  function dateFilterInvalid(){if(isMail)return false;try{readDateFilter();return false;}catch{return true;}}
+  function paintDateFilter(){
+    if(isMail)return;
+    const select=el('date-filter-field'),active=dateDetection.field===select.value?dateDetection:{kind:'',loading:false,error:''},kind=active.kind||'';
+    select.disabled=running||active.loading;
+    for(const name of ['start','end']){
+      const input=el('date-filter-'+name);input.type=kind==='datetime'?'datetime-local':'date';input.step=kind==='datetime'?'60':'1';input.disabled=running||!kind||active.loading;
+      el('date-filter-'+name+'-wrap').hidden=!kind;
+    }
+    el('date-filter-note').textContent=active.loading?'正在读取该字段的非空内容并识别格式…':active.error|| (kind==='datetime'?'已根据字段内容识别为日期时间，开始和结束均包含在同步范围内。':kind==='date'?'已根据字段内容识别为日期，开始和结束日期均包含在同步范围内。':'可选：全部字段均可选择，选中后根据实际内容识别日期或日期时间。');
+  }
+  async function detectDateField(){
+    const field=el('date-filter-field').value,revision=++dateDetectSeq;
+    dateDetection={field,kind:'',style:'iso',minute:false,loading:!!field,error:''};
+    el('date-filter-start').value='';el('date-filter-end').value='';paintDateFilter();paintStart();
+    if(!field){text('status','');return;}
+    text('status','正在根据「'+(dateFields.find(c=>c.name===field)?.label||field)+'」的实际内容判定格式…');
+    try{
+      const detected=await detectFilterField(field);if(revision!==dateDetectSeq||closed)return;
+      dateDetection={field,kind:detected.kind||'',style:detected.style||'iso',minute:detected.minute===true,loading:false,error:detected.kind?'':'该字段没有统一的日期或日期时间内容，不能按日期过滤'};
+      text('status',dateDetection.kind?'已识别为'+(dateDetection.kind==='date'?'日期':'日期时间')+'，请填写起止范围。':dateDetection.error);
+    }catch(e){if(revision!==dateDetectSeq||closed)return;dateDetection={field,kind:'',style:'iso',minute:false,loading:false,error:e.message};text('status',e.message);}
+    paintDateFilter();paintStart();
+  }
+  if(!isMail){
+    el('date-filter-field').innerHTML='<option value="">不过滤</option>'+dateFields.map(c=>`<option value="${escapeHtml(c.name)}">${escapeHtml(c.label)}（${escapeHtml(c.name)} · ${escapeHtml(c.type)}）</option>`).join('');
+    paintDateFilter();
+  }
   const targetReady=()=>!!(auth&&el('credential').value&&el('base').value&&el('table').value);
-  const startBlocked=()=>running||starting||closed||!targetReady()||completed||(configOnly&&(baseLoading||needsConsent||mailSyncBusy));
+  const startBlocked=()=>running||starting||closed||!targetReady()||completed||queryLimitInvalid()||dateFilterInvalid()||(configOnly&&(baseLoading||needsConsent||mailSyncBusy));
   const paintStart=()=>{el('start').disabled=startBlocked();};
   const missingConsent=error=>{if(!/99991679/.test(error?.message||''))return false;needsConsent=true;el('auth').hidden=false;el('auth').textContent='补充用户授权';text('identity','已有用户授权尚未包含本次接口需要的权限。应用权限已开通时，只需补充用户授权；不会退出或撤销已有授权。');return true;};
   const text=(s,msg)=>{const node=el(s);node.textContent=msg;if(s==='inventory'||s==='status')node.hidden=!String(msg||'').trim();};
@@ -220,7 +349,20 @@ async function hanaBaseOpen(options={}){
   };
   el('history-refresh').onclick=()=>loadHistory(true);el('history-more').onclick=()=>loadHistory(false);el('history-close').onclick=finishClose;
   const clear=()=>{plan=null;snapshot=null;signature='';completed=false;el('preview').replaceChildren();paintStart();};
-  const lock=on=>{running=on;if(on){el('stop').disabled=false;picker.close();}for(const name of ['credential','auth','base-input','table','preview-button'])el(name).disabled=on;el('close').disabled=false;el('history-close').disabled=false;el('close').title=on?'关闭弹窗后同步继续在后台执行':'';el('history-close').title=el('close').title;baseInput.disabled=on||!auth||baseLoading;el('preview').style.display=on?'none':'';el('start').style.display=on?'none':'';paintStart();el('stop').hidden=!on;};
+  if(!isMail){
+    el('date-filter-field').addEventListener('change',()=>{++seq;clear();detectDateField();});
+    for(const name of ['start','end'])el('date-filter-'+name).addEventListener('change',()=>{
+      ++seq;clear();paintDateFilter();
+      try{const filter=readDateFilter();text('status',filter?'将按 '+filter.label+'：'+filter.start+' 至 '+filter.end+' 过滤源数据。':'');}
+      catch(e){text('status',e.message);}paintStart();
+    });
+    el('query-limit').addEventListener('change',()=>{
+      ++seq;clear();
+      try{const n=readQueryLimit();if(typeof HANA_QUERY_LIMIT!=='undefined')HANA_QUERY_LIMIT=n;try{localStorage.setItem('hana-query-limit-v1',String(n));}catch{}text('status','查询数量已设置为 '+n+' 条。');}
+      catch(e){text('status',e.message);}paintStart();
+    });
+  }
+  const lock=on=>{running=on;if(on){el('stop').disabled=false;picker.close();}for(const name of ['credential','auth','base-input','table','preview-button'])el(name).disabled=on;el('close').disabled=false;el('history-close').disabled=false;el('close').title=on?'关闭弹窗后同步继续在后台执行':'';el('history-close').title=el('close').title;baseInput.disabled=on||!auth||baseLoading;el('preview').style.display=on?'none':'';el('start').style.display=on?'none':'';if(!isMail){paintDateFilter();el('query-limit').disabled=on;}paintStart();el('stop').hidden=!on;};
   const authBody=()=>{if(!auth)throw Error('请先完成所选凭证的用户授权');return {...auth};};
   let bases=new Map();
   const clearBaseConnection=()=>{
@@ -329,14 +471,15 @@ async function hanaBaseOpen(options={}){
   const body=()=>({...authBody(),base:el('base').value,table:el('table').value,context:{credential_name:credAll().find(c=>c.id===el('credential').value)?.name||'',base_name:bases.get(el('base').value)?.name||'',table_name:el('table').selectedOptions[0]?.textContent||'',source:isMail?sourceName:(HANA_DEMO||HANA_LAST_DATA?.simulation?'[测试数据] ':'')+(HANA_RESULT_TABLE||'SQL查询')}});
   const paintPlan=p=>{const type={1:'文本',2:'数字',3:'单选',4:'多选',5:'日期',7:'复选框',13:'电话',15:'超链接'};
     const indexInfo=p.index_column?`<p class="hb-index-plan">索引设置：源字段 ${escapeHtml(p.index_column)} → 目标索引列「${escapeHtml(p.index_target||'')}」${p.index_rename?'（同步时会将默认索引列改为此名称）':'（已匹配目标默认索引列）'}；更新前先查询目标索引列已有值，已存在则更新原记录，不存在才新增。</p>`:'';
+    const filterInfo=snapshot?.date_filter?`<p class="hb-index-plan">日期过滤：${escapeHtml(snapshot.date_filter.label)} · ${escapeHtml(snapshot.date_filter.start)} 至 ${escapeHtml(snapshot.date_filter.end)}（含起止）</p>`:'';
     const mapTable=`<div class="hb-map-wrap"><table class="hana-grid"><thead><tr><th>源字段</th><th>目标字段</th><th>格式</th><th>操作</th></tr></thead><tbody>${(p.mappings||[]).map(m=>`<tr><td>${escapeHtml(m.source+' / '+m.label)}</td><td>${escapeHtml(m.target)}</td><td>${escapeHtml(type[m.type]||'不支持 '+m.type)}</td><td>${m.index?'索引列':m.action==='create'?'新增字段':'匹配已有'}</td></tr>`).join('')}</tbody></table></div>`;
-    el('preview').innerHTML=`<p>本次 ${p.row_count} 行 · ${p.new_fields||0} 个缺少字段 · ${p.index_column?'按索引更新或新增':'追加写入'}</p>${indexInfo}${isMail?mapTable:''}`;
+    el('preview').innerHTML=`<p>本次 ${p.row_count} 行 · ${p.new_fields||0} 个缺少字段 · ${p.index_column?'按索引更新或新增':'追加写入'}</p>${filterInfo}${indexInfo}${isMail?mapTable:''}`;
     if(p.errors?.length){const list=document.createElement('ul');for(const error of p.errors){const li=document.createElement('li');li.textContent=error;list.append(li);}el('preview').append(list);}
     if(isMail&&p.sample?.length){const pre=document.createElement('pre');pre.textContent='转换后的前5行预览：\n'+JSON.stringify(p.sample.map(r=>r.fields),null,2);el('preview').append(pre);}
   };
   el('preview-button').onclick=async()=>{
     if(configOnly)return;
-    try{clear();snapshot=snapshotFor();if(!el('base').value||!el('table').value)throw Error('请选择多维表格与数据表');const target=body(),revision=++seq;signature=JSON.stringify(snapshot);el('preview-button').disabled=true;text('status','只读匹配字段并转换数据，不写入目标表…');
+    try{clear();snapshot=snapshotFor();if(!isMail&&!snapshot.rows?.length)throw Error('当前日期范围内没有可同步数据');if(!el('base').value||!el('table').value)throw Error('请选择多维表格与数据表');const target=body(),revision=++seq;signature=JSON.stringify(snapshot);el('preview-button').disabled=true;text('status','只读匹配字段并转换数据，不写入目标表…');
       const p=await request('preview',{...target,...snapshot});if(revision!==seq||closed)return;if(JSON.stringify(snapshotFor())!==signature)throw Error('确认或源数据已变化，请重新立即同步');plan=p;paintPlan(p);paintStart();
       text('status',p.ready?(isMail?'校验通过。请点击「立即同步」写入目标表。':'校验通过。点击「立即同步」将先补齐字段，再按索引更新已有记录或新增缺失记录。'):'存在转换或字段冲突，未创建字段、未写记录；请调整字段或数据后重新同步');
     }catch(e){missingConsent(e);text('status',e.message);}finally{if(!closed)el('preview-button').disabled=false;}
@@ -371,15 +514,20 @@ async function hanaBaseOpen(options={}){
     if(busy)throw Error('当前查询尚未完成，请稍候再同步');
     if(!table)throw Error('请先在左侧选择要同步的表');
     if(typeof hanaQueryTable!=='function')throw Error('请先完成SAP查询，有结果后再同步');
-    try{if(typeof hanaQueryLimit==='function')hanaQueryLimit();}catch(e){throw Error(e.message);}
-    text('status','正在按查询条数读取当前表最新数据…');
+    const queryLimit=readQueryLimit();
+    if(typeof HANA_QUERY_LIMIT!=='undefined')HANA_QUERY_LIMIT=queryLimit;
+    try{localStorage.setItem('hana-query-limit-v1',String(queryLimit));}catch{}
+    const dateFilter=readDateFilter();
+    text('status',(dateFilter?'正在按 '+dateFilter.label+' 的指定范围':'正在')+'读取当前表最新数据（最多 '+queryLimit+' 条）…');
     if(typeof HANA_LAST_DATA!=='undefined')HANA_LAST_DATA=null;
     if(typeof HANA_RESULT_TABLE!=='undefined')HANA_RESULT_TABLE='';
-    await hanaQueryTable();
+    await hanaQueryTable({dateFilter,queryLimit});
+    if(readQueryLimit()!==queryLimit)throw Error('查询数量已改变，请重新同步');
+    if(JSON.stringify(readDateFilter())!==JSON.stringify(dateFilter))throw Error('日期过滤条件已改变，请重新同步');
     if(typeof HANA_QUERY_BUSY!=='undefined'&&HANA_QUERY_BUSY)throw Error('当前查询尚未完成，请稍候再同步');
     if(typeof HANA_LAST_DATA==='undefined'||!HANA_LAST_DATA?.rows?.length||(typeof HANA_RESULT_TABLE!=='undefined'&&HANA_RESULT_TABLE!==table)){
       const err=document.querySelector('#hana-result .hana-err')?.textContent?.trim();
-      throw Error(err||'未读取到当前表数据，请确认连接、查询条数或表内存在数据后重试');
+      throw Error(err||'未读取到当前表数据，请确认连接、查询数量或表内存在数据后重试');
     }
   }
   const syncButton=el('mail-sync');syncButton.hidden=!configOnly;

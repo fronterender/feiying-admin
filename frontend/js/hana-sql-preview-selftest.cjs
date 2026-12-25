@@ -1,0 +1,35 @@
+// SQL preview isolation tests. Mocked API only; no SAP or Feishu requests.
+const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),assert=require('node:assert/strict');
+const nodes=new Map();
+const escapeHtml=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ctx=vm.createContext({console,escapeHtml,document:{getElementById:id=>{if(!nodes.has(id))nodes.set(id,{value:'',textContent:'',innerHTML:'',className:'',style:{}});return nodes.get(id);}},location:{pathname:'/'},localStorage:{getItem:()=>null,setItem:()=>{}},toast:()=>{}});
+for(const f of ['tools.js','hana-base-sync.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,f),'utf8'),ctx);
+const node=id=>ctx.document.getElementById(id),evalIn=s=>vm.runInContext(s,ctx),originalHanaQueryTable=ctx.hanaQueryTable;
+(async()=>{
+  let n=0;const requests=[];
+  ctx.hanaCheckForm=()=>({id:'mock-connection'});
+  ctx.apiSend=async(method,url,body)=>{requests.push({method,url,body});return {success:true,data:{ok:true,columns:['SQL_COL'],rows:[['SQL_ONLY']],rowCount:1,limit:body.limit,ms:1}};};
+  evalIn("HANA_DEMO=false;HANA_LAST_DATA={columns:['SYNC_COL'],rows:[['SYNC_ONLY']]};HANA_RESULT_TABLE='ZBSEGAI';HANA_QUERY_LIMIT=777;HANA_BROWSE_SEQ=9;HANA_QUERY_BUSY=false");
+  node('hana-sql-text').value='SELECT * FROM "DEMO_SAP"."OTHER_TABLE"';
+  node('hana-sql-limit').value='25';
+  const mainResultBefore=node('hana-result').innerHTML;
+  await ctx.hanaRunSql();
+  assert.equal(evalIn('HANA_LAST_DATA.rows[0][0]'),'SYNC_ONLY');
+  assert.equal(evalIn('HANA_RESULT_TABLE'),'ZBSEGAI');
+  assert.equal(evalIn('HANA_BROWSE_SEQ'),9);
+  assert.equal(evalIn('HANA_QUERY_LIMIT'),777);
+  assert.equal(evalIn('HANA_SQL_DATA.rows[0][0]'),'SQL_ONLY');
+  assert.equal(ctx.hanaBaseSnapshot().rows[0][0],'SYNC_ONLY');n++;
+  assert.equal(requests[0].body.limit,25);
+  assert.ok(node('hana-sql-result').innerHTML.includes('SQL_ONLY'));
+  assert.equal(node('hana-result').innerHTML,mainResultBefore);n++;
+  const manualSql=node('hana-sql-text').value,sqlResultBefore=node('hana-sql-result').innerHTML;
+  evalIn("HANA_SCHEMA='DEMO_SAP';HANA_TABLE='ZBSEGAI';HANA_COLUMNS=[{name:'BELNR',type:'NVARCHAR'}];HANA_DEMO=false");
+  await originalHanaQueryTable({queryLimit:1});
+  assert.equal(node('hana-sql-text').value,manualSql);
+  assert.equal(node('hana-sql-result').innerHTML,sqlResultBefore);
+  assert.equal(requests.at(-1).body.limit,1);
+  assert.ok(requests.at(-1).body.sql.includes('SELECT TOP 1'));
+  assert.equal(evalIn('HANA_QUERY_LIMIT'),777);n++;
+  console.log(`${n}/${n} SQL preview isolation checks passed; no SAP or Feishu writes`);
+})().catch(error=>{console.error(error);process.exitCode=1;});

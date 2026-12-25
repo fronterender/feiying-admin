@@ -923,8 +923,8 @@ frontend/
 
 | 接口 | 说明 |
 | --- | --- |
-| `GET /api/modules/light/config` | 返回 `{config:{devices[], feishu_enabled, allow_chats}, connected, actions[]}`；每台设备带 `connected` 与建连时间 `since` |
-| `POST /api/modules/light/config` | 只改全局设置：`feishu_enabled`、`allow_chats` |
+| `GET /api/modules/light/config` | 返回 `{config:{devices[], base_sync, region_sync, reconnect}, connected, actions[]}`；每台设备带 `connected` 与建连时间 `since` |
+| `POST /api/modules/light/config` | 只改全局设置：`base_sync`、`region_sync`、`reconnect` |
 | `POST /api/modules/light/device` | 新增或修改设备：带 `id` 是改，不带是新增；字段 `name`、`host`、`port`、`timeout_ms`、`auto_off_secs` |
 | `POST /api/modules/light/device/connect` | 新建连接：`{id}`；已连返回 `already:true` |
 | `POST /api/modules/light/device/disconnect` | 断开连接：`{id}`；未连接返回失败 |

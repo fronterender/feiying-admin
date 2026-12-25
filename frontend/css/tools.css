@@ -141,11 +141,24 @@
 .tools-tabs { flex-wrap:wrap; }
 /* 本地文件夹多选树弹窗 */
 .ds-picker { display:flex; flex-direction:column; gap:12px; }
+.ds-fs-modal { width:min(760px,92vw); }
+.ds-fs-location > label { display:block; margin-bottom:6px; color:var(--text); font-size:12px; font-weight:600; }
+.ds-fs-location-row { display:flex; gap:8px; }
+.ds-fs-path { flex:1; min-width:0; height:36px; padding:0 11px; border:1px solid var(--line); border-radius:8px; outline:none; color:var(--text); background:#fff; font:12.5px/1.4 inherit; }
+.ds-fs-path:focus { border-color:var(--primary); box-shadow:0 0 0 3px rgba(22,93,255,.08); }
+.ds-fs-location-row .btn { flex:none; min-width:64px; height:36px; }
+.ds-fs-location-tip { margin-top:5px; color:var(--sub); font-size:11px; line-height:1.5; }
+.ds-fs-locate-error { margin-top:5px; color:#c43b32; font-size:11.5px; line-height:1.5; }
 .ds-picker-tip { font-size:12px; color:var(--sub); line-height:1.7; }
 .ds-picker-quota { margin-top:4px; font-size:12px; font-weight:600; color:var(--text); }
 .ds-tree { max-height:320px; overflow-y:auto; border:1px solid var(--line); border-radius:10px; padding:6px 0; }
 .ds-tree-group { padding:2px 0; }
-.ds-tree-root { font-size:12px; font-weight:600; color:var(--text); padding:6px 10px 2px; }
+.ds-tree-root { font-size:12px; font-weight:600; color:var(--text); padding:6px 10px; }
+.ds-tree-current { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.ds-tree-current > span { min-width:0; overflow-wrap:anywhere; }
+.ds-tree-current-acts { display:flex; flex:none; gap:6px; }
+.ds-tree-current-acts .btn { height:28px; padding:0 9px; font-size:11px; }
+.ds-picker-count { color:var(--sub); font-size:11.5px; }
 .ds-tree-node { display:flex; align-items:center; gap:6px; border-radius:6px; padding-top:3px; padding-bottom:3px; }
 .ds-tree-node:hover { background:#f2f5fa; }
 .ds-tree-arrow { width:16px; flex:none; text-align:center; font-size:11px; color:var(--sub); cursor:pointer; }
@@ -168,6 +181,18 @@
 .hb-history-event small:last-child { grid-column:2; color:#646a73; }
 .hb-field { display:grid; grid-template-columns:100px minmax(0,1fr); gap:12px; align-items:center; margin:12px 0; font-size:13px; }
 .hb-field select,.hb-buttons input { min-width:0; height:36px; border:1px solid var(--line); border-radius:7px; padding:0 10px; background:white; color:var(--text); }
+.hb-query-limit { display:flex; align-items:center; flex-wrap:wrap; gap:10px; min-width:0; }
+.hb-query-limit input { width:150px; height:36px; border:1px solid var(--line); border-radius:7px; padding:0 10px; background:#fff; color:var(--text); font:inherit; }
+.hb-query-limit input:disabled { background:#f7f8fa; color:#8f959e; }
+.hb-query-limit small { color:#646a73; font-size:12px; font-weight:400; }
+.hb-date-filter { display:grid; grid-template-columns:minmax(140px,1.2fr) minmax(0,1fr) minmax(0,1fr); align-items:center; gap:8px; width:100%; min-width:0; }
+.hb-date-filter select { width:100%; min-width:0; }
+.hb-date-filter > label { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:6px; min-width:0; white-space:nowrap; color:#646a73; font-size:12px; }
+.hb-date-filter > label[hidden] { display:none; }
+.hb-date-filter input,.hb-date-filter input[type="datetime-local"] { width:100%; min-width:0; height:36px; border:1px solid var(--line); border-radius:7px; padding:0 8px; background:#fff; color:var(--text); font:inherit; }
+.hb-date-filter input:disabled { background:#f7f8fa; color:#8f959e; }
+.hb-date-filter-note { margin:-4px 0 8px 112px; }
+@media(max-width:600px) { .hb-date-filter-note { margin-left:0; } .hb-date-filter { grid-template-columns:minmax(100px,1.1fr) minmax(0,1fr) minmax(0,1fr); gap:6px; } .hb-date-filter > label { gap:4px; } }
 /* White Base list, used by SAP and mail sync dialogs. */
 .hana-base-dialog { background:#fff; color:#1f2329; }
 .hb-base-control,.hb-base-picker,.hb-base-connection { min-width:0; width:100%; }
@@ -272,10 +297,19 @@
 .hana-grid-empty { text-align: center; color: #8f959e; padding: 22px 10px !important; }
 .hana-null { color: #b0b6bf; font-style: italic; }
 .hana-err { font-size: 12.5px; color: #d4380d; background: #fff7f5; border: 1px solid #ffd8d0; border-radius: 8px; padding: 10px 12px; word-break: break-all; line-height: 1.6; }
-.hana-sql { border-top: 1px solid #f2f3f5; padding-top: 10px; }
-.hana-sql-h { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 12px; color: #8f959e; }
-.hana-sql textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; line-height: 1.55; color: #1f2329; background: #fff; outline: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.hana-sql { border-top: 1px solid #e5e6eb; margin-top:16px; padding-top:16px; }
+.hana-sql-h { display: flex; align-items: center; justify-content: space-between; gap:12px; flex-wrap:wrap; margin-bottom: 9px; font-size: 12px; color: #8f959e; }
+.hana-sql-h strong { color:#1f2329; font-size:13.5px; }
+.hana-sql textarea { width: 100%; min-height:96px; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font-size: 12.5px; line-height: 1.55; color: #1f2329; background: #fff; outline: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .hana-sql textarea:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+.hana-sql-actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-top:10px; }
+.hana-sql-actions label { display:flex; align-items:center; gap:7px; flex:none; color:#4e5969; font-size:12px; }
+.hana-sql-actions input { width:90px; height:34px; box-sizing:border-box; border:1px solid var(--line); border-radius:7px; padding:0 8px; }
+.hana-sql-note { flex:1 1 320px; color:#8f959e; font-size:11.5px; line-height:1.6; }
+.hana-sql-actions .btn { flex:none; min-width:92px; }
+.hana-sql-result { margin-top:12px; }
+.hana-sql-result:empty { display:none; }
+.hana-sql-result .hana-grid-wrap { max-height:360px; }
 /* SAP HANA 连接选择：连接增删改与测试统一在「连接管理」 */
 .hana-conn-card { padding-bottom: 14px; }
 .hana-conn-picker { display:flex; align-items:flex-end; gap:10px; flex-wrap:wrap; }
@@ -288,3 +322,23 @@
 
 .hana-alias-saved { min-height:18px; color:#176737; }
 .hana-alias-saved:empty { display:none; }
+
+/* 区域判定 */
+.region-api { border: 1px solid #f2f3f5; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; background: #fafbfc; }
+.region-api-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.region-api-label { font-size: 13px; color: #646a73; flex: none; }
+.region-url { flex: 1 1 320px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; color: #1f2329; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; word-break: break-all; }
+.region-api-tip { margin-top: 8px; font-size: 12.5px; color: #8f959e; line-height: 1.6; }
+.region-ta { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; line-height: 1.6; color: #1f2329; background: #fff; outline: none; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.region-ta:focus { border-color: #2f6bff; box-shadow: 0 0 0 3px rgba(47,107,255,.1); }
+.region-sample { border-top: 1px solid #f2f3f5; padding-top: 10px; margin-top: 12px; }
+.region-sample-h { display: block; font-size: 12px; color: #8f959e; margin-bottom: 6px; }
+.region-pre { margin: 0; background: #f7f8fa; border: 1px solid #f2f3f5; border-radius: 8px; padding: 10px 12px; font-size: 12.5px; line-height: 1.6; color: #1f2329; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto; }
+.region-result { display: flex; align-items: center; gap: 12px; border-radius: 10px; padding: 14px 16px; margin-top: 6px; }
+.region-result-num { font-size: 26px; font-weight: 700; line-height: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.region-result-text { font-size: 15px; font-weight: 600; }
+.region-result-meta { margin-left: auto; font-size: 12.5px; color: #8f959e; }
+.region-ok { background: #f0f9eb; border: 1px solid #b7eb8a; }
+.region-ok .region-result-num, .region-ok .region-result-text { color: #2ea121; }
+.region-no { background: #fff7f5; border: 1px solid #ffd8d0; }
+.region-no .region-result-num, .region-no .region-result-text { color: #d83931; }

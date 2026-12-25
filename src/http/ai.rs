@@ -1,6 +1,6 @@
 //! AI 对话接口。
-use axum::Json;
 use axum::extract::State;
+use axum::Json;
 use serde_json::json;
 
 use crate::ai::mock::MockProvider;

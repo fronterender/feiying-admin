@@ -1,7 +1,7 @@
 /* =========================================================
-   左下角「设置」菜单：唯一真正关闭程序的入口
+   左下角「设置」菜单：唯一真正退出程序的入口
    - 关浏览器标签、刷新页面、点标题栏 ✕ 都不会结束服务
-   - 只有这里「关闭程序」才调 /api/shutdown
+   - 只有这里「退出程序」才调 /api/shutdown
    ========================================================= */
 
 function toggleSettingsMenu(ev) {
@@ -32,17 +32,17 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") closeSettingsMenu();
 });
 
-/** 关闭程序：确认后通知本地服务结束进程，页面随之不可用。 */function quitApp() {
+/** 退出程序：确认后通知本地服务结束进程，页面随之不可用。 */function quitApp() {
   closeSettingsMenu();
   openModal(
-    "关闭程序",
+    "退出程序",
     `<div style="font-size:13px;line-height:1.8;color:#646a73">
        当前操作是关闭整个服务系统，系统关闭后，无法直接打开。<br/>
        如果您是需要本次退出，可以关闭浏览器标签即可。
      </div>
      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
        <button class="btn btn-light" style="height:36px;background:#f1f3f5;color:#646a73" onclick="closeModal()">取消</button>
-       <button class="btn btn-primary" style="height:36px;background:#d54941;border-color:#d54941" onclick="confirmQuitApp()">确认关闭</button>
+       <button class="btn btn-primary" style="height:36px;background:#d54941;border-color:#d54941" onclick="confirmQuitApp()">确认退出</button>
      </div>`
   );
 }

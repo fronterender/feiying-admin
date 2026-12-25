@@ -39,7 +39,9 @@ impl Default for AppConfig {
                 "log".to_string(),
                 "ai_usage".to_string(),
                 "light".to_string(),
+                "liman_alarm".to_string(),
                 "liman".to_string(),
+                "lmbus".to_string(),
                 "pdf".to_string(),
                 "mail".to_string(),
                 "qcc".to_string(),
@@ -81,8 +83,12 @@ impl AppConfig {
                 // Upgrade existing installations without changing other module preferences.
                 #[cfg(feature = "qcc")]
                 c.enable("qcc");
+                #[cfg(feature = "lmbus")]
+                c.enable("lmbus");
+                #[cfg(feature = "light")]
+                c.enable("liman_alarm");
                 c
-            },
+            }
             Err(_) => Self::default(),
         }
     }

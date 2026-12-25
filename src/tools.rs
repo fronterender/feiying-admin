@@ -175,16 +175,32 @@ pub async fn test_conn(Json(req): Json<TestReq>) -> Json<ApiResponse<Value>> {
     let mut pwd = req.password.clone().unwrap_or_default();
     if !req.id.is_empty() {
         if let Some(c) = load_conns().into_iter().find(|x| x.id == req.id) {
-            if kind.is_empty() { kind = c.kind; }
-            if host.is_empty() { host = c.host; }
-            if port == 0 { port = c.port; }
-            if db.is_empty() { db = c.db; }
-            if user.is_empty() { user = c.user; }
-            if pwd.is_empty() { pwd = c.password; }
+            if kind.is_empty() {
+                kind = c.kind;
+            }
+            if host.is_empty() {
+                host = c.host;
+            }
+            if port == 0 {
+                port = c.port;
+            }
+            if db.is_empty() {
+                db = c.db;
+            }
+            if user.is_empty() {
+                user = c.user;
+            }
+            if pwd.is_empty() {
+                pwd = c.password;
+            }
         }
     }
-    if kind.is_empty() { kind = "mysql".to_string(); }
-    if port == 0 { port = if kind == "postgres" { 5432 } else { 3306 }; }
+    if kind.is_empty() {
+        kind = "mysql".to_string();
+    }
+    if port == 0 {
+        port = if kind == "postgres" { 5432 } else { 3306 };
+    }
     if host.is_empty() || user.is_empty() {
         return ApiResponse::fail("请先填写主机和账号");
     }
@@ -203,7 +219,9 @@ pub async fn test_conn(Json(req): Json<TestReq>) -> Json<ApiResponse<Value>> {
     };
     let ms = t0.elapsed().as_millis() as i64;
     match res {
-        Ok((version, tables)) => ApiResponse::ok(json!({ "ok": true, "ms": ms, "version": version, "tables": tables, "kind": kind })),
+        Ok((version, tables)) => ApiResponse::ok(
+            json!({ "ok": true, "ms": ms, "version": version, "tables": tables, "kind": kind }),
+        ),
         Err(e) => ApiResponse::ok(json!({ "ok": false, "ms": ms, "error": e, "kind": kind })),
     }
 }
@@ -233,7 +251,13 @@ fn pg_tls() -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
     Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
 }
 
-async fn test_pg(host: &str, port: u16, db: &str, user: &str, pwd: &str) -> Result<(String, Vec<String>), String> {
+async fn test_pg(
+    host: &str,
+    port: u16,
+    db: &str,
+    user: &str,
+    pwd: &str,
+) -> Result<(String, Vec<String>), String> {
     let mut cfg = tokio_postgres::Config::new();
     cfg.host(host)
         .port(port)
@@ -301,8 +325,11 @@ fn pg_err(e: tokio_postgres::Error, host: &str, port: u16) -> String {
         src = s.source();
     }
     let lower = msg.to_lowercase();
-    if lower.contains("certificate") || lower.contains("unknownissuer") || lower.contains("invalid peer certificate")
-        || lower.contains("certificate is not trusted") || lower.contains("tls")
+    if lower.contains("certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("invalid peer certificate")
+        || lower.contains("certificate is not trusted")
+        || lower.contains("tls")
     {
         if lower.contains("certificate") || lower.contains("unknownissuer") {
             return format!(
@@ -316,7 +343,13 @@ fn pg_err(e: tokio_postgres::Error, host: &str, port: u16) -> String {
     format!("无法连接到 {host}:{port} — {msg}")
 }
 
-async fn test_mysql(host: &str, port: u16, db: &str, user: &str, pwd: &str) -> Result<(String, Vec<String>), String> {
+async fn test_mysql(
+    host: &str,
+    port: u16,
+    db: &str,
+    user: &str,
+    pwd: &str,
+) -> Result<(String, Vec<String>), String> {
     use mysql_async::prelude::Queryable;
     let mut builder = mysql_async::OptsBuilder::default()
         .ip_or_hostname(host)
@@ -477,8 +510,16 @@ pub async fn save_conn(Json(req): Json<ConnReq>) -> Json<ApiResponse<Value>> {
     if req.id.is_empty() {
         let c = Conn {
             id: format!("miao-{}", hex_id()),
-            kind: if req.kind.trim().is_empty() { "mysql".to_string() } else { req.kind.trim().to_lowercase() },
-            name: if req.name.trim().is_empty() { host.clone() } else { req.name.trim().to_string() },
+            kind: if req.kind.trim().is_empty() {
+                "mysql".to_string()
+            } else {
+                req.kind.trim().to_lowercase()
+            },
+            name: if req.name.trim().is_empty() {
+                host.clone()
+            } else {
+                req.name.trim().to_string()
+            },
             host,
             port,
             db: req.db.trim().to_string(),
@@ -497,7 +538,11 @@ pub async fn save_conn(Json(req): Json<ConnReq>) -> Json<ApiResponse<Value>> {
             if !req.kind.trim().is_empty() {
                 c.kind = req.kind.trim().to_lowercase();
             }
-            c.name = if req.name.trim().is_empty() { c.host.clone() } else { req.name.trim().to_string() };
+            c.name = if req.name.trim().is_empty() {
+                c.host.clone()
+            } else {
+                req.name.trim().to_string()
+            };
             c.host = host;
             c.port = port;
             c.db = req.db.trim().to_string();
@@ -655,20 +700,48 @@ impl HanaCredReq {
         let mut tls = self.tls.clone().unwrap_or_default().trim().to_lowercase();
         if !self.id.is_empty() {
             if let Some(c) = load_hana_conns().into_iter().find(|x| x.id == self.id) {
-                if host.is_empty() { host = c.host; }
-                if port == 0 { port = c.port; }
-                if user.is_empty() { user = c.user; }
-                if pwd.is_empty() { pwd = c.password; }
-                if tls.is_empty() { tls = c.tls; }
+                if host.is_empty() {
+                    host = c.host;
+                }
+                if port == 0 {
+                    port = c.port;
+                }
+                if user.is_empty() {
+                    user = c.user;
+                }
+                if pwd.is_empty() {
+                    pwd = c.password;
+                }
+                if tls.is_empty() {
+                    tls = c.tls;
+                }
             }
         }
-        if host.is_empty() { return Err("请填写服务器地址".to_string()); }
-        if user.is_empty() { return Err("请填写用户名".to_string()); }
-        if pwd.is_empty() { return Err("请填写密码".to_string()); }
-        if port == 0 { port = 30015; }
-        if port < 1 { return Err("端口要在 1–65535 之间".to_string()); }
-        if tls.is_empty() { tls = "off".to_string(); }
-        Ok(HanaCred { host, port, user, password: pwd, tls })
+        if host.is_empty() {
+            return Err("请填写服务器地址".to_string());
+        }
+        if user.is_empty() {
+            return Err("请填写用户名".to_string());
+        }
+        if pwd.is_empty() {
+            return Err("请填写密码".to_string());
+        }
+        if port == 0 {
+            port = 30015;
+        }
+        if port < 1 {
+            return Err("端口要在 1–65535 之间".to_string());
+        }
+        if tls.is_empty() {
+            tls = "off".to_string();
+        }
+        Ok(HanaCred {
+            host,
+            port,
+            user,
+            password: pwd,
+            tls,
+        })
     }
 }
 
@@ -687,16 +760,25 @@ fn hana_err_text(raw: &str, host: &str, port: u16) -> String {
             || low.contains("os error 10061")
             || low.contains("actively refused")
         {
-            return format!("连不上 {host}:{port}（连接被拒绝）：请确认服务器地址、端口和网络是否可达");
+            return format!(
+                "连不上 {host}:{port}（连接被拒绝）：请确认服务器地址、端口和网络是否可达"
+            );
         }
         if low.contains("timed out") || low.contains("timeout") {
             return format!("连接 {host}:{port} 超时：请确认地址、端口和防火墙");
         }
-        if low.contains("failed to lookup") || low.contains("name or service not known") || low.contains("dns") {
+        if low.contains("failed to lookup")
+            || low.contains("name or service not known")
+            || low.contains("dns")
+        {
             return format!("解析不了服务器地址 {host}：请检查主机名拼写");
         }
     }
-    if low.contains("certificate") || low.contains("tls handshake") || low.contains("peer sent no certificates") || low.contains("ssl") {
+    if low.contains("certificate")
+        || low.contains("tls handshake")
+        || low.contains("peer sent no certificates")
+        || low.contains("ssl")
+    {
         return format!("TLS 握手失败：{raw}（服务器不要求加密时请选「不加密」；内网自签证书选「TLS（跳过证书校验）」）");
     }
     clip(raw)
@@ -714,7 +796,8 @@ fn hana_connect(cred: &HanaCred) -> Result<hdbconnect::Connection, String> {
     let params = b
         .build()
         .map_err(|e| hana_err_text(&e.to_string(), &cred.host, cred.port))?;
-    hdbconnect::Connection::new(params).map_err(|e| hana_err_text(&e.to_string(), &cred.host, cred.port))
+    hdbconnect::Connection::new(params)
+        .map_err(|e| hana_err_text(&e.to_string(), &cred.host, cred.port))
 }
 
 fn hana_fetch(
@@ -757,7 +840,11 @@ fn hana_scalar(conn: &hdbconnect::Connection, sql: &str) -> Option<String> {
     let mut rs = conn.query(sql).ok()?;
     let mut row = rs.next_row().ok()??;
     let v = row.next_value()?;
-    if v.is_null() { None } else { Some(v.to_string()) }
+    if v.is_null() {
+        None
+    } else {
+        Some(v.to_string())
+    }
 }
 
 fn hana_quote_lit(s: &str) -> String {
@@ -765,8 +852,15 @@ fn hana_quote_lit(s: &str) -> String {
 }
 
 fn hana_list_schemas(conn: &hdbconnect::Connection) -> Result<Vec<String>, String> {
-    let (_, rows, _) = hana_fetch(conn, "SELECT SCHEMA_NAME FROM SYS.SCHEMAS ORDER BY SCHEMA_NAME", 2000)?;
-    Ok(rows.into_iter().filter_map(|r| r.first().and_then(|v| v.as_str()).map(|s| s.to_string())).collect())
+    let (_, rows, _) = hana_fetch(
+        conn,
+        "SELECT SCHEMA_NAME FROM SYS.SCHEMAS ORDER BY SCHEMA_NAME",
+        2000,
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| r.first().and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .collect())
 }
 
 async fn hana_blocking<T, F>(secs: u64, f: F) -> Result<T, String>
@@ -774,7 +868,12 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    match tokio::time::timeout(std::time::Duration::from_secs(secs), tokio::task::spawn_blocking(f)).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(secs),
+        tokio::task::spawn_blocking(f),
+    )
+    .await
+    {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => Err(format!("内部错误：{e}")),
         Err(_) => Err(format!("操作超时（{secs} 秒）")),
@@ -872,7 +971,9 @@ pub async fn hana_tables(Json(req): Json<HanaTablesReq>) -> Json<ApiResponse<Val
     .await;
     let ms = t0.elapsed().as_millis() as i64;
     match res {
-        Ok(items) => ApiResponse::ok(json!({ "ok": true, "ms": ms, "schema": schema, "items": items })),
+        Ok(items) => {
+            ApiResponse::ok(json!({ "ok": true, "ms": ms, "schema": schema, "items": items }))
+        }
         Err(e) => ApiResponse::ok(json!({ "ok": false, "ms": ms, "error": e })),
     }
 }
@@ -960,14 +1061,20 @@ fn hana_first_word(sql: &str) -> String {
     let b: Vec<char> = sql.chars().collect();
     let mut i = 0usize;
     loop {
-        while i < b.len() && b[i].is_whitespace() { i += 1; }
+        while i < b.len() && b[i].is_whitespace() {
+            i += 1;
+        }
         if i + 1 < b.len() && b[i] == '-' && b[i + 1] == '-' {
-            while i < b.len() && b[i] != '\n' { i += 1; }
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
             continue;
         }
         if i + 1 < b.len() && b[i] == '/' && b[i + 1] == '*' {
             i += 2;
-            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1; }
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1;
+            }
             i = (i + 2).min(b.len());
             continue;
         }
@@ -983,7 +1090,9 @@ fn hana_first_word(sql: &str) -> String {
 
 fn hana_query_limit(requested: Option<usize>) -> Result<usize, &'static str> {
     let limit = requested.unwrap_or(200);
-    if limit == 0 { return Err("查询条数必须是正整数"); }
+    if limit == 0 {
+        return Err("查询条数必须是正整数");
+    }
     Ok(limit) // Preserve the caller's requested count; no fixed row-count ceiling.
 }
 
@@ -1079,7 +1188,9 @@ fn hana_norm_tls(t: &str) -> String {
     }
 }
 
-pub async fn hana_list_conns(Query(_q): Query<HashMap<String, String>>) -> Json<ApiResponse<Value>> {
+pub async fn hana_list_conns(
+    Query(_q): Query<HashMap<String, String>>,
+) -> Json<ApiResponse<Value>> {
     let list = load_hana_conns();
     ApiResponse::ok(json!({
         "items": list.iter().map(hana_conn_json).collect::<Vec<_>>(),
@@ -1157,4 +1268,151 @@ pub async fn hana_remove_conn(AxumPath(id): AxumPath<String>) -> Json<ApiRespons
     list.retain(|c| c.id != id);
     save_hana_conns(&list);
     ApiResponse::ok(json!({ "id": id }))
+}
+
+// ---------------- 区域判定（多边形内 / 外） ----------------
+
+/// 把 JSON 数字或数字字符串解析成 f64。
+fn region_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// 从 `[x, y]` 或 `{ "x": .., "y": .. }` 里取出一对坐标。
+fn region_pair(v: &Value) -> Option<(f64, f64)> {
+    match v {
+        Value::Array(a) if a.len() == 2 => Some((region_num(&a[0])?, region_num(&a[1])?)),
+        Value::Object(_) => Some((region_num(v.get("x")?)?, region_num(v.get("y")?)?)),
+        _ => None,
+    }
+}
+
+/// 点是否落在线段上（含端点）。容差 1e-9。
+fn on_segment(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
+    let (x1, y1) = a;
+    let (x2, y2) = b;
+    let (px, py) = p;
+    let cross = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1);
+    if cross.abs() > 1e-9 {
+        return false;
+    }
+    let between_x = px >= (x1.min(x2) - 1e-9) && px <= (x1.max(x2) + 1e-9);
+    let between_y = py >= (y1.min(y2) - 1e-9) && py <= (y1.max(y2) + 1e-9);
+    between_x && between_y
+}
+
+/// 射线法判定点是否在多边形内；在边界 / 边上也算在内。
+pub fn point_in_polygon(verts: &[(f64, f64)], px: f64, py: f64) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    // 先判顶点和边
+    for i in 0..n {
+        if on_segment(verts[i], verts[(i + 1) % n], (px, py)) {
+            return true;
+        }
+    }
+    // 包围盒快速排除
+    let min_x = verts.iter().map(|v| v.0).fold(f64::INFINITY, f64::min);
+    let max_x = verts.iter().map(|v| v.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = verts.iter().map(|v| v.1).fold(f64::INFINITY, f64::min);
+    let max_y = verts.iter().map(|v| v.1).fold(f64::NEG_INFINITY, f64::max);
+    if px < min_x - 1e-9 || px > max_x + 1e-9 || py < min_y - 1e-9 || py > max_y + 1e-9 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = verts[i];
+        let (xj, yj) = verts[j];
+        if (yi > py) != (yj > py) {
+            let x_intersect = (xj - xi) * (py - yi) / (yj - yi) + xi;
+            if px < x_intersect {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+#[derive(Deserialize, Default)]
+pub struct RegionReq {
+    #[serde(default)]
+    pub vertices: Value,
+    #[serde(default)]
+    pub point: Value,
+}
+
+/// 区域判定：顶点构成多边形，待判定点在内返回 1，在外返回 0。
+pub async fn region_contains(Json(req): Json<RegionReq>) -> Json<ApiResponse<Value>> {
+    let mut verts: Vec<(f64, f64)> = Vec::new();
+    match &req.vertices {
+        Value::Array(arr) => {
+            for item in arr {
+                match region_pair(item) {
+                    Some(p) => verts.push(p),
+                    None => {
+                        return ApiResponse::fail(
+                            "顶点坐标格式不正确，每项应为 [x, y] 或 {\"x\":..,\"y\":..}",
+                        )
+                    }
+                }
+            }
+        }
+        Value::Null => return ApiResponse::fail("请填写区域顶点坐标"),
+        _ => return ApiResponse::fail("顶点坐标应为数组，如 [[x, y], [x, y], ...]"),
+    }
+    if verts.len() < 3 {
+        return ApiResponse::fail("区域至少需要 3 个顶点");
+    }
+    let Some((px, py)) = region_pair(&req.point) else {
+        return ApiResponse::fail("待判定点格式不正确，应为 [x, y] 或 {\"x\":..,\"y\":..}");
+    };
+    let inside = point_in_polygon(&verts, px, py);
+    let result: u8 = if inside { 1 } else { 0 };
+    ApiResponse::ok(json!({
+        "result": result,
+        "inside": inside,
+        "point": { "x": px, "y": py },
+        "vertices": verts.len(),
+    }))
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::point_in_polygon;
+
+    #[test]
+    fn inside_square_is_one() {
+        let sq = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        assert!(point_in_polygon(&sq, 5.0, 5.0));
+        assert!(!point_in_polygon(&sq, 20.0, 20.0));
+        assert!(!point_in_polygon(&sq, -1.0, 5.0));
+    }
+
+    #[test]
+    fn boundary_and_vertex_count_as_inside() {
+        let sq = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        assert!(point_in_polygon(&sq, 0.0, 5.0)); // 边
+        assert!(point_in_polygon(&sq, 0.0, 0.0)); // 顶点
+        assert!(point_in_polygon(&sq, 10.0, 10.0)); // 顶点
+    }
+
+    #[test]
+    fn triangle_classification() {
+        let tri = [(0.0, 0.0), (10.0, 0.0), (5.0, 10.0)];
+        assert!(point_in_polygon(&tri, 5.0, 3.0));
+        assert!(!point_in_polygon(&tri, 9.0, 8.0));
+        assert!(!point_in_polygon(&tri, 0.0, 20.0));
+    }
+
+    #[test]
+    fn fewer_than_three_is_outside() {
+        assert!(!point_in_polygon(&[(0.0, 0.0), (10.0, 0.0)], 5.0, 5.0));
+    }
 }

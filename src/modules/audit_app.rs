@@ -61,7 +61,8 @@ pub fn job_try_begin() -> bool {
     j.done.store(false, Ordering::SeqCst);
     j.count.store(0, Ordering::SeqCst);
     j.pages.store(0, Ordering::SeqCst);
-    j.started.store(chrono::Utc::now().timestamp(), Ordering::SeqCst);
+    j.started
+        .store(chrono::Utc::now().timestamp(), Ordering::SeqCst);
     if let Ok(mut g) = j.message.lock() {
         g.clear();
     }
@@ -138,10 +139,18 @@ fn cache_file() -> std::path::PathBuf {
 /// 读取缓存；空文件、无 `apps` 或没有 `updated_at` 都视为没有缓存。
 pub fn load_cache() -> Option<Value> {
     let v = crate::secure_store::read_json(&cache_file())?;
-    if v.get("apps").and_then(|a| a.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
+    if v.get("apps")
+        .and_then(|a| a.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true)
+    {
         return None;
     }
-    if v.get("updated_at").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+    if v.get("updated_at")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .is_empty()
+    {
         return None;
     }
     Some(v)
@@ -157,7 +166,11 @@ fn save_cache(v: &Value) -> bool {
 /// 缓存命中时的输出：原样返回，附加 `cached=true`，并保留上次查询耗时与时间。
 pub fn cached_output(app_id: &str) -> Option<Value> {
     let mut v = load_cache()?;
-    let owner = v.get("app_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let owner = v
+        .get("app_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     // 指定凭证时要求缓存属于同一条凭证，避免切到别的企业还看到旧数据
     if !app_id.is_empty() && !owner.is_empty() && owner != app_id {
         return None;
@@ -231,7 +244,11 @@ pub fn refresh_bg(reason: String) {
             }
             match refresh_once().await {
                 Ok(v) => {
-                    let n = v.get("summary").and_then(|s| s.get("total")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let n = v
+                        .get("summary")
+                        .and_then(|s| s.get("total"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
                     println!("[应用审计] 缓存已按事件刷新完成（{n} 个应用）");
                 }
                 Err(e) => eprintln!("[应用审计] 缓存刷新失败（{why0}）：{e}"),
@@ -248,8 +265,16 @@ pub fn refresh_bg(reason: String) {
 /// 全量重拉并覆盖缓存（只在事件触发时走这里）。
 async fn refresh_once() -> Result<Value, String> {
     let app_id = load_cache()
-        .and_then(|c| c.get("app_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
-        .or_else(|| crate::credentials::saved_brief().first().map(|t| t.2.clone()))
+        .and_then(|c| {
+            c.get("app_id")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        })
+        .or_else(|| {
+            crate::credentials::saved_brief()
+                .first()
+                .map(|t| t.2.clone())
+        })
         .ok_or_else(|| "没有可用凭证，先在页面上查询一次建立缓存".to_string())?;
     let secret = crate::credentials::secret_for(&app_id);
     let base = std::env::var("FEISHU_OPEN_BASE")
@@ -437,7 +462,10 @@ impl AuditAppModule {
             disabled: apps.iter().filter(|a| a.status_code != 1).count(),
             stopped: apps.iter().filter(|a| a.status_code == 0).count(),
             not_enabled: apps.iter().filter(|a| a.status_code == 2).count(),
-            unknown: apps.iter().filter(|a| a.status_code != 0 && a.status_code != 1 && a.status_code != 2).count(),
+            unknown: apps
+                .iter()
+                .filter(|a| a.status_code != 0 && a.status_code != 1 && a.status_code != 2)
+                .count(),
         }
     }
 
@@ -454,7 +482,9 @@ impl AuditAppModule {
             "应用审计",
             client.post(url).json(&payload),
             Some(payload.clone()),
-        ).await else {
+        )
+        .await
+        else {
             return Err(ModuleError::Network("请求没有发出去".to_string()));
         };
 
@@ -467,7 +497,9 @@ impl AuditAppModule {
         }
 
         let hint = match body.code {
-            10003 | 10014 | 99991663 => "AppID 或 AppSecret 无效，请确认是「开发者凭证」而非其他密钥",
+            10003 | 10014 | 99991663 => {
+                "AppID 或 AppSecret 无效，请确认是「开发者凭证」而非其他密钥"
+            }
             10002 | 10004 => "应用未启用或未发布，请在开放平台检查应用状态",
             _ => "请检查凭证与应用权限配置",
         };
@@ -647,7 +679,10 @@ impl WorkModule for AuditAppModule {
     ) -> Result<serde_json::Value, ModuleError> {
         let start = Instant::now();
         // 查询默认只读本地缓存：缓存由首次查询建立，之后只在收到「应用创建」事件时后台刷新
-        let force = input.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+        let force = input
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let cred_app_id = input
             .get("app_id")
             .and_then(|v| v.as_str())
@@ -680,7 +715,8 @@ impl WorkModule for AuditAppModule {
                 .to_string();
             if uat.is_empty() {
                 return Err(ModuleError::InvalidInput(
-                    "用户身份需要先完成授权：请点「发起用户授权」拿到 user_access_token".to_string(),
+                    "用户身份需要先完成授权：请点「发起用户授权」拿到 user_access_token"
+                        .to_string(),
                 ));
             }
             uat
@@ -733,7 +769,11 @@ impl WorkModule for AuditAppModule {
         // 缓存归属：优先本次凭证的 AppID；用户身份没带 AppID 时沿用旧缓存归属
         let owner = if cred_app_id.is_empty() {
             load_cache()
-                .and_then(|c| c.get("app_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                .and_then(|c| {
+                    c.get("app_id")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
                 .unwrap_or_default()
         } else {
             cred_app_id.clone()
@@ -744,7 +784,9 @@ impl WorkModule for AuditAppModule {
 
 /// 归一化飞书应用：状态 1 视为启用，0（停用）/ 2（未启用）视为关闭。
 fn normalize_app(a: &FeishuApp, index: usize) -> AppEntry {
-    const COLORS: [&str; 8] = ["blue", "orange", "purple", "cyan", "pink", "green", "teal", "gray"];
+    const COLORS: [&str; 8] = [
+        "blue", "orange", "purple", "cyan", "pink", "green", "teal", "gray",
+    ];
     const ICON_KEYS: [&str; 12] = [
         "grid", "apps", "robot", "api", "flow", "chart", "file", "people", "bell", "sync",
         "template", "wrench",

@@ -12,10 +12,18 @@ pub struct ApiResponse<T> {
 
 impl<T: Serialize> ApiResponse<T> {
     pub fn ok(data: T) -> Json<Self> {
-        Json(Self { success: true, message: "ok".to_string(), data: Some(data) })
+        Json(Self {
+            success: true,
+            message: "ok".to_string(),
+            data: Some(data),
+        })
     }
 
     pub fn fail(message: impl Into<String>) -> Json<Self> {
-        Json(Self { success: false, message: message.into(), data: None })
+        Json(Self {
+            success: false,
+            message: message.into(),
+            data: None,
+        })
     }
 }

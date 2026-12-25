@@ -36,11 +36,7 @@ impl WorkModule for LogModule {
         }
     }
 
-    async fn run(
-        &self,
-        _input: Value,
-        _ctx: &ModuleContext,
-    ) -> Result<Value, ModuleError> {
+    async fn run(&self, _input: Value, _ctx: &ModuleContext) -> Result<Value, ModuleError> {
         Ok(json!({
             "note": "事件日志由 /api/logs/ws 提供，页面直接查询该接口",
         }))

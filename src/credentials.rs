@@ -10,10 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use axum::{
-    extract::Path as AxumPath,
-    Json,
-};
+use axum::{extract::Path as AxumPath, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -81,19 +78,21 @@ pub(crate) fn random_bytes(n: usize) -> Option<Vec<u8>> {
 fn win_random(buf: &mut [u8]) -> bool {
     #[link(name = "bcrypt")]
     extern "system" {
-        fn BCryptGenRandom(
-            h: *mut core::ffi::c_void,
-            buf: *mut u8,
-            len: u32,
-            flags: u32,
-        ) -> i32;
+        fn BCryptGenRandom(h: *mut core::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
     }
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG
     const FLAG: u32 = 0x0000_0002;
     if buf.is_empty() {
         return true;
     }
-    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, FLAG) == 0 }
+    unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            FLAG,
+        ) == 0
+    }
 }
 
 fn fallback_random(buf: &mut [u8]) {
@@ -111,10 +110,11 @@ fn fallback_random(buf: &mut [u8]) {
     h.write_u64(std::process::id() as u64);
     let base = h.finish();
     for (i, b) in buf.iter_mut().enumerate() {
-        let mixed = base
-            .rotate_left((i % 63) as u32)
+        let mixed = base.rotate_left((i % 63) as u32)
             ^ (now >> ((i % 8) * 8))
-            ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(i as u64);
+            ^ seq
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(i as u64);
         *b = (mixed ^ (mixed >> 32)) as u8;
     }
 }
@@ -302,8 +302,15 @@ fn candidate_stores(dir: &std::path::Path) -> Vec<PathBuf> {
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     out.into_iter()
-        .filter(|p| p.is_file() && {
-            if seen.contains(p) { false } else { seen.push(p.clone()); true }
+        .filter(|p| {
+            p.is_file() && {
+                if seen.contains(p) {
+                    false
+                } else {
+                    seen.push(p.clone());
+                    true
+                }
+            }
         })
         .collect()
 }
@@ -349,7 +356,9 @@ fn load_from_disk() -> Vec<Item> {
     let mut best_store = PathBuf::new();
     let mut best_key: Option<(PathBuf, [u8; 32])> = None;
     for (sp, v, _total) in &parsed {
-        let Some(arr) = v["items"].as_array() else { continue };
+        let Some(arr) = v["items"].as_array() else {
+            continue;
+        };
         for (kp, k) in &keys {
             let mut out = Vec::new();
             for it in arr {
@@ -362,8 +371,12 @@ fn load_from_disk() -> Vec<Item> {
                     it["nonce"].as_str().unwrap_or(""),
                     it["ct"].as_str().unwrap_or(""),
                 );
-                let Some(plain) = decrypt(k, nonce, ct) else { continue };
-                let Ok(body) = serde_json::from_str::<Value>(&plain) else { continue };
+                let Some(plain) = decrypt(k, nonce, ct) else {
+                    continue;
+                };
+                let Ok(body) = serde_json::from_str::<Value>(&plain) else {
+                    continue;
+                };
                 out.push(Item {
                     id,
                     name: body["name"].as_str().unwrap_or("").to_string(),
@@ -697,36 +710,37 @@ pub async fn create(Json(req): Json<CreateReq>) -> Json<ApiResponse<Value>> {
         }
         return ApiResponse::ok(item_json(&item));
     }
+    let secret = req.app_secret.trim().to_string();
+    if secret.is_empty() {
+        return ApiResponse::fail("缺少 App Secret");
+    }
+    let custom_name = req.name.trim().to_string();
+    if custom_name.is_empty() {
+        return ApiResponse::fail("请填写凭证名称");
+    }
+    if custom_name.chars().count() > 40 {
+        return ApiResponse::fail("凭证名称最多 40 个字符");
+    }
     let mut item = Item {
         id: format!("cred-{}", hex_enc(&random_bytes(6).unwrap_or_default())),
-        name: req.name.trim().to_string(),
+        name: custom_name,
         app_id,
-        secret: req.app_secret.trim().to_string(),
+        secret,
         created_at: chrono::Utc::now().timestamp_millis(),
         kind: "app".to_string(),
         token: String::new(),
         expire_at: 0,
     };
     if let Ok(mut t) = table().lock() {
-        // 同 AppID 且同名的条目算「改这条」：保留原 id 和创建时间，其它凭证一条都不动。
-        // 以前这里是「同 AppID 一律顶掉」，用户新建一条同名应用的凭证时，原来那条就被删了。
+        // 新增应用凭证只以 App ID 标识：重复添加就是更新密钥和名称，保留原 id。
         if let Some(idx) = t
             .iter()
-            .position(|x| x.app_id == item.app_id && x.name == item.name)
+            .position(|x| x.kind == "app" && x.app_id == item.app_id)
         {
-            if item.secret.is_empty() {
-                item.secret = t[idx].secret.clone();
-            }
             item.id = t[idx].id.clone();
             item.created_at = t[idx].created_at;
             t[idx] = item.clone();
         } else {
-            // 这次没给新密钥时，沿用同 AppID 已保存的那份，别把密钥冲掉
-            if item.secret.is_empty() {
-                if let Some(old) = t.iter().find(|x| x.app_id == item.app_id && !x.secret.is_empty()) {
-                    item.secret = old.secret.clone();
-                }
-            }
             t.insert(0, item.clone());
         }
         save_to_disk(&t);
@@ -776,6 +790,41 @@ pub async fn set_secret(
         Some(it) => {
             // 密钥变了，旧 token 不再可信
             crate::token_cache::invalidate(&it.app_id);
+            ApiResponse::ok(item_json(&it))
+        }
+        None => ApiResponse::fail("没有这条凭证"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RenameReq {
+    #[serde(default)]
+    pub name: String,
+}
+
+/// 只修改显示名称，不改变凭证 ID、App ID、密钥或已保存的绑定关系。
+pub async fn rename(
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<RenameReq>,
+) -> Json<ApiResponse<Value>> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return ApiResponse::fail("凭证名称不能为空");
+    }
+    if name.chars().count() > 40 {
+        return ApiResponse::fail("凭证名称最多 40 个字符");
+    }
+    let mut found = None;
+    if let Ok(mut t) = table().lock() {
+        if let Some(it) = t.iter_mut().find(|x| x.id == id) {
+            it.name = name.clone();
+            found = Some(it.clone());
+            save_to_disk(&t);
+        }
+    }
+    match found {
+        Some(it) => {
+            crate::ws_relay::rename_credential(&id, &name);
             ApiResponse::ok(item_json(&it))
         }
         None => ApiResponse::fail("没有这条凭证"),

@@ -15,12 +15,16 @@ use super::file_view::FileViewModule;
 use super::light::LightModule;
 #[cfg(feature = "liman")]
 use super::liman::LimanModule;
+#[cfg(feature = "light")]
+use super::liman_alarm::LimanAlarmModule;
+#[cfg(feature = "lmbus")]
+use super::lmbus::LmbusModule;
 #[cfg(feature = "logs")]
 use super::logs::LogModule;
-#[cfg(feature = "pdf")]
-use super::pdf::PdfModule;
 #[cfg(feature = "mail")]
 use super::mail::MailModule;
+#[cfg(feature = "pdf")]
+use super::pdf::PdfModule;
 #[cfg(feature = "stubs")]
 use super::stub::{meta as stub_meta, StubModule};
 use super::WorkModule;
@@ -50,13 +54,20 @@ impl Registry {
         #[cfg(feature = "ai_usage")]
         modules.push(Box::new(AiUsageModule::new()));
 
-        // 真实接入：飞书灯控（默认已开通）
+        // 真实接入：飞书灯控与理文告警灯（默认已开通）
         #[cfg(feature = "light")]
-        modules.push(Box::new(LightModule::new()));
+        {
+            modules.push(Box::new(LightModule::new()));
+            modules.push(Box::new(LimanAlarmModule::new()));
+        }
 
         // 真实接入：理文提单（LM 账号自动登录 + MCP 服务）
         #[cfg(feature = "liman")]
         modules.push(Box::new(LimanModule::new()));
+
+        // 理文 LMBUS：WebSocket 客户端推送 + 七张业务表实时更新
+        #[cfg(feature = "lmbus")]
+        modules.push(Box::new(LmbusModule::new()));
 
         // 真实接入：PDF 批注（仿 WPS 的划词高亮 + 引线卡片）
         #[cfg(feature = "pdf")]
@@ -134,6 +145,9 @@ impl Registry {
     }
 
     pub fn get(&self, key: &str) -> Option<&dyn WorkModule> {
-        self.modules.iter().find(|m| m.meta().key == key).map(|m| m.as_ref())
+        self.modules
+            .iter()
+            .find(|m| m.meta().key == key)
+            .map(|m| m.as_ref())
     }
 }

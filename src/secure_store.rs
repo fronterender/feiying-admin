@@ -31,7 +31,9 @@ pub fn read_json(path: &Path) -> Option<Value> {
 pub fn write_text(path: &Path, text: &str) -> bool {
     let body = match crate::credentials::key() {
         Some(k) => match crate::credentials::encrypt(&k, text) {
-            Some((nonce, ct)) => serde_json::json!({ "v": "enc1", "nonce": nonce, "ct": ct }).to_string(),
+            Some((nonce, ct)) => {
+                serde_json::json!({ "v": "enc1", "nonce": nonce, "ct": ct }).to_string()
+            }
             None => text.to_string(),
         },
         None => text.to_string(),
@@ -68,7 +70,9 @@ pub fn open_line(line: &str) -> Option<String> {
 
 /// 启动时把历史明文文件就地转成密文（已经加密的直接跳过）。
 pub fn migrate_file(path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else { return false };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
     if serde_json::from_str::<Value>(&raw)
         .ok()
         .and_then(|v| v.get("v").and_then(|x| x.as_str()).map(|s| s == "enc1"))

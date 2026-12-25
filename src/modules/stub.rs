@@ -3,7 +3,7 @@
 //! 已开通的占位模块进入工作台后提示「开发中」；未开通模块仅用于展示开通流程。
 use async_trait::async_trait;
 
-use super::{ModuleMeta, ModuleContext, ModuleError, WorkModule};
+use super::{ModuleContext, ModuleError, ModuleMeta, WorkModule};
 
 /// 由元数据构造的占位模块。
 pub struct StubModule {

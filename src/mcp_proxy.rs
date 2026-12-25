@@ -169,7 +169,9 @@ pub struct CfgReq {
 
 pub async fn save_cfg(Json(req): Json<CfgReq>) -> Json<ApiResponse<Value>> {
     let upstream = req.upstream.trim().to_string();
-    if req.enabled.unwrap_or(true) && !(upstream.starts_with("http://") || upstream.starts_with("https://")) {
+    if req.enabled.unwrap_or(true)
+        && !(upstream.starts_with("http://") || upstream.starts_with("https://"))
+    {
         return ApiResponse::fail("上游地址要以 http:// 或 https:// 开头");
     }
     let mut headers = HashMap::new();
@@ -195,7 +197,12 @@ pub async fn save_cfg(Json(req): Json<CfgReq>) -> Json<ApiResponse<Value>> {
 
 // ---------------- 转发 ----------------
 
-const PASS_HEADERS: [&str; 4] = ["mcp-session-id", "mcp-protocol-version", "accept", "content-type"];
+const PASS_HEADERS: [&str; 4] = [
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "accept",
+    "content-type",
+];
 
 pub async fn relay(headers: HeaderMap, body: Bytes) -> Response {
     forward(reqwest::Method::POST, headers, body).await
@@ -225,7 +232,11 @@ async fn forward(method_http: reqwest::Method, headers: HeaderMap, body: Bytes) 
     let req_text = String::from_utf8_lossy(&body).to_string();
     let method = serde_json::from_slice::<Value>(&body)
         .ok()
-        .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(|s| s.to_string()))
+        .and_then(|v| {
+            v.get("method")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_else(|| method_http.as_str().to_string());
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
@@ -233,7 +244,15 @@ async fn forward(method_http: reqwest::Method, headers: HeaderMap, body: Bytes) 
     {
         Ok(c) => c,
         Err(e) => {
-            record(&method, 0, 0, &req_text, "", &cfg.upstream, &format!("客户端创建失败：{e}"));
+            record(
+                &method,
+                0,
+                0,
+                &req_text,
+                "",
+                &cfg.upstream,
+                &format!("客户端创建失败：{e}"),
+            );
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
                 .header("content-type", "application/json")
@@ -259,7 +278,11 @@ async fn forward(method_http: reqwest::Method, headers: HeaderMap, body: Bytes) 
         Ok(r) => r,
         Err(e) => {
             let ms = t0.elapsed().as_millis() as i64;
-            let err = if e.is_timeout() { "上游超时（60 秒）".to_string() } else { format!("{e}") };
+            let err = if e.is_timeout() {
+                "上游超时（60 秒）".to_string()
+            } else {
+                format!("{e}")
+            };
             record(&method, 0, ms, &req_text, "", &cfg.upstream, &err);
             let msg = json!({
                 "jsonrpc": "2.0", "id": Value::Null,
@@ -287,7 +310,15 @@ async fn forward(method_http: reqwest::Method, headers: HeaderMap, body: Bytes) 
     let bytes = resp.bytes().await.unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes).to_string();
     let ms = t0.elapsed().as_millis() as i64;
-    record(&method, status.as_u16(), ms, &req_text, &text, &cfg.upstream, "");
+    record(
+        &method,
+        status.as_u16(),
+        ms,
+        &req_text,
+        &text,
+        &cfg.upstream,
+        "",
+    );
     let mut builder = Response::builder()
         .status(status)
         .header("content-type", ct);
@@ -315,8 +346,12 @@ pub async fn logs(Query(q): Query<LogQuery>) -> Json<ApiResponse<Value>> {
     let kw = q.q.trim().to_lowercase();
     let mut items: Vec<Value> = Vec::new();
     for line in read_lines().iter().rev() {
-        let Some(t) = secure_store::open_line(line) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+        let Some(t) = secure_store::open_line(line) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&t) else {
+            continue;
+        };
         if !kw.is_empty() {
             let hay = format!(
                 "{} {} {} {}",
@@ -333,6 +368,12 @@ pub async fn logs(Query(q): Query<LogQuery>) -> Json<ApiResponse<Value>> {
         items.push(v);
     }
     let total = items.len();
-    let page: Vec<Value> = items.into_iter().skip(offset).take(limit.clamp(1, 200)).collect();
-    ApiResponse::ok(json!({ "items": page, "total": total, "offset": offset, "limit": limit, "dir": logs_path().display().to_string() }))
+    let page: Vec<Value> = items
+        .into_iter()
+        .skip(offset)
+        .take(limit.clamp(1, 200))
+        .collect();
+    ApiResponse::ok(
+        json!({ "items": page, "total": total, "offset": offset, "limit": limit, "dir": logs_path().display().to_string() }),
+    )
 }

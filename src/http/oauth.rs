@@ -90,27 +90,62 @@ pub fn restore_from_disk() {
     let Some(v) = crate::secure_store::read_json(&store_file()) else {
         return;
     };
-    let arr = v.get("sessions").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let arr = v
+        .get("sessions")
+        .and_then(|a| a.as_array())
+        .cloned()
+        .unwrap_or_default();
     if let Ok(mut map) = sessions().lock() {
         for item in arr {
-            let app_id = item.get("app_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let token = item.get("access_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let app_id = item
+                .get("app_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let token = item
+                .get("access_token")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             if app_id.is_empty() || token.is_empty() {
                 continue;
             }
-            let state = item.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let key = if state.is_empty() { format!("disk-{app_id}") } else { state.clone() };
+            let state = item
+                .get("state")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let key = if state.is_empty() {
+                format!("disk-{app_id}")
+            } else {
+                state.clone()
+            };
             map.insert(
                 key,
                 Session {
                     state,
                     app_id,
                     token,
-                    name: item.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    open_id: item.get("open_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    name: item
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    open_id: item
+                        .get("open_id")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
                     expires_at: item.get("expires_at").and_then(|x| x.as_i64()).unwrap_or(0),
-                    refresh_token: item.get("refresh_token").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-                    refresh_expires_at: item.get("refresh_expires_at").and_then(|x| x.as_i64()).unwrap_or(0),
+                    refresh_token: item
+                        .get("refresh_token")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    refresh_expires_at: item
+                        .get("refresh_expires_at")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0),
                 },
             );
         }
@@ -134,8 +169,7 @@ fn accounts_base() -> String {
 /// 默认回跳到平台首页：飞书把 code 带回 `http://127.0.0.1:8899/?code=&state=`，
 /// 由前端把 code 交给 /api/auth/oauth/exchange 换 token。
 fn redirect_uri() -> String {
-    std::env::var("PLATFORM_REDIRECT_URI")
-        .unwrap_or_else(|_| "http://127.0.0.1:8899".to_string())
+    std::env::var("PLATFORM_REDIRECT_URI").unwrap_or_else(|_| "http://127.0.0.1:8899".to_string())
 }
 
 /// state：时间纳秒 + 自增序号，仅作一次性标识，不承载业务数据。
@@ -150,18 +184,46 @@ fn new_state() -> String {
 }
 
 fn authorize_url(app_id: &str, state: &str, body: &Value) -> Result<String, String> {
-    let allowed=["offline_access","drive:drive","space:folder:create","search:docs:read","drive:drive.metadata:readonly","drive:drive:readonly","wiki:wiki:readonly","bitable:app","bitable:app:readonly","base:app:create","base:record:create","base:field:create","base:field:read","base:table:read"];
-    let mut scopes=vec!["offline_access".to_string()];
-    if let Some(items)=body.get("scopes") {
-        let items=items.as_array().ok_or("授权scope必须为字符串数组")?;
-        for item in items{let scope=item.as_str().ok_or("授权scope必须为字符串")?;
-            if !allowed.contains(&scope){return Err("授权范围不受支持，未创建授权请求".into());}
-            if !scopes.iter().any(|s|s==scope){scopes.push(scope.into());}
+    let allowed = [
+        "offline_access",
+        "drive:drive",
+        "space:folder:create",
+        "search:docs:read",
+        "drive:drive.metadata:readonly",
+        "drive:drive:readonly",
+        "wiki:wiki:readonly",
+        "bitable:app",
+        "bitable:app:readonly",
+        "base:app:create",
+        "base:record:create",
+        "base:field:create",
+        "base:field:read",
+        "base:table:read",
+    ];
+    let mut scopes = vec!["offline_access".to_string()];
+    if let Some(items) = body.get("scopes") {
+        let items = items.as_array().ok_or("授权scope必须为字符串数组")?;
+        for item in items {
+            let scope = item.as_str().ok_or("授权scope必须为字符串")?;
+            if !allowed.contains(&scope) {
+                return Err("授权范围不受支持，未创建授权请求".into());
+            }
+            if !scopes.iter().any(|s| s == scope) {
+                scopes.push(scope.into());
+            }
         }
     }
-    let mut url=reqwest::Url::parse(&format!("{}/open-apis/authen/v1/authorize",accounts_base())).map_err(|_|"授权服务器地址不合法")?;
-    url.query_pairs_mut().append_pair("client_id",app_id).append_pair("response_type","code")
-        .append_pair("redirect_uri",&redirect_uri()).append_pair("state",state).append_pair("scope",&scopes.join(" "));
+    let mut url = reqwest::Url::parse(&format!(
+        "{}/open-apis/authen/v1/authorize",
+        accounts_base()
+    ))
+    .map_err(|_| "授权服务器地址不合法")?;
+    url.query_pairs_mut()
+        .append_pair("client_id", app_id)
+        .append_pair("response_type", "code")
+        .append_pair("redirect_uri", &redirect_uri())
+        .append_pair("state", state)
+        .append_pair("scope", &scopes.join(" "));
     Ok(url.into())
 }
 
@@ -179,9 +241,9 @@ pub async fn start(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let cred_id=body.get("cred_id").and_then(|v|v.as_str()).unwrap_or("");
+    let cred_id = body.get("cred_id").and_then(|v| v.as_str()).unwrap_or("");
     let app_secret = if !cred_id.is_empty() {
-        crate::credentials::secret_for_cred(cred_id,&app_id).unwrap_or_default()
+        crate::credentials::secret_for_cred(cred_id, &app_id).unwrap_or_default()
     } else if app_secret.is_empty() {
         crate::credentials::secret_for(&app_id).unwrap_or_default()
     } else {
@@ -197,7 +259,10 @@ pub async fn start(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
         map.retain(|_, p| now - p.created < 1800);
     }
     let state = new_state();
-    let url=match authorize_url(&app_id,&state,&body){Ok(url)=>url,Err(e)=>return ApiResponse::fail(e)};
+    let url = match authorize_url(&app_id, &state, &body) {
+        Ok(url) => url,
+        Err(e) => return ApiResponse::fail(e),
+    };
     if let Ok(mut map) = pending().lock() {
         map.insert(
             state.clone(),
@@ -242,7 +307,10 @@ pub async fn tenant_token(
         app_secret
     };
     // 直接录 token 的 TAT/UAT 凭证：原样返回，不再换、不刷新
-    let cred_id = body.get("cred_id").and_then(|v| v.as_str()).unwrap_or_default();
+    let cred_id = body
+        .get("cred_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     match crate::credentials::direct_token(cred_id, &app_id) {
         Ok(Some((tok, exp))) => {
             let left = if exp > 0 {
@@ -274,10 +342,13 @@ pub async fn tenant_token(
         }));
     }
 
-    let cached = match crate::token_cache::tenant_token(&state.http, &app_id, &app_secret, &open_base()).await {
-        Ok(t) => t,
-        Err(e) => return ApiResponse::fail(e),
-    };
+    let cached =
+        match crate::token_cache::tenant_token(&state.http, &app_id, &app_secret, &open_base())
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => return ApiResponse::fail(e),
+        };
     ApiResponse::ok(json!({
         "app_id": app_id,
         "tenant_access_token": cached.token,
@@ -318,7 +389,11 @@ pub async fn callback(
                         open_id,
                         expires_at: now + t.expires_in,
                         refresh_token: t.refresh,
-                        refresh_expires_at: if t.refresh_expires_in > 0 { now + t.refresh_expires_in } else { 0 },
+                        refresh_expires_at: if t.refresh_expires_in > 0 {
+                            now + t.refresh_expires_in
+                        } else {
+                            0
+                        },
                     },
                 );
             }
@@ -368,7 +443,11 @@ pub async fn exchange(
                         open_id: open_id.clone(),
                         expires_at: now + t.expires_in,
                         refresh_token: t.refresh.clone(),
-                        refresh_expires_at: if t.refresh_expires_in > 0 { now + t.refresh_expires_in } else { 0 },
+                        refresh_expires_at: if t.refresh_expires_in > 0 {
+                            now + t.refresh_expires_in
+                        } else {
+                            0
+                        },
                     },
                 );
             }
@@ -390,59 +469,134 @@ static REFRESH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn refreshable(s: &Session, now: i64) -> bool {
     !s.refresh_token.is_empty() && (s.refresh_expires_at == 0 || s.refresh_expires_at > now)
 }
-async fn renew_selected<F, Fut>(app_id: &str, key: &str, threshold: i64, persist: bool, refresh: F) -> Result<Session, String>
-where F: FnOnce(String, String) -> Fut, Fut: std::future::Future<Output = Result<Tokens, String>> {
+async fn renew_selected<F, Fut>(
+    app_id: &str,
+    key: &str,
+    threshold: i64,
+    persist: bool,
+    refresh: F,
+) -> Result<Session, String>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Tokens, String>>,
+{
     let _gate = REFRESH_GATE.lock().await;
     let now = chrono::Utc::now().timestamp();
-    let s = sessions().lock().map_err(|_| "用户授权会话不可用")?.get(key).cloned().ok_or("当前用户授权不存在或已撤销，请在凭证管理中设置用户授权")?;
-    if key.is_empty() || s.app_id != app_id { return Err("用户授权与所选应用凭证不匹配".into()); }
-    if s.expires_at - now > threshold { return Ok(s); }
+    let s = sessions()
+        .lock()
+        .map_err(|_| "用户授权会话不可用")?
+        .get(key)
+        .cloned()
+        .ok_or("当前用户授权不存在或已撤销，请在凭证管理中设置用户授权")?;
+    if key.is_empty() || s.app_id != app_id {
+        return Err("用户授权与所选应用凭证不匹配".into());
+    }
+    if s.expires_at - now > threshold {
+        return Ok(s);
+    }
     if !refreshable(&s, now) {
-        return if s.expires_at > now + 30 { Ok(s) } else { Err("用户授权无法续期，请在凭证管理检查授权是否撤销或续期凭证已失效".into()) };
+        return if s.expires_at > now + 30 {
+            Ok(s)
+        } else {
+            Err("用户授权无法续期，请在凭证管理检查授权是否撤销或续期凭证已失效".into())
+        };
     }
     match refresh(s.app_id.clone(), s.refresh_token.clone()).await {
         Ok(t) => {
-            if t.access.is_empty() || t.expires_in <= 30 { return Err("续期未返回有效访问凭证，未使用过期凭证继续请求".into()); }
-            let mut out = s.clone(); let at = chrono::Utc::now().timestamp();
-            out.token = t.access; out.expires_at = at + t.expires_in;
-            if !t.refresh.is_empty() { out.refresh_token = t.refresh; }
-            if t.refresh_expires_in > 0 { out.refresh_expires_at = at + t.refresh_expires_in; }
+            if t.access.is_empty() || t.expires_in <= 30 {
+                return Err("续期未返回有效访问凭证，未使用过期凭证继续请求".into());
+            }
+            let mut out = s.clone();
+            let at = chrono::Utc::now().timestamp();
+            out.token = t.access;
+            out.expires_at = at + t.expires_in;
+            if !t.refresh.is_empty() {
+                out.refresh_token = t.refresh;
+            }
+            if t.refresh_expires_in > 0 {
+                out.refresh_expires_at = at + t.refresh_expires_in;
+            }
             {
                 let mut map = sessions().lock().map_err(|_| "用户授权会话不可用")?;
-                let current = map.get(key).ok_or("续期期间用户授权已撤销，未恢复被撤销的授权")?;
-                if current.app_id != s.app_id || current.token != s.token || current.refresh_token != s.refresh_token {
+                let current = map
+                    .get(key)
+                    .ok_or("续期期间用户授权已撤销，未恢复被撤销的授权")?;
+                if current.app_id != s.app_id
+                    || current.token != s.token
+                    || current.refresh_token != s.refresh_token
+                {
                     return Err("续期期间用户授权已改变，请重新读取当前授权状态".into());
                 }
                 map.insert(key.to_string(), out.clone());
             }
-            if persist { save_store(); }
+            if persist {
+                save_store();
+            }
             Ok(out)
         }
         Err(_) => {
             // A network failure is not evidence that the user needs to re-consent.
-            let current = sessions().lock().map_err(|_| "用户授权会话不可用")?.get(key).cloned().ok_or("用户授权已撤销")?;
-            if current.app_id == app_id && current.expires_at > chrono::Utc::now().timestamp() + 30 { Ok(current) }
-            else { Err("后台授权暂时无法续期，请检查网络与凭证管理的授权状态；未自动要求重新授权".into()) }
+            let current = sessions()
+                .lock()
+                .map_err(|_| "用户授权会话不可用")?
+                .get(key)
+                .cloned()
+                .ok_or("用户授权已撤销")?;
+            if current.app_id == app_id && current.expires_at > chrono::Utc::now().timestamp() + 30
+            {
+                Ok(current)
+            } else {
+                Err(
+                    "后台授权暂时无法续期，请检查网络与凭证管理的授权状态；未自动要求重新授权"
+                        .into(),
+                )
+            }
         }
     }
 }
-async fn renew(client: &reqwest::Client, app_id: &str, key: &str, threshold: i64) -> Result<Session, String> {
-    renew_selected(app_id, key, threshold, true, |app, rt| async move { refresh_token_of(client, &app, &rt).await }).await
+async fn renew(
+    client: &reqwest::Client,
+    app_id: &str,
+    key: &str,
+    threshold: i64,
+) -> Result<Session, String> {
+    renew_selected(app_id, key, threshold, true, |app, rt| async move {
+        refresh_token_of(client, &app, &rt).await
+    })
+    .await
 }
 /// Restore the application's existing user session and refresh silently if needed.
 async fn ensure_session(client: &reqwest::Client, app_id: &str) -> Result<Option<Session>, String> {
-    let key = sessions().lock().map_err(|_| "用户授权会话不可用")?.iter()
-        .filter(|(_, s)| s.app_id == app_id).max_by_key(|(_, s)| s.expires_at).map(|(k, _)| k.clone());
-    match key { Some(key) => renew(client, app_id, &key, 300).await.map(Some), None => Ok(None) }
+    let key = sessions()
+        .lock()
+        .map_err(|_| "用户授权会话不可用")?
+        .iter()
+        .filter(|(_, s)| s.app_id == app_id)
+        .max_by_key(|(_, s)| s.expires_at)
+        .map(|(k, _)| k.clone());
+    match key {
+        Some(key) => renew(client, app_id, &key, 300).await.map(Some),
+        None => Ok(None),
+    }
 }
 /// SAP reads the latest token of the exact selected session, including between batches.
-pub(crate) async fn scoped_user_token(client: &reqwest::Client, app_id: &str, state: &str) -> Result<String, String> {
+pub(crate) async fn scoped_user_token(
+    client: &reqwest::Client,
+    app_id: &str,
+    state: &str,
+) -> Result<String, String> {
     Ok(renew(client, app_id, state, 300).await?.token)
 }
 /// Stable identity for local file associations; OAuth state/token can rotate.
-pub(crate) async fn scoped_user_identity(client:&reqwest::Client,app_id:&str,state:&str)->Result<String,String>{
-    let user=renew(client,app_id,state,300).await?;
-    if user.open_id.is_empty(){return Err("用户授权缺少用户标识，请在凭证管理中核对授权后重试".into());}
+pub(crate) async fn scoped_user_identity(
+    client: &reqwest::Client,
+    app_id: &str,
+    state: &str,
+) -> Result<String, String> {
+    let user = renew(client, app_id, state, 300).await?;
+    if user.open_id.is_empty() {
+        return Err("用户授权缺少用户标识，请在凭证管理中核对授权后重试".into());
+    }
     Ok(user.open_id)
 }
 
@@ -497,10 +651,15 @@ pub async fn sessions_list() -> Json<ApiResponse<Value>> {
 }
 
 /// Cancel only a pending authorization attempt; never remove an existing user session.
-pub async fn cancel(Json(body):Json<Value>)->Json<ApiResponse<Value>>{
-    let state=body.get("state").and_then(|v|v.as_str()).unwrap_or("");
-    if state.is_empty(){return ApiResponse::fail("缺少待取消的授权请求");}
-    let removed=pending().lock().map(|mut m|m.remove(state).is_some()).unwrap_or(false);
+pub async fn cancel(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
+    let state = body.get("state").and_then(|v| v.as_str()).unwrap_or("");
+    if state.is_empty() {
+        return ApiResponse::fail("缺少待取消的授权请求");
+    }
+    let removed = pending()
+        .lock()
+        .map(|mut m| m.remove(state).is_some())
+        .unwrap_or(false);
     ApiResponse::ok(json!({"cancelled":removed}))
 }
 
@@ -522,7 +681,11 @@ pub async fn result(Query(q): Query<HashMap<String, String>>) -> Json<ApiRespons
             "auto_refresh": refreshable(&s, now),
         }));
     }
-    if pending().lock().map(|m| m.contains_key(&st)).unwrap_or(false) {
+    if pending()
+        .lock()
+        .map(|m| m.contains_key(&st))
+        .unwrap_or(false)
+    {
         return ApiResponse::ok(json!({ "status": "pending" }));
     }
     ApiResponse::ok(json!({ "status": "none" }))
@@ -584,19 +747,24 @@ async fn exchange_code(
         "用户授权",
         client.post(url).json(&payload),
         Some(payload.clone()),
-    ).await else {
+    )
+    .await
+    else {
         return Err("换取 token 失败：网络异常".to_string());
     };
     let t = parse_tokens(&text, "")?;
 
     let info_url = format!("{}/open-apis/authen/v1/user_info", open_base());
-    let Some((_status, text)) =
-        crate::api_log::send("用户授权", client.get(info_url).bearer_auth(&t.access), None).await
+    let Some((_status, text)) = crate::api_log::send(
+        "用户授权",
+        client.get(info_url).bearer_auth(&t.access),
+        None,
+    )
+    .await
     else {
         return Err("读取用户信息失败：网络异常".to_string());
     };
-    let info: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("解析用户信息失败：{e}"))?;
+    let info: Value = serde_json::from_str(&text).map_err(|e| format!("解析用户信息失败：{e}"))?;
     let name = info
         .get("data")
         .and_then(|d| d.get("name"))
@@ -615,8 +783,8 @@ async fn exchange_code(
 
 /// 解析 token 响应：飞书 v2 端点有的字段裸放在顶层，有的包在 `data` 里，两种都兼容。
 fn parse_tokens(text: &str, fallback_refresh: &str) -> Result<Tokens, String> {
-    let body: Value = serde_json::from_str(text)
-        .map_err(|e| format!("解析 token 响应失败：{e}"))?;
+    let body: Value =
+        serde_json::from_str(text).map_err(|e| format!("解析 token 响应失败：{e}"))?;
     let data = body.get("data").cloned().unwrap_or(Value::Null);
     let pick = |k: &str| -> String {
         body.get(k)
@@ -639,14 +807,24 @@ fn parse_tokens(text: &str, fallback_refresh: &str) -> Result<Tokens, String> {
             .or_else(|| body.get("msg").and_then(|v| v.as_str()))
             .unwrap_or("未返回 access_token");
         let code_field = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        return Err(format!("换取 user_access_token 失败（code {code_field}）：{msg}"));
+        return Err(format!(
+            "换取 user_access_token 失败（code {code_field}）：{msg}"
+        ));
     }
     let got = pick("refresh_token");
-    let refresh = if got.is_empty() { fallback_refresh.to_string() } else { got };
+    let refresh = if got.is_empty() {
+        fallback_refresh.to_string()
+    } else {
+        got
+    };
     Ok(Tokens {
         access,
         refresh,
-        expires_in: if num("expires_in") > 0 { num("expires_in") } else { 7200 },
+        expires_in: if num("expires_in") > 0 {
+            num("expires_in")
+        } else {
+            7200
+        },
         refresh_expires_in: num("refresh_token_expires_in"),
     })
 }
@@ -670,7 +848,9 @@ async fn refresh_token_of(
         "用户授权",
         client.post(url).json(&payload),
         Some(payload.clone()),
-    ).await else {
+    )
+    .await
+    else {
         return Err("刷新 token 失败：网络异常".to_string());
     };
     parse_tokens(&text, refresh_token)
@@ -678,59 +858,183 @@ async fn refresh_token_of(
 
 /// Background refresh and on-demand SAP requests share the same serialized renewal.
 pub async fn auto_refresh() {
-    let now=chrono::Utc::now().timestamp();
-    let targets:Vec<(String,String)>=sessions().lock().map(|m|m.iter()
-        .filter(|(_,s)|refreshable(s,now)&&s.expires_at-now<900)
-        .map(|(k,s)|(k.clone(),s.app_id.clone())).collect()).unwrap_or_default();
-    if targets.is_empty(){return;}
-    let client=reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().unwrap_or_else(|_|reqwest::Client::new());
-    for(key,app)in targets{if renew(&client,&app,&key,900).await.is_err(){eprintln!("[用户授权] 后台续期暂未完成，将保留原授权状态");}}
+    let now = chrono::Utc::now().timestamp();
+    let targets: Vec<(String, String)> = sessions()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, s)| refreshable(s, now) && s.expires_at - now < 900)
+                .map(|(k, s)| (k.clone(), s.app_id.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    for (key, app) in targets {
+        if renew(&client, &app, &key, 900).await.is_err() {
+            eprintln!("[用户授权] 后台续期暂未完成，将保留原授权状态");
+        }
+    }
 }
 
 #[cfg(test)]
 mod renewal_tests {
     use super::*;
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     fn fixture(key: &str, expires: i64, refresh_expires: i64) {
-        sessions().lock().unwrap().insert(key.into(), Session {state:key.into(),app_id:key.into(),token:"fixture-old".into(),name:"fixture".into(),open_id:String::new(),expires_at:expires,refresh_token:"fixture-refresh".into(),refresh_expires_at:refresh_expires});
+        sessions().lock().unwrap().insert(
+            key.into(),
+            Session {
+                state: key.into(),
+                app_id: key.into(),
+                token: "fixture-old".into(),
+                name: "fixture".into(),
+                open_id: String::new(),
+                expires_at: expires,
+                refresh_token: "fixture-refresh".into(),
+                refresh_expires_at: refresh_expires,
+            },
+        );
     }
-    #[test] fn authorize_url_preserves_required_offline_and_response_type(){
-        let url=authorize_url("fixture-app","fixture-state",&json!({"scopes":["offline_access","bitable:app","offline_access"]})).unwrap();
-        let parsed=reqwest::Url::parse(&url).unwrap();let q:HashMap<_,_>=parsed.query_pairs().into_owned().collect();
-        assert_eq!(q["response_type"],"code");assert_eq!(q["scope"],"offline_access bitable:app");assert_eq!(q["state"],"fixture-state");assert_eq!(q["redirect_uri"],redirect_uri());
-        assert!(authorize_url("fixture","state",&json!({"scopes":[123]})).is_err());assert!(authorize_url("fixture","state",&json!({"scopes":["unknown"]})).is_err());
+    #[test]
+    fn authorize_url_preserves_required_offline_and_response_type() {
+        let url = authorize_url(
+            "fixture-app",
+            "fixture-state",
+            &json!({"scopes":["offline_access","bitable:app","offline_access"]}),
+        )
+        .unwrap();
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let q: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["scope"], "offline_access bitable:app");
+        assert_eq!(q["state"], "fixture-state");
+        assert_eq!(q["redirect_uri"], redirect_uri());
+        assert!(authorize_url("fixture", "state", &json!({"scopes":[123]})).is_err());
+        assert!(authorize_url("fixture", "state", &json!({"scopes":["unknown"]})).is_err());
     }
-    #[test] fn authorize_url_supports_drive_write_scope(){
-        let url=authorize_url("fixture-app","fixture-state",&json!({"scopes":["offline_access","drive:drive","space:folder:create"]})).unwrap();
-        let u=reqwest::Url::parse(&url).unwrap();let q:HashMap<_,_>=u.query_pairs().into_owned().collect();assert_eq!(q["scope"],"offline_access drive:drive space:folder:create");
+    #[test]
+    fn authorize_url_supports_drive_write_scope() {
+        let url = authorize_url(
+            "fixture-app",
+            "fixture-state",
+            &json!({"scopes":["offline_access","drive:drive","space:folder:create"]}),
+        )
+        .unwrap();
+        let u = reqwest::Url::parse(&url).unwrap();
+        let q: HashMap<_, _> = u.query_pairs().into_owned().collect();
+        assert_eq!(q["scope"], "offline_access drive:drive space:folder:create");
     }
-    fn tokens()->Tokens{Tokens{access:"fixture-new".into(),refresh:"fixture-rotated".into(),expires_in:7200,refresh_expires_in:86400}}
-    fn remove(key:&str){sessions().lock().unwrap().remove(key);}
-    #[tokio::test] async fn expired_access_is_renewed_without_reconsent(){
-        let key="oauth-test-expired";let now=chrono::Utc::now().timestamp();fixture(key,now-60,now+86400);
-        let out=renew_selected(key,key,300,false,|_,rt|async move{assert_eq!(rt,"fixture-refresh");Ok(tokens())}).await.unwrap();
-        assert_eq!(out.token,"fixture-new");assert_eq!(out.refresh_token,"fixture-rotated");assert!(out.expires_at>now+7000);assert_eq!(out.state,key);remove(key);
+    fn tokens() -> Tokens {
+        Tokens {
+            access: "fixture-new".into(),
+            refresh: "fixture-rotated".into(),
+            expires_in: 7200,
+            refresh_expires_in: 86400,
+        }
     }
-    #[tokio::test] async fn background_and_requests_do_not_rotate_twice(){
-        let key="oauth-test-concurrent";let now=chrono::Utc::now().timestamp();fixture(key,now+20,now+86400);let calls=Arc::new(AtomicUsize::new(0));
-        let invoke=||{let n=calls.clone();renew_selected(key,key,300,false,move|_,_|async move{n.fetch_add(1,Ordering::SeqCst);tokio::task::yield_now().await;Ok(tokens())})};
-        let(a,b)=tokio::join!(invoke(),invoke());assert_eq!(a.unwrap().token,"fixture-new");assert_eq!(b.unwrap().token,"fixture-new");assert_eq!(calls.load(Ordering::SeqCst),1);remove(key);
+    fn remove(key: &str) {
+        sessions().lock().unwrap().remove(key);
     }
-    #[tokio::test] async fn unknown_refresh_expiry_is_not_assumed_expired(){
-        let key="oauth-test-unknown-ttl";fixture(key,chrono::Utc::now().timestamp()-1,0);assert_eq!(renew_selected(key,key,300,false,|_,_|async{Ok(tokens())}).await.unwrap().token,"fixture-new");remove(key);
+    #[tokio::test]
+    async fn expired_access_is_renewed_without_reconsent() {
+        let key = "oauth-test-expired";
+        let now = chrono::Utc::now().timestamp();
+        fixture(key, now - 60, now + 86400);
+        let out = renew_selected(key, key, 300, false, |_, rt| async move {
+            assert_eq!(rt, "fixture-refresh");
+            Ok(tokens())
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.token, "fixture-new");
+        assert_eq!(out.refresh_token, "fixture-rotated");
+        assert!(out.expires_at > now + 7000);
+        assert_eq!(out.state, key);
+        remove(key);
     }
-    #[tokio::test] async fn revoked_during_refresh_is_not_restored(){
-        let key="oauth-test-revoked";fixture(key,chrono::Utc::now().timestamp()-1,0);
-        let r=renew_selected(key,key,300,false,|_,_|async{remove(key);Ok(tokens())}).await;assert!(r.is_err());assert!(!sessions().lock().unwrap().contains_key(key));
+    #[tokio::test]
+    async fn background_and_requests_do_not_rotate_twice() {
+        let key = "oauth-test-concurrent";
+        let now = chrono::Utc::now().timestamp();
+        fixture(key, now + 20, now + 86400);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invoke = || {
+            let n = calls.clone();
+            renew_selected(key, key, 300, false, move |_, _| async move {
+                n.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                Ok(tokens())
+            })
+        };
+        let (a, b) = tokio::join!(invoke(), invoke());
+        assert_eq!(a.unwrap().token, "fixture-new");
+        assert_eq!(b.unwrap().token, "fixture-new");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        remove(key);
     }
-    #[tokio::test] async fn refresh_network_failure_keeps_live_session(){
-        let key="oauth-test-network";fixture(key,chrono::Utc::now().timestamp()+120,0);
-        assert_eq!(renew_selected(key,key,300,false,|_,_|async{Err("network".into())}).await.unwrap().token,"fixture-old");remove(key);
+    #[tokio::test]
+    async fn unknown_refresh_expiry_is_not_assumed_expired() {
+        let key = "oauth-test-unknown-ttl";
+        fixture(key, chrono::Utc::now().timestamp() - 1, 0);
+        assert_eq!(
+            renew_selected(key, key, 300, false, |_, _| async { Ok(tokens()) })
+                .await
+                .unwrap()
+                .token,
+            "fixture-new"
+        );
+        remove(key);
     }
-    #[tokio::test] async fn expired_refresh_and_wrong_app_do_not_send_requests(){
-        let key="oauth-test-invalid";let now=chrono::Utc::now().timestamp();fixture(key,now-60,now-1);
-        assert!(renew_selected(key,key,300,false,|_,_|async{panic!("must not refresh expired grant")}).await.is_err());
-        assert!(renew_selected("other-app",key,300,false,|_,_|async{panic!("must not switch identity")}).await.is_err());remove(key);
+    #[tokio::test]
+    async fn revoked_during_refresh_is_not_restored() {
+        let key = "oauth-test-revoked";
+        fixture(key, chrono::Utc::now().timestamp() - 1, 0);
+        let r = renew_selected(key, key, 300, false, |_, _| async {
+            remove(key);
+            Ok(tokens())
+        })
+        .await;
+        assert!(r.is_err());
+        assert!(!sessions().lock().unwrap().contains_key(key));
+    }
+    #[tokio::test]
+    async fn refresh_network_failure_keeps_live_session() {
+        let key = "oauth-test-network";
+        fixture(key, chrono::Utc::now().timestamp() + 120, 0);
+        assert_eq!(
+            renew_selected(key, key, 300, false, |_, _| async { Err("network".into()) })
+                .await
+                .unwrap()
+                .token,
+            "fixture-old"
+        );
+        remove(key);
+    }
+    #[tokio::test]
+    async fn expired_refresh_and_wrong_app_do_not_send_requests() {
+        let key = "oauth-test-invalid";
+        let now = chrono::Utc::now().timestamp();
+        fixture(key, now - 60, now - 1);
+        assert!(renew_selected(key, key, 300, false, |_, _| async {
+            panic!("must not refresh expired grant")
+        })
+        .await
+        .is_err());
+        assert!(renew_selected("other-app", key, 300, false, |_, _| async {
+            panic!("must not switch identity")
+        })
+        .await
+        .is_err());
+        remove(key);
     }
 }
 

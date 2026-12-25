@@ -87,8 +87,7 @@ pub fn save_config(v: &Value) -> Result<(), String> {
 
 /// 内置卡片模板：四类场景 × 本人版 / 上级版，编译进二进制，作为首次默认与「恢复默认」的来源。
 fn builtin_templates() -> Value {
-    serde_json::from_str(include_str!("blessing_templates.json"))
-        .unwrap_or_else(|_| json!({}))
+    serde_json::from_str(include_str!("blessing_templates.json")).unwrap_or_else(|_| json!({}))
 }
 
 fn templates_path() -> PathBuf {
@@ -157,7 +156,9 @@ fn default_config() -> Value {
     let mmdd = today.format("%m-%d").to_string();
     let today_s = today.format("%Y-%m-%d").to_string();
     let onboard = today_s.clone();
-    let years3 = (today - chrono::Duration::days(365 * 3 + 1)).format("%Y-%m-%d").to_string();
+    let years3 = (today - chrono::Duration::days(365 * 3 + 1))
+        .format("%Y-%m-%d")
+        .to_string();
 
     json!({
         "version": 2,
@@ -253,8 +254,9 @@ pub async fn tenant_token(ctx: &ModuleContext, app_id: &str) -> Result<String, M
         Ok(None) => {}
         Err(msg) => return Err(ModuleError::InvalidInput(msg)),
     }
-    let secret = crate::credentials::secret_for(app_id)
-        .ok_or_else(|| ModuleError::InvalidInput("这个凭证还没有保存密钥，请到「凭证管理」填写".to_string()))?;
+    let secret = crate::credentials::secret_for(app_id).ok_or_else(|| {
+        ModuleError::InvalidInput("这个凭证还没有保存密钥，请到「凭证管理」填写".to_string())
+    })?;
     crate::token_cache::tenant_token(&ctx.http, app_id, &secret, &open_base())
         .await
         .map(|t| t.token)
@@ -280,7 +282,9 @@ async fn api_get(ctx: &ModuleContext, token: &str, url: &str) -> Result<Value, M
     if code != 0 {
         return Err(ModuleError::InvalidInput(format!(
             "飞书返回错误 code {code}：{}",
-            v.get("msg").and_then(|x| x.as_str()).unwrap_or("（无描述）")
+            v.get("msg")
+                .and_then(|x| x.as_str())
+                .unwrap_or("（无描述）")
         )));
     }
     Ok(v)
@@ -339,7 +343,12 @@ pub async fn sync_departments(ctx: &ModuleContext, app_id: &str) -> Result<Value
             url.push_str(&format!("&page_token={page}"));
         }
         let v = api_get(ctx, &token, &url).await?;
-        for d in v.pointer("/data/items").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        for d in v
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
             let id = d
                 .get("open_department_id")
                 .or_else(|| d.get("department_id"))
@@ -356,8 +365,15 @@ pub async fn sync_departments(ctx: &ModuleContext, app_id: &str) -> Result<Value
                 "members": d.get("member_count").and_then(|x| x.as_i64()).unwrap_or(0),
             }));
         }
-        page = v.pointer("/data/page_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let more = v.pointer("/data/has_more").and_then(|x| x.as_bool()).unwrap_or(false);
+        page = v
+            .pointer("/data/page_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let more = v
+            .pointer("/data/has_more")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         if !more || page.is_empty() {
             break;
         }
@@ -367,9 +383,15 @@ pub async fn sync_departments(ctx: &ModuleContext, app_id: &str) -> Result<Value
         let a_root = a.get("id").and_then(|x| x.as_str()).unwrap_or("") == "0";
         let b_root = b.get("id").and_then(|x| x.as_str()).unwrap_or("") == "0";
         if a_root != b_root {
-            return if a_root { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+            return if a_root {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
         }
-        a.get("name").and_then(|x| x.as_str()).unwrap_or("")
+        a.get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
             .cmp(b.get("name").and_then(|x| x.as_str()).unwrap_or(""))
     });
     save_depts(app_id, &items);
@@ -388,7 +410,12 @@ pub async fn dept_members_from_cache(
     }
     let depts = match cached_depts(app_id) {
         Some(d) => d,
-        None => sync_departments(ctx, app_id).await?.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default(),
+        None => sync_departments(ctx, app_id)
+            .await?
+            .get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default(),
     };
     // 递归收集「本部门 + 所有下级部门」
     let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -474,8 +501,17 @@ pub async fn sync_user_groups(ctx: &ModuleContext, app_id: &str) -> Result<Value
             url.push_str(&format!("&page_token={page}"));
         }
         let v = api_get(ctx, &token, &url).await?;
-        for g in v.pointer("/data/items").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
-            let id = g.get("user_group_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        for g in v
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let id = g
+                .get("user_group_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             if id.is_empty() {
                 continue;
             }
@@ -486,14 +522,23 @@ pub async fn sync_user_groups(ctx: &ModuleContext, app_id: &str) -> Result<Value
                 "type": g.get("type").and_then(|x| x.as_i64()).unwrap_or(1),
             }));
         }
-        page = v.pointer("/data/page_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let more = v.pointer("/data/has_more").and_then(|x| x.as_bool()).unwrap_or(false);
+        page = v
+            .pointer("/data/page_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let more = v
+            .pointer("/data/has_more")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         if !more || page.is_empty() {
             break;
         }
     }
     items.sort_by(|a, b| {
-        a.get("name").and_then(|x| x.as_str()).unwrap_or("")
+        a.get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
             .cmp(b.get("name").and_then(|x| x.as_str()).unwrap_or(""))
     });
     save_user_groups(app_id, &items);
@@ -527,13 +572,25 @@ pub async fn user_group_members(
             url.push_str(&format!("&page_token={page}"));
         }
         let v = api_get(ctx, &token, &url).await?;
-        for u in v.pointer("/data/items").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+        for u in v
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
             if let Some(item) = user_item(&u) {
                 items.push(json!({ "openId": item["openId"], "name": item["name"], "avatar": item["avatar"], "deptName": item["deptName"] }));
             }
         }
-        page = v.pointer("/data/page_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let more = v.pointer("/data/has_more").and_then(|x| x.as_bool()).unwrap_or(false);
+        page = v
+            .pointer("/data/page_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let more = v
+            .pointer("/data/has_more")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         if !more || page.is_empty() {
             break;
         }
@@ -618,7 +675,11 @@ pub fn org_meta(app_id: &str) -> Value {
         .as_ref()
         .and_then(|v| v.get("map"))
         .and_then(|x| x.as_object())
-        .map(|o| o.values().filter(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false)).count())
+        .map(|o| {
+            o.values()
+                .filter(|v| v.as_str().map(|s| !s.is_empty()).unwrap_or(false))
+                .count()
+        })
         .unwrap_or(0);
     json!({
         "now": now,
@@ -635,7 +696,11 @@ fn merge_dept_ids(item: &mut Value, dept_id: &str) {
     let mut ids: Vec<String> = item
         .get("deptIds")
         .and_then(|x| x.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     // 飞书对部分成员只给 "0"（根部门占位），先清掉，改用真实部门 id
     ids.retain(|d| !d.is_empty() && d != "0");
@@ -647,7 +712,11 @@ fn merge_dept_ids(item: &mut Value, dept_id: &str) {
 
 /// 单个成员 → 页面用的精简结构
 fn user_item(u: &Value) -> Option<Value> {
-    let open_id = u.get("open_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let open_id = u
+        .get("open_id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     if open_id.is_empty() {
         return None;
     }
@@ -676,7 +745,13 @@ fn members_cache_path(app_id: &str) -> PathBuf {
     let safe: String = app_id
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if safe.is_empty() {
         return data_dir().join("blessing_org_members_none.json");
@@ -708,7 +783,10 @@ fn members_cache(app_id: &str) -> Vec<Value> {
     if !same_app {
         return Vec::new();
     }
-    v.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default()
+    v.get("items")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn save_members_cache(app_id: &str, items: &[Value]) {
@@ -721,7 +799,11 @@ fn save_members_cache(app_id: &str, items: &[Value]) {
 }
 
 /// 全部部门（含子部门）的 open_department_id，跳过确定没人的部门
-async fn all_dept_ids(ctx: &ModuleContext, token: &str, base: &str) -> Result<Vec<String>, ModuleError> {
+async fn all_dept_ids(
+    ctx: &ModuleContext,
+    token: &str,
+    base: &str,
+) -> Result<Vec<String>, ModuleError> {
     let mut out = Vec::new();
     let mut page = String::new();
     loop {
@@ -732,15 +814,31 @@ async fn all_dept_ids(ctx: &ModuleContext, token: &str, base: &str) -> Result<Ve
             url.push_str(&format!("&page_token={page}"));
         }
         let v = api_get(ctx, token, &url).await?;
-        for d in v.pointer("/data/items").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
-            let id = d.get("open_department_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        for d in v
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let id = d
+                .get("open_department_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             let count = d.get("member_count").and_then(|x| x.as_i64()).unwrap_or(0);
             if !id.is_empty() && count > 0 {
                 out.push(id);
             }
         }
-        page = v.pointer("/data/page_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let more = v.pointer("/data/has_more").and_then(|x| x.as_bool()).unwrap_or(false);
+        page = v
+            .pointer("/data/page_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let more = v
+            .pointer("/data/has_more")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         if !more || page.is_empty() {
             break;
         }
@@ -749,7 +847,12 @@ async fn all_dept_ids(ctx: &ModuleContext, token: &str, base: &str) -> Result<Ve
 }
 
 /// 某个部门的直属成员（分页）。返回 (成员, 是否完整)：请求失败重试两次，仍失败就标记不完整，避免把半份名单缓存下来
-async fn dept_members(ctx: &ModuleContext, token: &str, base: &str, dept: &str) -> (Vec<Value>, bool) {
+async fn dept_members(
+    ctx: &ModuleContext,
+    token: &str,
+    base: &str,
+    dept: &str,
+) -> (Vec<Value>, bool) {
     let mut out = Vec::new();
     let mut page = String::new();
     loop {
@@ -772,13 +875,24 @@ async fn dept_members(ctx: &ModuleContext, token: &str, base: &str, dept: &str) 
             }
         }
         let Some(v) = got else { return (out, false) };
-        let arr = v.pointer("/data/items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+        let arr = v
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
         if arr.is_empty() {
             break;
         }
         out.extend(arr);
-        page = v.pointer("/data/page_token").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let more = v.pointer("/data/has_more").and_then(|x| x.as_bool()).unwrap_or(false);
+        page = v
+            .pointer("/data/page_token")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let more = v
+            .pointer("/data/has_more")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
         if !more || page.is_empty() {
             break;
         }
@@ -888,7 +1002,9 @@ pub fn spawn_refresh_loop(http: std::sync::Arc<reqwest::Client>) {
                 set.drain().collect()
             };
             if apps.is_empty() {
-                if let Some((_id, _name, app_id)) = crate::credentials::saved_brief().into_iter().next() {
+                if let Some((_id, _name, app_id)) =
+                    crate::credentials::saved_brief().into_iter().next()
+                {
                     apps.push(app_id);
                 }
             }
@@ -908,7 +1024,10 @@ pub fn spawn_refresh_loop(http: std::sync::Arc<reqwest::Client>) {
             last_try = now;
             let ctx = ModuleContext { http: http.clone() };
             for app_id in apps {
-                println!("[refresh] 人员变动（入职 / 离职），刷新 {} 的通讯录", app_id);
+                println!(
+                    "[refresh] 人员变动（入职 / 离职），刷新 {} 的通讯录",
+                    app_id
+                );
                 match refresh_org(&ctx, &app_id).await {
                     Ok(v) => println!(
                         "[refresh] 完成：{} 人",
@@ -962,7 +1081,11 @@ pub async fn org_users(
                 .iter()
                 .map(|d| dept_members(ctx, &token, &base, d))
                 .collect();
-            for (idx, (list, ok)) in futures_util::future::join_all(futs).await.into_iter().enumerate() {
+            for (idx, (list, ok)) in futures_util::future::join_all(futs)
+                .await
+                .into_iter()
+                .enumerate()
+            {
                 complete = complete && ok;
                 let did = chunk[idx].as_str();
                 for u in list {
@@ -973,9 +1096,13 @@ pub async fn org_users(
                             Some(pos) => {
                                 // 已在别的部门出现过：把本次的部门归属并进去
                                 let extra = item["deptIds"].clone();
-                                if let Some(arr) = items[pos].get_mut("deptIds").and_then(|x| x.as_array_mut()) {
-                                    let mut have: std::collections::HashSet<String> =
-                                        arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                                if let Some(arr) =
+                                    items[pos].get_mut("deptIds").and_then(|x| x.as_array_mut())
+                                {
+                                    let mut have: std::collections::HashSet<String> = arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                        .collect();
                                     for e in extra.as_array().cloned().unwrap_or_default() {
                                         if let Some(d) = e.as_str() {
                                             if !d.is_empty() && have.insert(d.to_string()) {
@@ -1010,7 +1137,11 @@ pub async fn org_users(
             .to_string();
         let cache = birthdays_cache(&field_key);
         for it in items.iter_mut() {
-            let oid = it.get("openId").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let oid = it
+                .get("openId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             if let Some(b) = cache.get(&oid) {
                 if let Some(bs) = b.as_str() {
                     if !bs.is_empty() {
@@ -1023,7 +1154,12 @@ pub async fn org_users(
         let missing: Vec<String> = items
             .iter()
             .filter(|it| it.get("birthday").map(|b| b.is_null()).unwrap_or(true))
-            .map(|it| it.get("openId").and_then(|x| x.as_str()).unwrap_or("").to_string())
+            .map(|it| {
+                it.get("openId")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
             .filter(|s| !s.is_empty() && !cache.contains_key(s))
             .collect();
         if !missing.is_empty() && missing.len() <= 5000 {
@@ -1078,8 +1214,15 @@ pub async fn org_users(
                     if let Some(u) = v.pointer("/data/user") {
                         let has = u.get("custom_attrs").cloned().unwrap_or(Value::Null);
                         dbg["hasCustomAttrs"] = json!(u.get("custom_attrs").is_some());
-                        dbg["customAttrs"] = json!(serde_json::to_string(&has).unwrap_or_default().chars().take(280).collect::<String>());
-                        let keys: Vec<String> = u.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                        dbg["customAttrs"] = json!(serde_json::to_string(&has)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(280)
+                            .collect::<String>());
+                        let keys: Vec<String> = u
+                            .as_object()
+                            .map(|o| o.keys().cloned().collect())
+                            .unwrap_or_default();
                         dbg["userFields"] = json!(keys);
                     }
                 }
@@ -1099,7 +1242,12 @@ fn bd_mmdd(raw: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    let norm = s.replace('/', "-").replace('.', "-").replace('年', "-").replace('月', "-").replace("日", "");
+    let norm = s
+        .replace('/', "-")
+        .replace('.', "-")
+        .replace('年', "-")
+        .replace('月', "-")
+        .replace("日", "");
     let norm = norm.trim().trim_end_matches('-');
     if let Some(pos) = norm.rfind('-') {
         let day: u32 = norm[pos + 1..].trim().parse().ok()?;
@@ -1140,13 +1288,21 @@ fn ca_value_text(v: &Value) -> String {
         }
     }
     if let Some(arr) = v.as_array() {
-        let parts: Vec<String> = arr.iter().map(ca_value_text).filter(|x| !x.trim().is_empty()).collect();
+        let parts: Vec<String> = arr
+            .iter()
+            .map(ca_value_text)
+            .filter(|x| !x.trim().is_empty())
+            .collect();
         if !parts.is_empty() {
             return parts.join(",");
         }
     }
     let t = v.to_string();
-    if t == "null" { String::new() } else { t }
+    if t == "null" {
+        String::new()
+    } else {
+        t
+    }
 }
 
 fn birthday_from_user(u: &Value, field_key: &str) -> Option<String> {
@@ -1198,7 +1354,11 @@ fn birthday_from_user(u: &Value, field_key: &str) -> Option<String> {
         for a in arr.iter() {
             let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
             let lname = name.to_lowercase();
-            if !(name.contains("出生") || name.contains("生日") || lname.contains("birth") || lname.contains("dob")) {
+            if !(name.contains("出生")
+                || name.contains("生日")
+                || lname.contains("birth")
+                || lname.contains("dob"))
+            {
                 continue;
             }
             let val = a
@@ -1235,8 +1395,17 @@ async fn birthday_lookup(
             continue;
         };
         let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
-        for u in v.pointer("/data/items").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
-            let oid = u.get("open_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        for u in v
+            .pointer("/data/items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+        {
+            let oid = u
+                .get("open_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
             if oid.is_empty() {
                 continue;
             }
@@ -1262,7 +1431,10 @@ fn birthdays_cache(field_key: &str) -> serde_json::Map<String, Value> {
                 .map(|ts| chrono::Local::now().timestamp_millis() - ts < 2 * 60 * 60 * 1000)
                 .unwrap_or(false);
             if fresh {
-                v.get("map").and_then(|m| m.as_object()).cloned().unwrap_or_default()
+                v.get("map")
+                    .and_then(|m| m.as_object())
+                    .cloned()
+                    .unwrap_or_default()
             } else {
                 serde_json::Map::new()
             }
@@ -1346,14 +1518,21 @@ pub fn ingest_event(app_id: &str, event: &str, payload: &Value) {
     if open_id.is_empty() {
         return;
     }
-    let name = obj.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let name = obj
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
     let dept_ids = obj.get("department_ids").cloned().unwrap_or(json!([]));
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
 
     let mut list: Vec<Value> = crate::secure_store::read_json(&onboard_path())
         .and_then(|v| serde_json::from_value::<Vec<Value>>(v).ok())
         .unwrap_or_default();
-    if list.iter().any(|x| x.get("openId").and_then(|v| v.as_str()) == Some(open_id.as_str())) {
+    if list
+        .iter()
+        .any(|x| x.get("openId").and_then(|v| v.as_str()) == Some(open_id.as_str()))
+    {
         return;
     }
     list.insert(
@@ -1380,9 +1559,18 @@ pub fn history_list(days: i64, limit: usize) -> Value {
         .into_iter()
         .filter(|r| r["t"].as_i64().unwrap_or(0) >= since)
         .collect();
-    let sent = all.iter().filter(|r| r["status"].as_str() == Some("sent")).count();
-    let failed = all.iter().filter(|r| r["status"].as_str() == Some("failed")).count();
-    let recalled = all.iter().filter(|r| r["status"].as_str() == Some("recalled")).count();
+    let sent = all
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("sent"))
+        .count();
+    let failed = all
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("failed"))
+        .count();
+    let recalled = all
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("recalled"))
+        .count();
     let items: Vec<Value> = all.into_iter().take(limit.clamp(1, 500)).collect();
     json!({
         "items": items,
@@ -1405,18 +1593,26 @@ pub async fn list_chats(ctx: &ModuleContext, app_id: &str) -> Result<Value, Modu
     let token = match crate::credentials::direct_token("", app_id) {
         Ok(Some((t, _exp))) => t,
         Ok(None) => {
-            let secret = crate::credentials::secret_for(app_id)
-                .ok_or_else(|| ModuleError::InvalidInput("这个凭证还没有保存密钥，请到「凭证管理」填写".to_string()))?;
+            let secret = crate::credentials::secret_for(app_id).ok_or_else(|| {
+                ModuleError::InvalidInput(
+                    "这个凭证还没有保存密钥，请到「凭证管理」填写".to_string(),
+                )
+            })?;
             let payload = json!({ "app_id": app_id, "app_secret": secret });
             let Some((_status, text)) = crate::api_log::send(
                 "凭证",
                 ctx.http
-                    .post(format!("{base}/open-apis/auth/v3/tenant_access_token/internal"))
+                    .post(format!(
+                        "{base}/open-apis/auth/v3/tenant_access_token/internal"
+                    ))
                     .json(&payload),
                 Some(payload.clone()),
-            ).await
+            )
+            .await
             else {
-                return Err(ModuleError::InvalidInput("换取 tenant token 失败：网络异常".to_string()));
+                return Err(ModuleError::InvalidInput(
+                    "换取 tenant token 失败：网络异常".to_string(),
+                ));
             };
             let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
             let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
@@ -1437,12 +1633,17 @@ pub async fn list_chats(ctx: &ModuleContext, app_id: &str) -> Result<Value, Modu
     let Some((_status, text)) = crate::api_log::send(
         "群组",
         ctx.http
-            .get(format!("{base}/open-apis/im/v1/chats?page_size=100&user_id_type=open_id"))
+            .get(format!(
+                "{base}/open-apis/im/v1/chats?page_size=100&user_id_type=open_id"
+            ))
             .bearer_auth(&token),
         None,
-    ).await
+    )
+    .await
     else {
-        return Err(ModuleError::InvalidInput("拉取群列表失败：网络异常".to_string()));
+        return Err(ModuleError::InvalidInput(
+            "拉取群列表失败：网络异常".to_string(),
+        ));
     };
     let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
     let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
@@ -1492,7 +1693,9 @@ pub async fn recall(
         return Err(ModuleError::InvalidInput("缺少 message_id".to_string()));
     }
     if token.trim().is_empty() {
-        return Err(ModuleError::InvalidInput("缺少可用的 access token".to_string()));
+        return Err(ModuleError::InvalidInput(
+            "缺少可用的 access token".to_string(),
+        ));
     }
     let base = std::env::var("FEISHU_OPEN_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
     let base = base.trim_end_matches('/').to_string();
@@ -1504,9 +1707,12 @@ pub async fn recall(
             .bearer_auth(token)
             .header("Content-Type", "application/json; charset=utf-8"),
         None,
-    ).await
+    )
+    .await
     else {
-        return Err(ModuleError::InvalidInput("撤回请求失败：网络异常".to_string()));
+        return Err(ModuleError::InvalidInput(
+            "撤回请求失败：网络异常".to_string(),
+        ));
     };
     let v: Value = serde_json::from_str(&text).unwrap_or(json!({}));
     let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
@@ -1579,7 +1785,10 @@ impl WorkModule for BlessingModule {
             return Err(ModuleError::InvalidInput("没有需要发送的卡片".to_string()));
         }
 
-        let dry_run = input.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+        let dry_run = input
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let base = std::env::var("FEISHU_OPEN_BASE").unwrap_or_else(|_| DEFAULT_BASE.to_string());
         let base = base.trim_end_matches('/').to_string();
 
@@ -1599,12 +1808,36 @@ impl WorkModule for BlessingModule {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            let scene = m.get("scene").and_then(|v| v.as_str()).unwrap_or("onboard").to_string();
-            let to = m.get("to").and_then(|v| v.as_str()).unwrap_or("self").to_string();
-            let name = m.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let title = m.get("title").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            let identity = m.get("identity").and_then(|v| v.as_str()).unwrap_or("app").to_string();
-            let app_id = m.get("appId").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+            let scene = m
+                .get("scene")
+                .and_then(|v| v.as_str())
+                .unwrap_or("onboard")
+                .to_string();
+            let to = m
+                .get("to")
+                .and_then(|v| v.as_str())
+                .unwrap_or("self")
+                .to_string();
+            let name = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let title = m
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let identity = m
+                .get("identity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("app")
+                .to_string();
+            let app_id = m
+                .get("appId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
             let card = m.get("card").cloned().unwrap_or(Value::Null);
 
             let (receive_id, receive_type) = if !chat_id.is_empty() {
@@ -1614,17 +1847,36 @@ impl WorkModule for BlessingModule {
             };
             if receive_id.is_empty() {
                 failed += 1;
-                let rec = history_record(&scene, &to, &name, &title, &identity, &app_id, "", &receive_id, "failed",
-                    if chat_id.is_empty() { "缺少 open_id" } else { "缺少 chat_id" }, &card);
+                let rec = history_record(
+                    &scene,
+                    &to,
+                    &name,
+                    &title,
+                    &identity,
+                    &app_id,
+                    "",
+                    &receive_id,
+                    "failed",
+                    if chat_id.is_empty() {
+                        "缺少 open_id"
+                    } else {
+                        "缺少 chat_id"
+                    },
+                    &card,
+                );
                 append_history(rec);
-                items.push(json!({ "open_id": "", "name": name, "scene": scene, "to": to,
-                    "ok": false, "message": "缺少接收人 open_id / chat_id" }));
+                items.push(
+                    json!({ "open_id": "", "name": name, "scene": scene, "to": to,
+                    "ok": false, "message": "缺少接收人 open_id / chat_id" }),
+                );
                 continue;
             }
             if dry_run {
                 sent += 1;
-                items.push(json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
-                    "ok": true, "dry_run": true, "card": card }));
+                items.push(
+                    json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
+                    "ok": true, "dry_run": true, "card": card }),
+                );
                 continue;
             }
 
@@ -1633,7 +1885,8 @@ impl WorkModule for BlessingModule {
                 "msg_type": "interactive",
                 "content": card.to_string()
             });
-            let send_url = format!("{base}/open-apis/im/v1/messages?receive_id_type={receive_type}");
+            let send_url =
+                format!("{base}/open-apis/im/v1/messages?receive_id_type={receive_type}");
             let resp = crate::api_log::send(
                 "发送",
                 ctx.http
@@ -1642,7 +1895,8 @@ impl WorkModule for BlessingModule {
                     .header("Content-Type", "application/json; charset=utf-8")
                     .json(&body),
                 Some(body.clone()),
-            ).await;
+            )
+            .await;
 
             match resp {
                 Some((_status, text)) => {
@@ -1650,27 +1904,73 @@ impl WorkModule for BlessingModule {
                     let code = v.get("code").and_then(|x| x.as_i64()).unwrap_or(-1);
                     if code == 0 {
                         sent += 1;
-                        let mid = v.pointer("/data/message_id").and_then(|x| x.as_str()).unwrap_or("");
-                        append_history(history_record(&scene, &to, &name, &title, &identity, &app_id, mid, &receive_id,
-                            "sent", "", &card));
-                        items.push(json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
-                            "ok": true, "message_id": mid }));
+                        let mid = v
+                            .pointer("/data/message_id")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        append_history(history_record(
+                            &scene,
+                            &to,
+                            &name,
+                            &title,
+                            &identity,
+                            &app_id,
+                            mid,
+                            &receive_id,
+                            "sent",
+                            "",
+                            &card,
+                        ));
+                        items.push(
+                            json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
+                            "ok": true, "message_id": mid }),
+                        );
                     } else {
                         failed += 1;
-                        let msg = v.get("msg").and_then(|x| x.as_str()).unwrap_or(text.as_str()).to_string();
-                        append_history(history_record(&scene, &to, &name, &title, &identity, &app_id, "", &receive_id,
-                            "failed", &msg, &card));
-                        items.push(json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
-                            "ok": false, "code": code, "message": msg }));
+                        let msg = v
+                            .get("msg")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(text.as_str())
+                            .to_string();
+                        append_history(history_record(
+                            &scene,
+                            &to,
+                            &name,
+                            &title,
+                            &identity,
+                            &app_id,
+                            "",
+                            &receive_id,
+                            "failed",
+                            &msg,
+                            &card,
+                        ));
+                        items.push(
+                            json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
+                            "ok": false, "code": code, "message": msg }),
+                        );
                     }
                 }
                 None => {
                     failed += 1;
                     let msg = "网络错误：请求没有发出去".to_string();
-                    append_history(history_record(&scene, &to, &name, &title, &identity, &app_id, "", &receive_id,
-                        "failed", &msg, &card));
-                    items.push(json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
-                        "ok": false, "message": msg }));
+                    append_history(history_record(
+                        &scene,
+                        &to,
+                        &name,
+                        &title,
+                        &identity,
+                        &app_id,
+                        "",
+                        &receive_id,
+                        "failed",
+                        &msg,
+                        &card,
+                    ));
+                    items.push(
+                        json!({ "open_id": receive_id, "name": name, "scene": scene, "to": to,
+                        "ok": false, "message": msg }),
+                    );
                 }
             }
         }

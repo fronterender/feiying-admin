@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,65 @@ fn config_path() -> PathBuf {
 
 fn log_path() -> PathBuf {
     data_dir().join("light_log.jsonl")
+}
+
+/// 记录每一次实际收到的飞书推送（含重推），与是否命中灯控配置、是否下发解耦。
+pub fn log_push(
+    app_id: &str,
+    app_name: &str,
+    cred_id: &str,
+    event_type: &str,
+    payload: &Value,
+    raw_payload: &str,
+) {
+    let now = chrono::Local::now();
+    let event = payload.get("event").cloned().unwrap_or(Value::Null);
+    let file_token = event
+        .get("file_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let table_id = event.get("table_id").and_then(|v| v.as_str()).unwrap_or("");
+    let cfg = load_config();
+    // 推送记录只按文档和数据表归属；App ID 是否已保存由实际下发入口统一校验。
+    let matched = all_documents(&cfg)
+        .into_iter()
+        .find(|b| document_matches(b, file_token, table_id));
+    let base_type = if !event_type.contains("bitable_record_changed") {
+        "非多维表格"
+    } else if let Some(b) = matched {
+        if b.wiki_token.trim().is_empty() {
+            "云盘"
+        } else {
+            "知识库"
+        }
+    } else {
+        "多维表格（未绑定）"
+    };
+    log_entry(&json!({
+        "t": now.timestamp_millis(),
+        "time": now.format("%Y-%m-%d %H:%M:%S").to_string(),
+        "kind": "push",
+        "ok": true,
+        "note": "已接收",
+        "app_id": app_id,
+        "app_name": app_name,
+        "cred_id": cred_id,
+        "event_type": event_type,
+        "base_type": base_type,
+        "file_token": file_token,
+        "table_id": table_id,
+        "payload": payload,
+        "raw_payload": raw_payload,
+    }));
+}
+
+/// 清空下发 / 心跳记录日志（保留文件本身，不删配置）。
+pub fn clear_logs() {
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(log_path());
 }
 
 /// 一台报警灯（一台串口服务器背后挂一只 YX02S）。
@@ -89,6 +148,11 @@ impl LightDevice {
         format!("{}:{}", self.host.trim(), self.port)
     }
 
+    /// 对外展示名：名称为空时回退地址。同步到多维表格选项时用这个标签。
+    pub fn label(&self) -> String {
+        self.display_name()
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.clamp(200, 15000))
     }
@@ -102,20 +166,174 @@ impl LightDevice {
     }
 }
 
+/// 多维表格选项字段同步配置：把设备列表全量对齐到指定选项字段的选项清单。
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct BaseSyncConfig {
+    /// 是否启用设备变化自动同步。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 凭证 id（credentials 表内 id），用于读取密钥；运行关联使用下面的 app_id。
+    #[serde(default)]
+    pub credential: String,
+    /// 飞书应用 App ID：多维表格绑定与接收推送的统一关联键。
+    #[serde(default)]
+    pub app_id: String,
+    /// 访问身份：`app` = 应用凭证（tenant_access_token，默认）；`user` = 用户凭证（OAuth user token）。
+    #[serde(default)]
+    pub credential_type: String,
+    /// 用户 OAuth state（走用户身份访问 Base）。
+    #[serde(default)]
+    pub state: String,
+    /// 多维表格真实 app_token（Bitable API 使用；Wiki 来源时为节点的 obj_token）。
+    #[serde(default)]
+    pub app_token: String,
+    /// Wiki 来源节点 token。非空时，订阅前必须重新通过该节点获取 obj_token。
+    #[serde(default)]
+    pub wiki_token: String,
+    /// 数据表 table_id。
+    #[serde(default)]
+    pub table_id: String,
+    /// 设备名字段 field_id：记录行用它的值匹配本地设备。
+    #[serde(default)]
+    pub device_field_id: String,
+    /// 设备名字段名（回显用）。
+    #[serde(default)]
+    pub device_field_name: String,
+    /// 指令字段 field_id：行内动作指令（灯光词或曲目号，自动识别类型）。
+    #[serde(default)]
+    pub cmd_field_id: String,
+    /// 指令字段名（回显用）。
+    #[serde(default)]
+    pub cmd_field_name: String,
+    /// 持续时间字段 field_id：动作时长（秒）。>0 整数到期自动关闭；0 / 空 / 非正整数表示循环执行不停止（停止 / 暂停 / 继续播放不计时）。
+    #[serde(default)]
+    pub duration_field_id: String,
+    /// 持续时间字段名（回显用）。
+    #[serde(default)]
+    pub duration_field_name: String,
+    /// 本地选项缓存：field_id -> (option id -> 选项文案)。事件体单选回传的是 option id，
+    /// 事件解析直接用这份缓存映射文案，不再回查多维表格字段清单。
+    #[serde(default)]
+    pub field_options: HashMap<String, HashMap<String, String>>,
+    /// 保存时是否自动订阅该多维表格的云文档事件通知，默认开启。
+    #[serde(default = "default_subscribe_doc")]
+    pub subscribe_doc: bool,
+    /// 最近一次同步时间戳（秒），0 = 从未同步。
+    #[serde(default)]
+    pub last_sync: i64,
+    /// 最近一次同步结果摘要。
+    #[serde(default)]
+    pub last_result: String,
+}
+
+fn default_subscribe_doc() -> bool {
+    true
+}
+
+/// 多维表格区域判定联动配置：监控区域字段 / 点字段，记录变更后逐行判定并把 1/0 回写结果字段。
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct RegionSyncConfig {
+    /// 是否启用区域判定联动。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 凭证 id（credentials 表内 id），用于读取密钥；运行关联使用下面的 app_id。
+    #[serde(default)]
+    pub credential: String,
+    /// 飞书应用 App ID：多维表格绑定与接收推送的统一关联键。
+    #[serde(default)]
+    pub app_id: String,
+    /// 访问身份：`app` = 应用凭证（tenant_access_token，默认）；`user` = 用户凭证（OAuth user token）。
+    #[serde(default)]
+    pub credential_type: String,
+    /// 用户 OAuth state（走用户身份访问 Base）。
+    #[serde(default)]
+    pub state: String,
+    /// 多维表格 app_token（Wiki 来源保存解析后的真实 obj_token）。
+    #[serde(default)]
+    pub app_token: String,
+    /// `/wiki/` 链接对应的知识库节点 token；云盘来源为空。
+    #[serde(default)]
+    pub wiki_token: String,
+    /// 用户粘贴的原始多维表格链接，用于页面回显。
+    #[serde(default)]
+    pub source_url: String,
+    /// 数据表 table_id。
+    #[serde(default)]
+    pub table_id: String,
+    /// 区域顶点字段 field_id：单元格内为 JSON 数组 `[[x,y],[x,y],...]`。
+    #[serde(default)]
+    pub region_field_id: String,
+    /// 区域顶点字段名（回显用）。
+    #[serde(default)]
+    pub region_field_name: String,
+    /// 点字段 field_id：单元格内为 `[x,y]`。
+    #[serde(default)]
+    pub point_field_id: String,
+    /// 点字段名（回显用）。
+    #[serde(default)]
+    pub point_field_name: String,
+    /// 判定结果字段 field_id：数字列，回写 1（在内）/ 0（在外）。
+    #[serde(default)]
+    pub result_field_id: String,
+    /// 判定结果字段名（回显用）。
+    #[serde(default)]
+    pub result_field_name: String,
+    /// 保存时是否自动订阅该多维表格的云文档事件通知，默认开启。
+    #[serde(default = "default_subscribe_doc")]
+    pub subscribe_doc: bool,
+    /// 最近一次判定回写时间戳（秒），0 = 从未执行。
+    #[serde(default)]
+    pub last_sync: i64,
+    /// 最近一次执行结果摘要。
+    #[serde(default)]
+    pub last_result: String,
+}
+
+/// 自动重连配置：开启后，心跳连续两次失败的设备按设定的分钟间隔自动尝试重连。
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ReconnectConfig {
+    /// 是否开启自动重连（仅针对心跳两次失败掉线的设备）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 重连间隔（分钟），取值 1–30，默认 1。
+    #[serde(default)]
+    pub interval_min: u32,
+}
+
+impl Default for ReconnectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_min: 15,
+        }
+    }
+}
+
+impl ReconnectConfig {
+    /// 归一化后的重连间隔：分钟夹取到 1–30。
+    pub fn interval(&self) -> Duration {
+        let m = self.interval_min.clamp(1, 30);
+        Duration::from_secs(m as u64 * 60)
+    }
+}
+
 /// 灯控配置（落 `.platform_data/light_config.json`）。
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct LightConfig {
     #[serde(default)]
     pub devices: Vec<LightDevice>,
-    /// 消息触发开关。
+    /// 当前页面正在编辑的多维表格配置。
     #[serde(default)]
-    pub feishu_enabled: bool,
-    /// 兼容旧版群白名单（界面上已不维护，留空=不限）。
+    pub base_sync: BaseSyncConfig,
+    /// 已保存的全部多维表格绑定：不同凭证、文档、数据表可同时生效，数量不限。
     #[serde(default)]
-    pub allow_chats: String,
-    /// 消息触发绑定的应用 AppID 列表：这些应用的长连接收到消息都会下发。
+    pub documents: Vec<BaseSyncConfig>,
+    /// 多维表格区域判定联动配置。
     #[serde(default)]
-    pub trigger_app_ids: Vec<String>,
+    pub region_sync: RegionSyncConfig,
+    /// 离线设备自动重连配置。
+    #[serde(default)]
+    pub reconnect: ReconnectConfig,
 }
 
 /// 首次运行（还没有配置文件）：给一台默认灯，并**立刻落盘**把它的 id 固定下来。
@@ -136,9 +354,7 @@ impl LightConfig {
     fn with_default_device() -> Self {
         Self {
             devices: vec![LightDevice::default()],
-            feishu_enabled: false,
-            allow_chats: String::new(),
-            trigger_app_ids: Vec::new(),
+            ..Default::default()
         }
     }
 }
@@ -147,51 +363,47 @@ impl LightConfig {
 pub fn new_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("d{}", (chrono::Utc::now().timestamp_millis() as u64) * 100 + n % 100)
-}
-
-/// 读取绑定的应用列表：优先新字段 `trigger_app_ids`，旧配置的单值 `trigger_app_id` 自动折成一条。
-fn read_trigger_ids(v: &Value) -> Vec<String> {
-    let mut out: Vec<String> = match v.get("trigger_app_ids").and_then(|x| x.as_array()) {
-        Some(arr) => arr
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-        None => {
-            let one = v
-                .get("trigger_app_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if one.is_empty() {
-                Vec::new()
-            } else {
-                vec![one]
-            }
-        }
-    };
-    // 去重（保持原顺序）
-    let mut seen = std::collections::HashSet::new();
-    out.retain(|x| seen.insert(x.clone()));
-    out
+    format!(
+        "d{}",
+        (chrono::Utc::now().timestamp_millis() as u64) * 100 + n % 100
+    )
 }
 
 /// 兼容旧版「单设备扁平配置」：有 host 字段就折成一条设备。
 fn migrate(v: &Value) -> LightConfig {
-    let feishu_enabled = v
-        .get("feishu_enabled")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
-    let allow_chats = v
-        .get("allow_chats")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let trigger_app_ids = read_trigger_ids(v);
+    // 多维表格同步配置必须随配置文件带入；不能用 Default 覆盖，否则已保存的目标标识每次读取都会被清空。
+    let base_sync: BaseSyncConfig = serde_json::from_value(
+        v.get("base_sync")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    )
+    .unwrap_or_default();
+    let region_sync: RegionSyncConfig = serde_json::from_value(
+        v.get("region_sync")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    )
+    .unwrap_or_default();
+    let reconnect: ReconnectConfig = serde_json::from_value(
+        v.get("reconnect")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({})),
+    )
+    .unwrap_or_default();
+    let mut documents: Vec<BaseSyncConfig> = serde_json::from_value(
+        v.get("documents")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([])),
+    )
+    .unwrap_or_default();
+    // 旧版本只有一次初始化迁移：把原同步表单登记为独立绑定；此后运行逻辑不再读取 base_sync。
+    if documents.is_empty()
+        && !base_sync.credential.trim().is_empty()
+        && !base_sync.app_token.trim().is_empty()
+        && !base_sync.table_id.trim().is_empty()
+    {
+        documents.push(base_sync.clone());
+    }
 
     if let Some(arr) = v.get("devices").and_then(|x| x.as_array()) {
         let devices: Vec<LightDevice> = arr
@@ -212,9 +424,11 @@ fn migrate(v: &Value) -> LightConfig {
             .collect();
         return LightConfig {
             devices,
-            feishu_enabled,
-            allow_chats,
-            trigger_app_ids,
+            base_sync,
+            documents,
+            region_sync,
+            reconnect,
+            ..Default::default()
         };
     }
 
@@ -230,18 +444,17 @@ fn migrate(v: &Value) -> LightConfig {
                     .to_string(),
                 port: v.get("port").and_then(|x| x.as_u64()).unwrap_or(23) as u16,
                 timeout_ms: v.get("timeout_ms").and_then(|x| x.as_u64()).unwrap_or(3000),
-                auto_off_secs: v
-                    .get("auto_off_secs")
-                    .and_then(|x| x.as_u64())
-                    .unwrap_or(0),
+                auto_off_secs: v.get("auto_off_secs").and_then(|x| x.as_u64()).unwrap_or(0),
                 mac: String::new(),
                 model: String::new(),
                 volume: None,
                 volume_lock: false,
             }],
-            feishu_enabled,
-            allow_chats,
-            trigger_app_ids,
+            base_sync,
+            documents,
+            region_sync,
+            reconnect,
+            ..Default::default()
         };
     }
 
@@ -380,58 +593,473 @@ impl ActionSpec {
     }
 }
 
-const P_FOLDER: ParamSpec = ParamSpec { key: "folder", label: "文件夹", min: 1, max: 99, default: 1 };
-const P_TRACK255: ParamSpec = ParamSpec { key: "track", label: "曲目", min: 1, max: 255, default: 1 };
-const P_TRACK3000: ParamSpec = ParamSpec { key: "track", label: "曲目", min: 1, max: 3000, default: 1 };
-const P_VOL: ParamSpec = ParamSpec { key: "vol", label: "音量", min: 0, max: 30, default: 30 };
-const P_BAUD: ParamSpec = ParamSpec { key: "code", label: "波特率代号", min: 1, max: 9, default: 1 };
-const P_ADDR: ParamSpec = ParamSpec { key: "addr", label: "地址", min: 1, max: 247, default: 1 };
+const P_FOLDER: ParamSpec = ParamSpec {
+    key: "folder",
+    label: "文件夹",
+    min: 1,
+    max: 99,
+    default: 1,
+};
+const P_TRACK255: ParamSpec = ParamSpec {
+    key: "track",
+    label: "曲目",
+    min: 1,
+    max: 255,
+    default: 1,
+};
+const P_TRACK3000: ParamSpec = ParamSpec {
+    key: "track",
+    label: "曲目",
+    min: 1,
+    max: 3000,
+    default: 1,
+};
+const P_VOL: ParamSpec = ParamSpec {
+    key: "vol",
+    label: "音量",
+    min: 0,
+    max: 30,
+    default: 30,
+};
+const P_BAUD: ParamSpec = ParamSpec {
+    key: "code",
+    label: "波特率代号",
+    min: 1,
+    max: 9,
+    default: 1,
+};
+const P_ADDR: ParamSpec = ParamSpec {
+    key: "addr",
+    label: "地址",
+    min: 1,
+    max: 247,
+    default: 1,
+};
 
 /// 说明书 3.2 串口指令表全量。group：light 灯光 / play 播放 / media 指定内容 /
 /// setting 设置 / query 查询。
 pub const ACTIONS: &[ActionSpec] = &[
     // ---- 灯光（0xC2，只动警灯，不影响播放）----
-    ActionSpec { key: "flash", name: "爆闪", group: "light", desc: "警灯爆闪", cmd: CMD_LIGHT, feedback: Some(0x00), fixed: &[0x00, 0x03], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "slow", name: "慢闪", group: "light", desc: "警灯慢闪", cmd: CMD_LIGHT, feedback: Some(0x00), fixed: &[0x00, 0x04], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "on", name: "常亮", group: "light", desc: "警灯常亮", cmd: CMD_LIGHT, feedback: Some(0x00), fixed: &[0x00, 0x05], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "off", name: "熄灭", group: "light", desc: "关闭警灯", cmd: CMD_LIGHT, feedback: Some(0x00), fixed: &[0x00, 0x06], shape: ArgLayout::None, params: &[] },
+    ActionSpec {
+        key: "flash",
+        name: "爆闪",
+        group: "light",
+        desc: "警灯爆闪",
+        cmd: CMD_LIGHT,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x03],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "slow",
+        name: "慢闪",
+        group: "light",
+        desc: "警灯慢闪",
+        cmd: CMD_LIGHT,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x04],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "on",
+        name: "常亮",
+        group: "light",
+        desc: "警灯常亮",
+        cmd: CMD_LIGHT,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x05],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "off",
+        name: "熄灭",
+        group: "light",
+        desc: "关闭警灯",
+        cmd: CMD_LIGHT,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x06],
+        shape: ArgLayout::None,
+        params: &[],
+    },
     // ---- 播放 ----
-    ActionSpec { key: "play", name: "继续播放", group: "play", desc: "0x0D", cmd: 0x0D, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "pause", name: "暂停", group: "play", desc: "0x0E", cmd: 0x0E, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "stop", name: "停止", group: "play", desc: "0x16 同时关灯", cmd: 0x16, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "prev", name: "上一首", group: "play", desc: "0x02", cmd: 0x02, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "next", name: "下一首", group: "play", desc: "0x01", cmd: 0x01, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "random", name: "随机播放", group: "play", desc: "0x18", cmd: 0x18, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "loop_all_on", name: "全部循环开", group: "play", desc: "0x11 参数 01", cmd: 0x11, feedback: Some(0x00), fixed: &[0x00, 0x01], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "loop_all_off", name: "全部循环关", group: "play", desc: "0x11 参数 00", cmd: 0x11, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "single_loop_on", name: "单曲循环开", group: "play", desc: "0x19 参数 00", cmd: 0x19, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "single_loop_off", name: "单曲循环关", group: "play", desc: "0x19 参数 01", cmd: 0x19, feedback: Some(0x00), fixed: &[0x00, 0x01], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "dev_flash", name: "选中 FLASH", group: "play", desc: "0x09 指定播放设备", cmd: 0x09, feedback: Some(0x00), fixed: &[0x00, 0x04], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "reset", name: "设备复位", group: "play", desc: "0x0C 芯片复位", cmd: 0x0C, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
+    ActionSpec {
+        key: "play",
+        name: "继续播放",
+        group: "play",
+        desc: "0x0D",
+        cmd: 0x0D,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "pause",
+        name: "暂停",
+        group: "play",
+        desc: "0x0E",
+        cmd: 0x0E,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "stop",
+        name: "停止",
+        group: "play",
+        desc: "0x16 同时关灯",
+        cmd: 0x16,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "prev",
+        name: "上一首",
+        group: "play",
+        desc: "0x02",
+        cmd: 0x02,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "next",
+        name: "下一首",
+        group: "play",
+        desc: "0x01",
+        cmd: 0x01,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "random",
+        name: "随机播放",
+        group: "play",
+        desc: "0x18",
+        cmd: 0x18,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "loop_all_on",
+        name: "全部循环开",
+        group: "play",
+        desc: "0x11 参数 01",
+        cmd: 0x11,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x01],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "loop_all_off",
+        name: "全部循环关",
+        group: "play",
+        desc: "0x11 参数 00",
+        cmd: 0x11,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "single_loop_on",
+        name: "单曲循环开",
+        group: "play",
+        desc: "0x19 参数 00",
+        cmd: 0x19,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "single_loop_off",
+        name: "单曲循环关",
+        group: "play",
+        desc: "0x19 参数 01",
+        cmd: 0x19,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x01],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "dev_flash",
+        name: "选中 FLASH",
+        group: "play",
+        desc: "0x09 指定播放设备",
+        cmd: 0x09,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x04],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "reset",
+        name: "设备复位",
+        group: "play",
+        desc: "0x0C 芯片复位",
+        cmd: 0x0C,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
     // ---- 指定内容 ----
-    ActionSpec { key: "play_folder", name: "文件夹曲目", group: "media", desc: "0x0F 指定文件夹文件名播放", cmd: 0x0F, feedback: Some(0x00), fixed: &[], shape: ArgLayout::FolderTrack, params: &[P_FOLDER, P_TRACK255] },
-    ActionSpec { key: "loop_folder_file", name: "文件夹曲目循环", group: "media", desc: "0x10 指定文件夹文件名循环", cmd: 0x10, feedback: Some(0x00), fixed: &[], shape: ArgLayout::FolderTrack, params: &[P_FOLDER, P_TRACK255] },
-    ActionSpec { key: "play_track", name: "指定曲目", group: "media", desc: "0x03 按物理顺序播放", cmd: 0x03, feedback: Some(0x00), fixed: &[], shape: ArgLayout::Byte16, params: &[P_TRACK3000] },
-    ActionSpec { key: "loop_track", name: "指定曲目循环", group: "media", desc: "0x08 循环播放指定曲目", cmd: 0x08, feedback: Some(0x00), fixed: &[], shape: ArgLayout::OneByte { pre: 0x00 }, params: &[P_TRACK255] },
-    ActionSpec { key: "loop_folder", name: "指定文件夹循环", group: "media", desc: "0x17 文件夹整体循环", cmd: 0x17, feedback: Some(0x00), fixed: &[], shape: ArgLayout::OneByte { pre: 0x00 }, params: &[P_FOLDER] },
-    ActionSpec { key: "advert", name: "插播", group: "media", desc: "0x25 ADVERT1-9 文件夹插播", cmd: 0x25, feedback: Some(0x00), fixed: &[], shape: ArgLayout::FolderTrack, params: &[ParamSpec { key: "folder", label: "文件夹", min: 1, max: 9, default: 1 }, P_TRACK255] },
-    ActionSpec { key: "combo_play", name: "组合播放", group: "media", desc: "0x21 多段依次播放，最多 30 段", cmd: 0x21, feedback: None, fixed: &[], shape: ArgLayout::Pairs, params: &[] },
+    ActionSpec {
+        key: "play_folder",
+        name: "文件夹曲目",
+        group: "media",
+        desc: "0x0F 指定文件夹文件名播放",
+        cmd: 0x0F,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::FolderTrack,
+        params: &[P_FOLDER, P_TRACK255],
+    },
+    ActionSpec {
+        key: "loop_folder_file",
+        name: "文件夹曲目循环",
+        group: "media",
+        desc: "0x10 指定文件夹文件名循环",
+        cmd: 0x10,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::FolderTrack,
+        params: &[P_FOLDER, P_TRACK255],
+    },
+    ActionSpec {
+        key: "play_track",
+        name: "指定曲目",
+        group: "media",
+        desc: "0x03 按物理顺序播放",
+        cmd: 0x03,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::Byte16,
+        params: &[P_TRACK3000],
+    },
+    ActionSpec {
+        key: "loop_track",
+        name: "指定曲目循环",
+        group: "media",
+        desc: "0x08 循环播放指定曲目",
+        cmd: 0x08,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::OneByte { pre: 0x00 },
+        params: &[P_TRACK255],
+    },
+    ActionSpec {
+        key: "loop_folder",
+        name: "指定文件夹循环",
+        group: "media",
+        desc: "0x17 文件夹整体循环",
+        cmd: 0x17,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::OneByte { pre: 0x00 },
+        params: &[P_FOLDER],
+    },
+    ActionSpec {
+        key: "advert",
+        name: "插播",
+        group: "media",
+        desc: "0x25 ADVERT1-9 文件夹插播",
+        cmd: 0x25,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::FolderTrack,
+        params: &[
+            ParamSpec {
+                key: "folder",
+                label: "文件夹",
+                min: 1,
+                max: 9,
+                default: 1,
+            },
+            P_TRACK255,
+        ],
+    },
+    ActionSpec {
+        key: "combo_play",
+        name: "组合播放",
+        group: "media",
+        desc: "0x21 多段依次播放，最多 30 段",
+        cmd: 0x21,
+        feedback: None,
+        fixed: &[],
+        shape: ArgLayout::Pairs,
+        params: &[],
+    },
     // ---- 设置 ----
-    ActionSpec { key: "vol_up", name: "音量 +", group: "setting", desc: "0x04", cmd: 0x04, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "vol_down", name: "音量 −", group: "setting", desc: "0x05", cmd: 0x05, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "set_vol", name: "设定音量", group: "setting", desc: "0x06 0-30 级", cmd: 0x06, feedback: Some(0x00), fixed: &[], shape: ArgLayout::OneByte { pre: 0x00 }, params: &[P_VOL] },
-    ActionSpec { key: "set_baud", name: "设定波特率", group: "setting", desc: "0x0B 1=9600 2=19200 3=38400 4=57600 5=115200 6=256000 7=35250 9=4800", cmd: 0x0B, feedback: Some(0x00), fixed: &[], shape: ArgLayout::OneByte { pre: 0x00 }, params: &[P_BAUD] },
-    ActionSpec { key: "set_addr", name: "设定地址", group: "setting", desc: "0xC0 1-247，立即生效并记忆", cmd: 0xC0, feedback: Some(0x00), fixed: &[], shape: ArgLayout::OneByte { pre: 0x00 }, params: &[P_ADDR] },
+    ActionSpec {
+        key: "vol_up",
+        name: "音量 +",
+        group: "setting",
+        desc: "0x04",
+        cmd: 0x04,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "vol_down",
+        name: "音量 −",
+        group: "setting",
+        desc: "0x05",
+        cmd: 0x05,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "set_vol",
+        name: "设定音量",
+        group: "setting",
+        desc: "0x06 0-30 级",
+        cmd: 0x06,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::OneByte { pre: 0x00 },
+        params: &[P_VOL],
+    },
+    ActionSpec {
+        key: "set_baud",
+        name: "设定波特率",
+        group: "setting",
+        desc: "0x0B 1=9600 2=19200 3=38400 4=57600 5=115200 6=256000 7=35250 9=4800",
+        cmd: 0x0B,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::OneByte { pre: 0x00 },
+        params: &[P_BAUD],
+    },
+    ActionSpec {
+        key: "set_addr",
+        name: "设定地址",
+        group: "setting",
+        desc: "0xC0 1-247，立即生效并记忆",
+        cmd: 0xC0,
+        feedback: Some(0x00),
+        fixed: &[],
+        shape: ArgLayout::OneByte { pre: 0x00 },
+        params: &[P_ADDR],
+    },
     // ---- 查询 ----
-    ActionSpec { key: "query", name: "声光状态", group: "query", desc: "0x70 播报曲目 + 灯状态", cmd: CMD_QUERY, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_online", name: "在线设备", group: "query", desc: "0x3F FLASH 是否在线", cmd: 0x3F, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_play", name: "播放状态", group: "query", desc: "0x42 播放/暂停/停止", cmd: 0x42, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_vol", name: "当前音量", group: "query", desc: "0x43", cmd: 0x43, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_files", name: "文件总数", group: "query", desc: "0x49 FLASH 文件数", cmd: 0x49, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_track", name: "当前曲目", group: "query", desc: "0x4D 物理顺序", cmd: 0x4D, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_folder_files", name: "文件夹曲目数", group: "query", desc: "0x4E", cmd: 0x4E, feedback: Some(0x00), fixed: &[0x00, 0x01], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_total_folders", name: "文件夹总数", group: "query", desc: "0x4F", cmd: 0x4F, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
-    ActionSpec { key: "q_version", name: "软件版本", group: "query", desc: "0xFE", cmd: 0xFE, feedback: Some(0x00), fixed: &[0x00, 0x00], shape: ArgLayout::None, params: &[] },
+    ActionSpec {
+        key: "query",
+        name: "声光状态",
+        group: "query",
+        desc: "0x70 播报曲目 + 灯状态",
+        cmd: CMD_QUERY,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_online",
+        name: "在线设备",
+        group: "query",
+        desc: "0x3F FLASH 是否在线",
+        cmd: 0x3F,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_play",
+        name: "播放状态",
+        group: "query",
+        desc: "0x42 播放/暂停/停止",
+        cmd: 0x42,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_vol",
+        name: "当前音量",
+        group: "query",
+        desc: "0x43",
+        cmd: 0x43,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_files",
+        name: "文件总数",
+        group: "query",
+        desc: "0x49 FLASH 文件数",
+        cmd: 0x49,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_track",
+        name: "当前曲目",
+        group: "query",
+        desc: "0x4D 物理顺序",
+        cmd: 0x4D,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_folder_files",
+        name: "文件夹曲目数",
+        group: "query",
+        desc: "0x4E",
+        cmd: 0x4E,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x01],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_total_folders",
+        name: "文件夹总数",
+        group: "query",
+        desc: "0x4F",
+        cmd: 0x4F,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
+    ActionSpec {
+        key: "q_version",
+        name: "软件版本",
+        group: "query",
+        desc: "0xFE",
+        cmd: 0xFE,
+        feedback: Some(0x00),
+        fixed: &[0x00, 0x00],
+        shape: ArgLayout::None,
+        params: &[],
+    },
 ];
 
 pub fn action_spec(key: &str) -> Option<&'static ActionSpec> {
@@ -548,12 +1176,16 @@ pub fn parse_reply(sent_cmd: u8, bytes: &[u8]) -> Option<String> {
     Some(text)
 }
 
-
-/// 消息触发的上下文：消息原文与命中的动作，跟着下发记录一起落盘，方便对着记录核对。
+/// 下发上下文：触发原文与命中的动作，跟着下发记录一起落盘，方便对着记录核对。
+/// `note` / `duration` 供多维表格事件等来源把备注和持续时间合并进同一条下发记录，避免重复记两行。
 #[derive(Clone, Default)]
 pub struct TriggerCtx {
     pub text: String,
     pub hit: String,
+    pub note: String,
+    pub duration: String,
+    /// 多维表格来源类型：云盘 Base / Wiki Base；非多维表格触发为空。
+    pub base_type: String,
 }
 
 fn log_entry(v: &Value) {
@@ -573,44 +1205,38 @@ fn log_entry(v: &Value) {
     }
 }
 
-/// 消息触发收到消息但没执行时也留一条记录：原文照录，说明为什么没下发。
-fn log_recv(text: &str, hit: &str, note: &str, why: &str) {
-    log_entry(&json!({
-        "time": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        "t": chrono::Utc::now().timestamp_millis(),
-        "device_id": "",
-        "device": "",
-        "addr": "",
-        "action": "",
-        "name": "收到消息",
-        "cmd": "",
-        "frame": "",
-        "ok": true,
-        "note": note,
-        "error": why,
-        "text": text,
-        "hit": hit,
-        "source": "message",
-        "ms": 0,
-    }));
-}
-
-/// 最近的指令记录（最新的在前），可按设备过滤。
-pub fn recent_logs(limit: usize, device_id: Option<&str>) -> Vec<Value> {
+/// 最近的记录（最新的在前），可按设备、类型过滤。`kind`：`heartbeat` 心跳记录；其余按下发记录（兼容无 kind 的旧记录）。
+pub fn recent_logs(limit: usize, device_id: Option<&str>, kind: Option<&str>) -> Vec<Value> {
     let Ok(text) = std::fs::read_to_string(log_path()) else {
         return Vec::new();
     };
     let want = device_id.unwrap_or("").trim().to_string();
+    let want_kind = kind.map(|s| s.trim().to_string());
     let mut out: Vec<Value> = text
         .lines()
         .rev()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|v| {
-            want.is_empty() || v.get("device_id").and_then(|x| x.as_str()) == Some(want.as_str())
+            let dev_ok = want.is_empty()
+                || v.get("device_id").and_then(|x| x.as_str()) == Some(want.as_str());
+            let k = v.get("kind").and_then(|x| x.as_str()).unwrap_or("cmd");
+            let kind_ok = match want_kind.as_deref() {
+                Some("heartbeat") => k == "heartbeat",
+                Some("push") => k == "push",
+                Some(_) => k != "heartbeat" && k != "push",
+                None => true,
+            };
+            // 心跳记录只保留最近 3 分钟，超出窗口的探活流水不再返回。
+            let hb_ok = k != "heartbeat" || {
+                let now = chrono::Utc::now().timestamp_millis();
+                let t = v.get("t").and_then(|x| x.as_i64()).unwrap_or(0);
+                now - t <= HEARTBEAT_RETENTION_MS
+            };
+            dev_ok && kind_ok && hb_ok
         })
         .take(limit)
         .collect();
-    out.reverse();
+    // 最新的在前：lines().rev() 已把文件末尾（最新）排到最前，不再二次翻转。
     out
 }
 
@@ -675,11 +1301,15 @@ pub async fn connect_device(dev: &LightDevice) -> Result<Value, String> {
             since,
         })),
     );
+    // 连上了（无论是手动还是自动重连）就不再需要重连登记
+    reconnect_pending().lock().await.remove(&dev.id);
     Ok(json!({ "ok": true, "addr": addr, "since": since }))
 }
 
 /// 断开连接：发 FIN 关闭 socket 并从池子里摘掉。
+/// 手动断开视为用户想让它保持离线，同时清除自动重连登记。
 pub async fn disconnect_device(id: &str) -> Result<Value, String> {
+    reconnect_pending().lock().await.remove(id);
     let mut map = conns().lock().await;
     match map.remove(id) {
         Some(conn) => {
@@ -699,6 +1329,241 @@ async fn ensure_connected(dev: &LightDevice) -> Result<(), String> {
         return Ok(());
     }
     connect_device(dev).await.map(|_| ())
+}
+
+// ---------------- 心跳探活：定时给已有连接发查询帧，及早摘除半开死连接 ----------------
+
+/// 心跳间隔：每 3 分钟探活一次，定时给已有连接发查询帧，及早摘除半开死连接。
+const HEARTBEAT_INTERVAL_SECS: u64 = 3 * 60;
+/// 连续多少次心跳无应答才判定连接死亡并摘除（容错单次网络抖动）。
+const HEARTBEAT_FAIL_LIMIT: u8 = 2;
+/// 心跳记录只在面板/接口里保留最近 3 分钟的探活结果。
+const HEARTBEAT_RETENTION_MS: i64 = 3 * 60 * 1000;
+
+/// 按设备 id 累计连续心跳失败次数。
+fn ping_fails() -> &'static tokio::sync::Mutex<HashMap<String, u8>> {
+    static C: OnceLock<tokio::sync::Mutex<HashMap<String, u8>>> = OnceLock::new();
+    C.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// 待自动重连的设备：心跳连续两次失败被摘除连接后登记在这里。
+/// 只有登记的设备才会被自动重连循环处理；手动断开、从未连接的设备不自动重连。
+fn reconnect_pending() -> &'static tokio::sync::Mutex<HashSet<String>> {
+    static C: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
+    C.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()))
+}
+
+/// 对一条已有连接发一帧查询指令探活：收到回包视为健康。只探活已有连接，不主动新建。
+/// 返回（是否在线，耗时 ms，回包原始帧，错误信息）。
+async fn ping_once(dev: &LightDevice) -> (bool, u128, Option<String>, Option<String>) {
+    let Some(spec) = action_spec("query") else {
+        return (true, 0, None, None);
+    };
+    let started = Instant::now();
+    match write_frame(dev, spec, &spec.fixed, None, true).await {
+        Ok(rec) => {
+            let raw = rec
+                .get("reply_raw")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let ok = raw.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
+            (ok, started.elapsed().as_millis(), raw, None)
+        }
+        Err(e) => (false, started.elapsed().as_millis(), None, Some(e)),
+    }
+}
+
+/// 落一条心跳探活记录，供前端「心跳记录」页签查看。
+fn log_heartbeat(
+    dev: &LightDevice,
+    ok: bool,
+    ms: u128,
+    reply_raw: Option<&str>,
+    error: Option<&str>,
+) {
+    log_entry(&json!({
+        "time": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "t": chrono::Utc::now().timestamp_millis(),
+        "device_id": dev.id,
+        "device": dev.display_name(),
+        "addr": dev.addr(),
+        "action": "heartbeat",
+        "name": "心跳",
+        "cmd": "",
+        "frame": "",
+        "ok": ok,
+        "note": if ok { "在线" } else { "无应答" },
+        "error": error.unwrap_or(""),
+        "reply": "",
+        "reply_raw": reply_raw.unwrap_or(""),
+        "ms": ms,
+        "kind": "heartbeat",
+    }));
+}
+
+/// 一轮探活：遍历当前连接池里的设备，健康则清失败计数；连续失败达阈值就摘除死连接。
+async fn heartbeat_tick() {
+    let cfg = load_config();
+    let ids: Vec<String> = {
+        let map = conns().lock().await;
+        map.keys().cloned().collect()
+    };
+    for id in ids {
+        let Some(dev) = cfg.devices.iter().find(|d| d.id == id).cloned() else {
+            continue;
+        };
+        let (ok, ms, raw, err) = ping_once(&dev).await;
+        log_heartbeat(&dev, ok, ms, raw.as_deref(), err.as_deref());
+        let mut fails = ping_fails().lock().await;
+        if ok {
+            fails.remove(&id);
+        } else {
+            let n = fails.entry(id.clone()).or_insert(0);
+            *n += 1;
+            if *n >= HEARTBEAT_FAIL_LIMIT {
+                drop(fails);
+                drop_conn(&id).await;
+                ping_fails().lock().await.remove(&id);
+                // 连续两次心跳失败：登记为待自动重连，由重连循环按设定间隔处理
+                reconnect_pending().lock().await.insert(id.clone());
+            }
+        }
+    }
+}
+
+/// 启动后台心跳循环：只维护用户手动连上的设备，启动时不自动恢复连接。
+pub fn spawn_heartbeat() {
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+        loop {
+            interval.tick().await;
+            heartbeat_tick().await;
+        }
+    });
+}
+
+/// 启动后台自动重连循环：开启后，每隔配置的分钟数，对「心跳连续两次失败」的登记设备执行一轮重连；
+/// 一轮失败就放弃本次，等下一个周期再执行。关闭时按 30 秒轻量轮询配置，保证开关开启后尽快生效。
+pub fn spawn_reconnect() {
+    tokio::spawn(async {
+        loop {
+            let cfg = load_config();
+            let sleep_dur = if cfg.reconnect.enabled {
+                cfg.reconnect.interval()
+            } else {
+                Duration::from_secs(30)
+            };
+            tokio::time::sleep(sleep_dur).await;
+            let mut cfg = load_config();
+            if !cfg.reconnect.enabled {
+                continue;
+            }
+            // 只处理心跳两次失败后登记的设备；其他离线设备不自动重连
+            let ids: Vec<String> = reconnect_pending().lock().await.iter().cloned().collect();
+            let mut changed = false;
+            for id in ids {
+                if is_connected(&id).await {
+                    reconnect_pending().lock().await.remove(&id);
+                    continue;
+                }
+                let Some(dev) = cfg.devices.iter().find(|d| d.id == id).cloned() else {
+                    reconnect_pending().lock().await.remove(&id);
+                    continue;
+                };
+                if reconnect_once(&mut cfg, &dev).await {
+                    reconnect_pending().lock().await.remove(&id);
+                    changed = true;
+                }
+            }
+            if changed {
+                let _ = save_config(&cfg);
+            }
+        }
+    });
+}
+
+/// 单台设备一轮重连（只在心跳两次失败后、且自动重连开启时被调用）：
+/// ① 按之前的 IP:端口直连；
+/// ② 直连失败且有 MAC 时，通过 MAC 反查 IP——**每轮只查一次**；
+/// ③ 反查到就继续连接（端口沿用记录），成功且 IP 变化则回写设备记录；
+/// ④ 反查不到、或反查到也连不上，就放弃本次，等下一个周期再执行。
+async fn reconnect_once(cfg: &mut LightConfig, dev: &LightDevice) -> bool {
+    let addr = dev.addr();
+    match connect_device(dev).await {
+        Ok(_) => {
+            log_reconnect(dev, true, &format!("按原地址 {addr} 直连成功"));
+            return true;
+        }
+        Err(e) => {
+            log_reconnect(dev, false, &format!("原地址 {addr} 直连失败：{e}"));
+        }
+    }
+    if dev.mac.trim().is_empty() {
+        log_reconnect(dev, false, "没有 MAC 可反查，放弃本次，等下一周期");
+        return false;
+    }
+    // MAC 反查只查一次（读一遍系统 ARP/邻居表）
+    let Some(ip) = mac_to_ip(&dev.mac) else {
+        log_reconnect(
+            dev,
+            false,
+            &format!("MAC {} 反查无结果，放弃本次，等下一周期", dev.mac),
+        );
+        return false;
+    };
+    if ip.trim().is_empty() || ip == dev.host.trim() {
+        log_reconnect(
+            dev,
+            false,
+            &format!("MAC 反查仍是原 IP {ip}，放弃本次，等下一周期"),
+        );
+        return false;
+    }
+    let mut alt = dev.clone();
+    alt.host = ip.clone();
+    match connect_device(&alt).await {
+        Ok(_) => {
+            if let Some(d) = cfg.devices.iter_mut().find(|d| d.id == dev.id) {
+                d.host = ip.clone();
+            }
+            log_reconnect(
+                dev,
+                true,
+                &format!("MAC 反查到新 IP {ip}，重连成功，已回写设备地址"),
+            );
+            true
+        }
+        Err(e) => {
+            log_reconnect(
+                dev,
+                false,
+                &format!("MAC 反查到 {ip} 但连不上（{e}），放弃本次，等下一周期"),
+            );
+            false
+        }
+    }
+}
+
+/// 落一条自动重连记录，便于在日志里追踪每一轮重连的结果。
+fn log_reconnect(dev: &LightDevice, ok: bool, note: &str) {
+    log_entry(&json!({
+        "time": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "t": chrono::Utc::now().timestamp_millis(),
+        "device_id": dev.id,
+        "device": dev.display_name(),
+        "addr": dev.addr(),
+        "action": "reconnect",
+        "name": "自动重连",
+        "cmd": "",
+        "frame": "",
+        "ok": ok,
+        "note": note,
+        "error": if ok { "" } else { note },
+        "reply": "",
+        "reply_raw": "",
+        "ms": 0,
+        "kind": "reconnect",
+    }));
 }
 
 fn log_fail(dev: &LightDevice, action: &str, name: &str, frame: &[u8], msg: &str, ms: u128) {
@@ -747,7 +1612,14 @@ async fn write_frame(
                 continue;
             }
             let msg = format!("写入失败：{e}");
-            log_fail(dev, spec.key, name, &frame, &msg, started.elapsed().as_millis());
+            log_fail(
+                dev,
+                spec.key,
+                name,
+                &frame,
+                &msg,
+                started.elapsed().as_millis(),
+            );
             return Err(msg);
         }
         let _ = g.write.flush().await;
@@ -820,11 +1692,20 @@ async fn write_frame(
             "reply": reply,
             "reply_raw": reply_raw,
         });
-        // 消息触发的下发：把消息原文和命中的指令一起记进这一行，方便对着记录核对
+        // 带上下文的下发：把触发原文和命中的指令一起记进这一行，方便对着记录核对
         if let Some(c) = ctx.as_ref() {
             rec["source"] = json!("message");
             rec["text"] = json!(c.text);
             rec["hit"] = json!(c.hit);
+            if !c.note.is_empty() {
+                rec["note"] = json!(c.note);
+            }
+            if !c.duration.is_empty() {
+                rec["duration"] = json!(c.duration);
+            }
+            if !c.base_type.is_empty() {
+                rec["base_type"] = json!(c.base_type);
+            }
         }
         if !silent {
             log_entry(&rec);
@@ -901,10 +1782,10 @@ pub fn read_values(spec: &ActionSpec, input: &Value) -> (Vec<u32>, String) {
         }
     } else if raw.is_object() {
         for p in spec.params {
-            if let Some(n) = raw
-                .get(p.key)
-                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
-            {
+            if let Some(n) = raw.get(p.key).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            }) {
                 values.push(n as u32);
             }
         }
@@ -952,7 +1833,7 @@ pub fn pick_device(cfg: &LightConfig, id: Option<&str>) -> Result<LightDevice, S
 }
 
 /// 单台下发的对外入口；`values` 按指令参数定义顺序，`pairs` 供组合播放。
-/// `ctx` 只在消息触发时传，会把消息原文一起写进下发记录。
+/// `ctx` 可选传入，会把触发原文一起写进下发记录。
 pub async fn send_action(
     device_id: Option<&str>,
     action: &str,
@@ -1303,7 +2184,11 @@ pub async fn restore_saved_volume(dev: &LightDevice) -> Option<String> {
 /// 单曲循环开关（`0x19`）：`on` 参数 00 = 播完这首再来一遍，`off` 参数 01 = 播完就停。
 /// 忽略失败：有的固件不认这条，认不认不影响主指令发出去。
 async fn set_single_loop(dev: &LightDevice, on: bool) {
-    let key = if on { "single_loop_on" } else { "single_loop_off" };
+    let key = if on {
+        "single_loop_on"
+    } else {
+        "single_loop_off"
+    };
     if let Some(spec) = action_spec(key) {
         let _ = send_dev(dev, spec, &spec.fixed, None).await;
     }
@@ -1613,6 +2498,65 @@ pub fn arp_mac(ip: &str) -> Option<String> {
     None
 }
 
+/// 读取系统 ARP / 邻居全表，返回每行解析出的 (IP, MAC 归一化) 列表。
+fn arp_table() -> Vec<(String, String)> {
+    let mut cmds: Vec<(&str, Vec<&str>)> = Vec::new();
+    if cfg!(target_os = "windows") {
+        cmds.push(("arp", vec!["-a"]));
+    } else if cfg!(target_os = "linux") {
+        cmds.push(("ip", vec!["neigh"]));
+        cmds.push(("arp", vec!["-n"]));
+    } else {
+        cmds.push(("/usr/sbin/arp", vec!["-n"]));
+        cmds.push(("arp", vec!["-n"]));
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (bin, args) in cmds {
+        let Ok(o) = std::process::Command::new(bin).args(&args).output() else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&o.stdout).to_string();
+        for line in text.lines() {
+            let Some(ip) = line_ipv4(line) else {
+                continue;
+            };
+            let Some(mac) = pick_mac(line) else {
+                continue;
+            };
+            out.push((ip, norm_mac(&mac)));
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// 从一行 ARP / 邻居记录里提取第一个 IPv4 地址。
+fn line_ipv4(line: &str) -> Option<String> {
+    for tok in line.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ':') {
+        let t = tok.trim();
+        if t.len() >= 7 && t.len() <= 15 && t.chars().filter(|c| *c == '.').count() == 3 {
+            if t.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 按 MAC 反查当前所在 IP（仅同网段条目可用）；端口仍沿用设备记录。
+fn mac_to_ip(mac: &str) -> Option<String> {
+    let want = norm_mac(mac);
+    if want.is_empty() {
+        return None;
+    }
+    arp_table()
+        .into_iter()
+        .find(|(_, m)| *m == want)
+        .map(|(ip, _)| ip)
+}
+
 /// 从 arp / ip neigh 的输出里挑出 `aa:bb:cc:dd:ee:ff` 形态的硬件地址。
 /// Windows 的 `arp -a` 用 `aa-bb-cc-dd-ee-ff`，这里一并认。
 fn pick_mac(text: &str) -> Option<String> {
@@ -1632,10 +2576,16 @@ fn pick_mac(text: &str) -> Option<String> {
         if parts.len() != 6 {
             continue;
         }
-        if !parts.iter().all(|p| !p.is_empty() && p.len() <= 2 && u8::from_str_radix(p, 16).is_ok()) {
+        if !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 2 && u8::from_str_radix(p, 16).is_ok())
+        {
             continue;
         }
-        let full: Vec<String> = parts.iter().map(|p| format!("{:0>2}", p.to_lowercase())).collect();
+        let full: Vec<String> = parts
+            .iter()
+            .map(|p| format!("{:0>2}", p.to_lowercase()))
+            .collect();
         let mac = full.join(":");
         if mac == "00:00:00:00:00:00" {
             continue;
@@ -1698,27 +2648,36 @@ mod profile_tests {
         // 换了 IP 又没有 MAC：认不出来，宁可当新设备，也别把别人的档案套上去
         assert!(!profile_matches(&p, "", "10.0.0.9:23"));
         // MAC 不同就是另一台（IP 是租来的，会被 DHCP 分给别人）
-        assert!(!profile_matches(&prof("AABBCCDDEEFF", &["1.1.1.1:23"]), "112233445566", "9.9.9.9:23"));
+        assert!(!profile_matches(
+            &prof("AABBCCDDEEFF", &["1.1.1.1:23"]),
+            "112233445566",
+            "9.9.9.9:23"
+        ));
     }
 }
 
 #[cfg(test)]
 mod mac_tests {
-    use super::pick_mac;
+    use super::{line_ipv4, pick_mac};
 
     #[test]
     fn parses_macos_arp() {
         // macOS `arp -n <ip>` 的真实输出，字节可能不带前导零
         assert_eq!(
-            pick_mac("? (10.233.107.162) at be:52:7a:e7:69:19 on en0 ifscope [ethernet]").as_deref(),
+            pick_mac("? (10.233.107.162) at be:52:7a:e7:69:19 on en0 ifscope [ethernet]")
+                .as_deref(),
             Some("be:52:7a:e7:69:19")
         );
         assert_eq!(
-            pick_mac("? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]").as_deref(),
+            pick_mac("? (224.0.0.251) at 1:0:5e:0:0:fb on en0 ifscope permanent [ethernet]")
+                .as_deref(),
             Some("01:00:5e:00:00:fb")
         );
         // 表里有条目但没解析出硬件地址
-        assert_eq!(pick_mac("? (169.254.169.254) at (incomplete) on en0 [ethernet]"), None);
+        assert_eq!(
+            pick_mac("? (169.254.169.254) at (incomplete) on en0 [ethernet]"),
+            None
+        );
     }
 
     #[test]
@@ -1728,6 +2687,81 @@ mod mac_tests {
             Some("00:1a:2b:3c:4d:5e")
         );
         assert_eq!(pick_mac("192.168.0.8 dev eth0  FAILED"), None);
+    }
+
+    #[test]
+    fn parses_ipv4_from_arp_lines() {
+        assert_eq!(
+            line_ipv4("? (192.168.0.7) at 0:1a:2b:3c:4d:5e on en0").as_deref(),
+            Some("192.168.0.7")
+        );
+        assert_eq!(
+            line_ipv4("192.168.0.7 dev eth0 lladdr 00:1a:2b:3c:4d:5e REACHABLE").as_deref(),
+            Some("192.168.0.7")
+        );
+        assert_eq!(line_ipv4("no ip here"), None);
+    }
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use super::{
+        document_matches, json, migrate, select_event_binding, BaseSyncConfig, LightConfig,
+    };
+
+    #[test]
+    fn migrate_keeps_base_sync() {
+        let v = json!({
+            "devices": [{ "id": "d1", "name": "报警灯", "host": "192.168.0.7", "port": 23 }],
+            "base_sync": {
+                "enabled": true,
+                "credential": "cred-1",
+                "app_id": "cli_test_app",
+                "credential_type": "app",
+                "app_token": "tok",
+                "table_id": "tbl1",
+                "device_field_id": "fld1",
+                "device_field_name": "灯列表"
+            }
+        });
+        let cfg = migrate(&v);
+        assert!(cfg.base_sync.enabled);
+        assert_eq!(cfg.base_sync.credential, "cred-1");
+        assert_eq!(cfg.base_sync.app_id, "cli_test_app");
+        assert_eq!(cfg.base_sync.app_token, "tok");
+        assert_eq!(cfg.base_sync.table_id, "tbl1");
+        assert_eq!(cfg.base_sync.device_field_id, "fld1");
+        assert_eq!(cfg.base_sync.device_field_name, "灯列表");
+    }
+
+    #[test]
+    fn document_binding_ignores_app_id_and_prefers_complete_fields() {
+        let binding = BaseSyncConfig {
+            app_id: String::new(),
+            credential: "deleted-old-credential".into(),
+            app_token: "base_token".into(),
+            table_id: "tbl_test".into(),
+            device_field_id: "fldDevice".into(),
+            cmd_field_id: "fldCommand".into(),
+            ..Default::default()
+        };
+        assert!(document_matches(&binding, "base_token", "tbl_test"));
+        assert!(!document_matches(&binding, "base_token", "tbl_other"));
+
+        let incomplete_new = BaseSyncConfig {
+            app_id: "cli_new_app".into(),
+            app_token: "base_token".into(),
+            table_id: "tbl_test".into(),
+            ..Default::default()
+        };
+        let cfg = LightConfig {
+            documents: vec![incomplete_new, binding],
+            ..Default::default()
+        };
+        let selected = select_event_binding(&cfg, "base_token", "tbl_test").unwrap();
+        assert_eq!(selected.device_field_id, "fldDevice");
+        assert_eq!(selected.cmd_field_id, "fldCommand");
+        assert_eq!(selected.credential, "deleted-old-credential");
     }
 }
 
@@ -1748,179 +2782,116 @@ pub async fn probe_target(host: &str, port: u16, timeout_ms: u64) -> Value {
     }
 }
 
-// ---------------- 飞书关键词触发 ----------------
+// ---------------- GDGJ 四段式指令解析 ----------------
 
-fn seen_cell() -> &'static Mutex<(HashSet<String>, VecDeque<String>)> {
-    static C: OnceLock<Mutex<(HashSet<String>, VecDeque<String>)>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new((HashSet::new(), VecDeque::new())))
+/// 设备指令：`GDGJ-设备名-类型-指令`。
+///
+/// - 第 2 段：设备名，与配置里的设备名**精确匹配**；
+/// - 第 3 段：类型，`灯光` 或 `曲目`；
+/// - 第 4 段：指令——灯光为 `爆闪 / 慢闪 / 常亮 / 熄灭`；曲目为第几首，**默认循环播放**。
+///
+/// 例：`GDGJ-报警2-曲目-1` = 报警2 循环播放第 1 首；`GDGJ-报警2-灯光-爆闪` = 报警2 爆闪。
+#[derive(Clone, Debug, PartialEq)]
+pub enum GdgjTarget {
+    /// 灯光指令：动作 key（flash / slow / on / off）。
+    Light(&'static str),
+    /// 曲目指令：曲目号，循环播放。
+    Track(u32),
 }
 
-/// 返回 true 表示首次出现（需要处理），false 表示重复事件。
-fn mark_seen(id: &str) -> bool {
-    if id.is_empty() {
-        return true;
-    }
-    let Ok(mut g) = seen_cell().lock() else {
-        return false;
-    };
-    if g.0.contains(id) {
-        return false;
-    }
-    g.0.insert(id.to_string());
-    g.1.push_back(id.to_string());
-    while g.1.len() > 1000 {
-        if let Some(old) = g.1.pop_front() {
-            g.0.remove(&old);
-        }
-    }
-    true
-}
-
-/// 从消息 content（JSON 字符串）里取纯文本。
-fn extract_text(content: &str) -> String {
-    let Ok(v) = serde_json::from_str::<Value>(content) else {
-        return String::new();
-    };
-    if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
-        return t.to_string();
-    }
-    let mut out = String::new();
-    if let Some(rows) = v.get("content").and_then(|x| x.as_array()) {
-        for row in rows {
-            if let Some(cells) = row.as_array() {
-                for cell in cells {
-                    if let Some(t) = cell.get("text").and_then(|x| x.as_str()) {
-                        out.push_str(t);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// 群消息里的设备指令：`GDGJ-曲目-模式`，也可写 `GDGJ-文件夹-曲目-模式`。
-///
-/// 第 2 段是曲目号；第 3 段**只能是 0 或 1**：
-/// - `0` = 循环播放（一直播到「停止」）
-/// - `1` = 播放一遍，播完自己停
-///
-/// 两段式的文件夹默认 **1**（现场音频放文件夹 1），要指定别的就写三段。
-///
-/// 例：`GDGJ-2-0` = 文件夹 1 的第 2 首循环；`GDGJ-2-1` = 同一首播一遍；
-/// `GDGJ-0-2-1` = 根目录第 2 首播一遍；`GDGJ-2-5-0` = 02 文件夹第 5 首循环。
-/// 写 2、3 这类数字一律拒绝——现场只有「循环」和「播一遍」两种念法，留个中间值只会被念错。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GdgjCmd {
-    pub folder: u32,
-    pub track: u32,
-    /// 模式：0 = 循环，1 = 播一遍。字段名沿用旧名，语义已改。
-    pub times: u32,
+    /// 第 2 段：设备名。
+    pub device: String,
+    pub target: GdgjTarget,
 }
 
-/// 从 `GDGJ` 后面取紧跟的数字块，最多 3 个，遇到第一个「不是数字也不是分隔符」的字就停。
-///
-/// 早先是「把后面所有数字都收进来」，于是 `GDGJ-4-0 请循环第 4 首` 会被读成 `4-0-4`
-/// （文件夹 4、曲目 0）直接判非法；`GDGJ-2-1 播 3 次` 会被读成模式 3 而拒掉。
-/// 现场消息后面常带一句人话，必须只认紧挨着指令的那几个数字。
-fn leading_numbers(rest: &str) -> Vec<u32> {
-    let chars: Vec<char> = rest.chars().collect();
-    let is_sep = |c: char| {
+impl GdgjCmd {
+    /// 曲目号（灯光指令为 None）。
+    pub fn track(&self) -> Option<u32> {
+        match self.target {
+            GdgjTarget::Track(t) => Some(t),
+            GdgjTarget::Light(_) => None,
+        }
+    }
+}
+
+/// 按指令分隔符把 `GDGJ` 之后的内容切成段：`- _ － — / ／ 空格 Tab`。
+fn gdgj_segments(rest: &str) -> Vec<String> {
+    rest.split(|c: char| {
         matches!(
             c,
             '-' | '_' | '－' | '—' | '/' | '／' | ' ' | '\t' | ',' | '，' | '、' | ':' | '：'
         )
-    };
-    let mut nums = Vec::new();
-    let mut i = 0;
-    while i < chars.len() && is_sep(chars[i]) {
-        i += 1;
-    }
-    while nums.len() < 3 {
-        let st = i;
-        while i < chars.len() && chars[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == st {
-            break;
-        }
-        let digit: String = chars[st..i].iter().collect();
-        let Ok(n) = digit.parse::<u32>() else { break };
-        nums.push(n);
-        let sep_start = i;
-        while i < chars.len() && is_sep(chars[i]) {
-            i += 1;
-        }
-        // 中间没有分隔符，或分隔符后面不是数字（说明指令已经结束），就到此为止
-        if i == sep_start || i >= chars.len() || !chars[i].is_ascii_digit() {
-            break;
-        }
-    }
-    nums
+    })
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .collect()
 }
 
-/// 严格版解析：失败时给出人话原因，供消息触发和界面直接显示。
+/// 灯光动作词 → 动作 key。
+fn light_action(word: &str) -> Option<&'static str> {
+    match word {
+        "爆闪" => Some("flash"),
+        "慢闪" => Some("slow"),
+        "常亮" => Some("on"),
+        "熄灭" => Some("off"),
+        _ => None,
+    }
+}
+
+/// 严格版解析：失败时给出人话原因，供接口直接显示。
+///
+/// 格式：`GDGJ-设备名-类型-指令`。类型 `灯光` 后接 爆闪/慢闪/常亮/熄灭；
+/// 类型 `曲目` 后接曲目号（1-3000），默认循环播放。
 pub fn parse_gdgj_detail(text: &str) -> Result<GdgjCmd, String> {
     let up = text.to_ascii_uppercase();
     let Some(at) = up.find("GDGJ") else {
         return Err("没找到 GDGJ 指令".to_string());
     };
-    let nums = leading_numbers(&text[at + 4..]);
-    // 一段 = 曲目（默认循环）；两段 = 曲目 + 模式；三段 = 文件夹 + 曲目 + 模式。
-    // 一段式是现在的主用法：`GDGJ-1` = 第 1 首循环，少写一位就少错一处。
-    // 两段式的默认文件夹是 **1**：现场设备把音频放在文件夹 1 里，早先默认 1 时能播，
-    // v4.41 改成 0（根目录）后 GDGJ-2-1 这种就找不到文件、只剩「已停止」。
-    let (folder, track, mode) = match nums.len() {
-        1 => (1, nums[0], 0),
-        2 => (1, nums[0], nums[1]),
-        3 => (nums[0], nums[1], nums[2]),
-        _ => {
-            return Err(
-                "格式不对：写 GDGJ-曲目（如 GDGJ-1 = 第 1 首循环），或 GDGJ-曲目-0/1（0 循环 / 1 播一遍）"
-                    .to_string(),
-            );
-        }
+    let seg = gdgj_segments(&text[at + 4..]);
+    let (device, kind, action) = match (seg.first(), seg.get(1), seg.get(2)) {
+        (Some(d), Some(k), Some(a)) => (d.clone(), k.clone(), a.clone()),
+        _ => return Err("格式应为 GDGJ-设备名-类型-指令，如 GDGJ-报警2-曲目-1".to_string()),
     };
-    if folder > 255 {
-        return Err(format!("文件夹 {folder} 超出 0-255"));
+    match kind.as_str() {
+        "灯光" => {
+            let Some(a) = light_action(&action) else {
+                return Err("灯光指令只能是 爆闪 / 慢闪 / 常亮 / 熄灭".to_string());
+            };
+            Ok(GdgjCmd {
+                device,
+                target: GdgjTarget::Light(a),
+            })
+        }
+        "曲目" => {
+            let track: u32 = action
+                .parse()
+                .map_err(|_| format!("曲目要写数字，收到「{action}」"))?;
+            if !(1..=3000).contains(&track) {
+                return Err(format!("曲目 {track} 超出 1-3000"));
+            }
+            Ok(GdgjCmd {
+                device,
+                target: GdgjTarget::Track(track),
+            })
+        }
+        other => Err(format!("指令类型只能是 灯光 或 曲目，收到「{other}」")),
     }
-    if !(1..=3000).contains(&track) {
-        return Err(format!("曲目 {track} 超出 1-3000"));
-    }
-    if mode > 1 {
-        return Err(format!(
-            "第 3 段只能写 0（循环）或 1（播一遍），收到的是 {mode}；想循环写 GDGJ-{track}-0，想播一遍写 GDGJ-{track}-1"
-        ));
-    }
-    Ok(GdgjCmd {
-        folder,
-        track,
-        times: mode,
-    })
 }
 
-/// 宽松版：只判能不能用（内部与单测用），需要原因就用 `parse_gdgj_detail`。
+/// 宽松版：只判能不能用（仅单测用），需要原因就用 `parse_gdgj_detail`。
+#[cfg(test)]
 pub fn parse_gdgj(text: &str) -> Option<GdgjCmd> {
     parse_gdgj_detail(text).ok()
 }
 
-/// GDGJ 指令 → (指令 key, 组合播放参数)。
-/// `0` = 循环（`loop_track`：先开单曲循环再指定曲目）；
-/// `1` = 播一遍（组合播放单段，播完自停；曲目 >255 只能退回 0x03）。
+/// GDGJ 指令 → (指令 key, 组合播放参数)。灯光直通对应动作；曲目固定循环播放。
 pub fn gdgj_action(cmd: &GdgjCmd) -> Result<(&'static str, String), String> {
-    // 0 = 循环播放，不是「播 0 遍」。
-    if cmd.times == 0 {
-        return Ok(("loop_track", String::new()));
+    match cmd.target {
+        GdgjTarget::Light(a) => Ok((a, String::new())),
+        GdgjTarget::Track(_) => Ok(("loop_track", String::new())),
     }
-    if cmd.times != 1 {
-        return Err("第 3 段只能写 0（循环）或 1（播一遍）".to_string());
-    }
-    // 播一遍走组合播放：`0x03 指定曲目` 在不少固件上是循环播放、不会自己停，
-    // 只有组合播放 `0x21` 是「播完就停」。曲目号 >255 时段里装不下（1 字节），才退回 0x03。
-    if cmd.track > 255 {
-        return Ok(("play_track", String::new()));
-    }
-    Ok(("combo_play", format!("{:02}-{:02}", cmd.folder, cmd.track)))
 }
 
 fn match_action(text: &str) -> Option<&'static str> {
@@ -1940,8 +2911,16 @@ fn match_action(text: &str) -> Option<&'static str> {
     }
     // 「停止」单独两个字也要认：现场发的最多的就是它，早先只认「停止播放」导致发了没反应
     if hit(&[
-        "停止播放", "停播", "停止播报", "停止声音", "停止播报声音", "停止", "停一下", "先停",
-        "别响", "别播了",
+        "停止播放",
+        "停播",
+        "停止播报",
+        "停止声音",
+        "停止播报声音",
+        "停止",
+        "停一下",
+        "先停",
+        "别响",
+        "别播了",
     ]) {
         return Some("stop");
     }
@@ -1963,151 +2942,407 @@ fn match_action(text: &str) -> Option<&'static str> {
     None
 }
 
-/// 消息里点名了某台设备就发给它，否则发第一台。
-fn pick_by_text<'a>(cfg: &'a LightConfig, text: &str) -> Option<&'a LightDevice> {
-    cfg.devices
-        .iter()
-        .filter(|d| !d.name.trim().is_empty())
-        .find(|d| text.contains(d.name.trim()))
-        .or_else(|| cfg.devices.first())
+// ---------------- 多维表格记录变更驱动 ----------------
+
+fn field_ready(id: &str, name: &str) -> bool {
+    !id.trim().is_empty() || !name.trim().is_empty()
 }
 
-/// 消息触发的判定：开关打开、且事件来自绑定的任一应用、文本命中指令词才返回动作。
-fn resolve_trigger(enabled: bool, bound_apps: &[String], app_id: &str, text: &str) -> Option<&'static str> {
-    if !enabled {
-        return None;
-    }
-    let want = app_id.trim();
-    if want.is_empty() {
-        return None;
-    }
-    // 绑了多个应用：任意一个发来的消息都算
-    if !bound_apps.iter().any(|a| a.trim() == want) {
-        return None;
-    }
-    match_action(text)
+pub fn credential_app_id(cred: &str) -> Option<String> {
+    crate::credentials::saved_brief()
+        .into_iter()
+        .find(|x| x.0 == cred)
+        .map(|x| x.2)
 }
 
-/// 长连接收到消息事件时的入口：命中关键词就异步下发一帧。
-/// `app_id` 是收到事件的应用，只有配置里勾选的那些凭证才生效。
-pub fn on_message(app_id: &str, payload: &Value) {
-    let cfg = load_config();
-    if !cfg.feishu_enabled || cfg.trigger_app_ids.is_empty() {
-        return;
+fn binding_fields_ready(b: &BaseSyncConfig) -> bool {
+    !b.device_field_id.trim().is_empty() && !b.cmd_field_id.trim().is_empty()
+}
+
+/// 每行上一次下发的状态快照：device_id -> `toggle|action|params|dur`，状态没变就不重复下发。
+pub fn base_state() -> &'static Mutex<HashMap<String, String>> {
+    static C: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 设备 → 到期自动关闭任务句柄：重新开启或手动关闭时取消旧计时。
+pub(crate) struct BaseTimerEntry {
+    deadline: Instant,
+    /// 到期的墙钟时间（毫秒），用于落盘与重启恢复。
+    deadline_ms: i64,
+    action: String,
+    close_action: String,
+    duration_secs: u64,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+pub fn base_timers() -> &'static Mutex<HashMap<String, BaseTimerEntry>> {
+    static C: OnceLock<Mutex<HashMap<String, BaseTimerEntry>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 落盘的定时关闭数据（`.platform_data/light_timers.json`）：
+/// 设备、原动作、关闭动作、持续时间、到期墙钟时间。本地保存，服务重启后据此恢复。
+#[derive(Serialize, Deserialize)]
+struct BaseTimerPersist {
+    device_id: String,
+    action: String,
+    close_action: String,
+    duration_secs: u64,
+    created_ms: i64,
+    deadline_ms: i64,
+}
+
+fn timers_path() -> PathBuf {
+    data_dir().join("light_timers.json")
+}
+
+/// 把当前未触发的定时任务（含持续时间数据）写入本地文件。
+fn persist_base_timers() {
+    let list: Vec<BaseTimerPersist> = match base_timers().lock() {
+        Ok(t) => t
+            .iter()
+            .map(|(id, e)| BaseTimerPersist {
+                device_id: id.clone(),
+                action: e.action.clone(),
+                close_action: e.close_action.clone(),
+                duration_secs: e.duration_secs,
+                created_ms: chrono::Utc::now().timestamp_millis(),
+                deadline_ms: e.deadline_ms,
+            })
+            .collect(),
+        Err(_) => return,
+    };
+    if let Ok(text) = serde_json::to_string_pretty(&list) {
+        let _ = std::fs::write(timers_path(), text);
     }
-    // 没勾选的应用一律不看：连记录都不写，免得别的机器人的聊天刷进下发记录
-    let app = app_id.trim();
-    if app.is_empty() || !cfg.trigger_app_ids.iter().any(|a| a.trim() == app) {
-        return;
-    }
-    let msg = payload.pointer("/event/message").cloned().unwrap_or(Value::Null);
-    if msg.is_null() {
-        return;
-    }
-    let chat_id = msg.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
-    let allow = cfg.allow_chats.trim();
-    if !allow.is_empty() {
-        let ok = allow
-            .split(',')
-            .map(|s| s.trim())
-            .any(|s| !s.is_empty() && s == chat_id);
-        if !ok {
-            return;
-        }
-    }
-    let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("");
-    let text = extract_text(content);
-    let id = msg.get("message_id").and_then(|v| v.as_str()).unwrap_or("");
-    if !mark_seen(id) {
-        return;
-    }
-    // GDGJ-曲目-次数：设备指令优先，命中就按曲目 + 次数下发。
-    if text.to_ascii_uppercase().contains("GDGJ") {
-        let cmd = match parse_gdgj_detail(&text) {
-            Ok(c) => c,
-            Err(e) => {
-                // 报错写进下发记录，现场能自己看出是格式写错了还是设备问题
-                log_recv(&text, "GDGJ", "格式不对", &e);
-                return;
-            }
-        };
-        let Some(dev) = pick_by_text(&cfg, &text) else {
-            log_recv(&text, "GDGJ", "无设备", "灯控里没有可下发的设备，先添加报警灯");
-            return;
-        };
-        let (action, pairs) = match gdgj_action(&cmd) {
-            Ok(v) => v,
-            Err(e) => {
-                log_recv(&text, "GDGJ", "参数不支持", &e);
-                return;
-            }
-        };
-        let device_id = dev.id.clone();
-        // loop_track 也要带曲目号：漏了会一律播第 1 首（`GDGJ-3` 在群里发出来变成播第 1 首）
-        let values: Vec<u32> = if matches!(action, "play_track" | "loop_track") {
-            vec![cmd.track]
+}
+
+/// 到点执行关闭：灯光 off / 曲目 stop，执行后清掉本地计时数据并落盘。
+fn spawn_close_task(
+    id: String,
+    close_action: String,
+    duration_secs: u64,
+    wait: Duration,
+    resumed: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let text = if resumed {
+            format!("服务重启后补执行：持续 {duration_secs} 秒已到期，自动关闭")
         } else {
-            Vec::new()
+            format!("持续 {duration_secs} 秒到期，自动关闭")
         };
         let ctx = TriggerCtx {
-            text: text.clone(),
-            hit: match cmd.times {
-                0 => format!("GDGJ 第 {} 曲 循环", cmd.track),
-                1 => format!("GDGJ 第 {} 曲 播一遍", cmd.track),
-                n => format!("GDGJ 第 {} 曲 播 {n} 遍", cmd.track),
-            },
+            text,
+            ..Default::default()
         };
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _ = send_action(Some(&device_id), action, &values, &pairs, Some(ctx)).await;
-            });
+        let _ = send_action(Some(&id), &close_action, &[], "", Some(ctx)).await;
+        if let Ok(mut t) = base_timers().lock() {
+            t.remove(&id);
         }
+        persist_base_timers();
+    })
+}
+
+/// 取消某设备尚未到期的定时关闭任务，并同步更新本地保存的数据。
+pub fn cancel_base_timer(device_id: &str) {
+    if let Ok(mut t) = base_timers().lock() {
+        if let Some(e) = t.remove(device_id) {
+            e.handle.abort();
+        }
+    }
+    persist_base_timers();
+}
+
+/// 灯光类开启动作（爆闪 / 慢闪 / 常亮）。
+fn is_light_action(action: &str) -> bool {
+    matches!(action, "flash" | "slow" | "on")
+}
+
+/// 开启后登记到期关闭任务：灯光类到期关灯(off)，曲目 / 播放类到期停止(stop)。
+/// 同一设备尚未到期时再次收到指令，新持续时间在「剩余时长」基础上累加，而非重新计满。
+/// 持续时间与到期时间同步落盘（`.platform_data/light_timers.json`），服务重启后仍可恢复执行。
+pub fn schedule_base_timer(device_id: &str, action: &str, secs: u64) {
+    if secs == 0 || device_id.trim().is_empty() {
         return;
     }
-    // 先记账后执行：原文一律进下发记录，命中关键词才真的下发。
-    let Some(action) = resolve_trigger(cfg.feishu_enabled, &cfg.trigger_app_ids, app_id, &text) else {
-        log_recv(&text, "", "未匹配", "消息里没有指令词，未下发");
-        return;
+    let close_action = if is_light_action(action) {
+        "off"
+    } else {
+        "stop"
+    }
+    .to_string();
+    let id = device_id.to_string();
+    let now = Instant::now();
+    // 读取旧任务剩余时长（已到期则按 0 计），本次持续时间叠加到剩余之上。
+    let remaining = match base_timers().lock() {
+        Ok(t) => t
+            .get(&id)
+            .map(|e| e.deadline.saturating_duration_since(now))
+            .unwrap_or(Duration::from_secs(0)),
+        Err(_) => Duration::from_secs(0),
     };
-    // 停止 / 熄灭 / 暂停这类「收场」指令：消息里没点名设备就全场下发，别只停一台。
-    let named = cfg
-        .devices
-        .iter()
-        .find(|d| !d.name.trim().is_empty() && text.contains(d.name.trim()));
-    let targets: Vec<String> = match named {
-        Some(d) => vec![d.id.clone()],
-        None if matches!(action, "stop" | "off" | "pause") => {
-            cfg.devices.iter().map(|d| d.id.clone()).collect()
-        }
-        None => match pick_by_text(&cfg, &text) {
-            Some(d) => vec![d.id.clone()],
-            None => Vec::new(),
-        },
-    };
-    if targets.is_empty() {
-        log_recv(&text, action, "无设备", "灯控里没有可下发的设备，先添加报警灯");
+    let wait = remaining + Duration::from_secs(secs);
+    let deadline = now + wait;
+    let deadline_ms = chrono::Utc::now().timestamp_millis() + wait.as_millis() as i64;
+    cancel_base_timer(&id);
+    let handle = spawn_close_task(id.clone(), close_action.clone(), secs, wait, false);
+    if let Ok(mut t) = base_timers().lock() {
+        t.insert(
+            id,
+            BaseTimerEntry {
+                deadline,
+                deadline_ms,
+                action: action.to_string(),
+                close_action,
+                duration_secs: secs,
+                handle,
+            },
+        );
+    }
+    persist_base_timers();
+}
+
+/// 服务启动时恢复本地保存的持续时间任务：
+/// 未到期的按剩余时间重新计时；已经到时间的立即补执行停止（灯光→熄灭，曲目→停止）。
+pub fn restore_base_timers() {
+    let text = std::fs::read_to_string(timers_path()).unwrap_or_default();
+    if text.trim().is_empty() {
         return;
     }
-    let ctx = TriggerCtx {
-        text: text.clone(),
-        hit: if targets.len() > 1 {
-            format!("{action}（{} 台）", targets.len())
-        } else {
-            action.to_string()
-        },
-    };
+    let list: Vec<BaseTimerPersist> = serde_json::from_str(&text).unwrap_or_default();
+    if list.is_empty() {
+        return;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for e in list {
+        if e.device_id.trim().is_empty() {
+            continue;
+        }
+        let id = e.device_id.clone();
+        let remaining_ms = e.deadline_ms - now_ms;
+        if remaining_ms <= 0 {
+            // 停机期间已经到点：启动后立即补执行停止，句柄不登记（执行完自行清盘）
+            let handle = spawn_close_task(
+                id,
+                e.close_action.clone(),
+                e.duration_secs,
+                Duration::from_millis(0),
+                true,
+            );
+            drop(handle);
+            continue;
+        }
+        let wait = Duration::from_millis(remaining_ms as u64);
+        let handle = spawn_close_task(
+            id.clone(),
+            e.close_action.clone(),
+            e.duration_secs,
+            wait,
+            false,
+        );
+        if let Ok(mut t) = base_timers().lock() {
+            t.insert(
+                id,
+                BaseTimerEntry {
+                    deadline: Instant::now() + wait,
+                    deadline_ms: e.deadline_ms,
+                    action: e.action.clone(),
+                    close_action: e.close_action.clone(),
+                    duration_secs: e.duration_secs,
+                    handle,
+                },
+            );
+        }
+    }
+    persist_base_timers();
+}
+
+/// 从文本里提取首个 1-3000 的曲目号。
+fn track_number(text: &str) -> Option<u32> {
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    let n: u32 = digits.parse().ok()?;
+    (1..=3000).contains(&n).then_some(n)
+}
+
+/// 指令字段文本解析：先认灯光词，再认曲目号（循环播放）。返回 `(action, params)`。
+pub fn resolve_base_cmd(text: &str) -> Option<(&'static str, Vec<u32>)> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(a) = match_action(t) {
+        return Some((a, Vec::new()));
+    }
+    track_number(t).map(|n| ("loop_track", vec![n]))
+}
+
+/// 解析事件操作人：飞书 `operator_id` 可能是对象（open_id / union_id / user_id），也可能直接是字符串。
+fn operator_text(operator: &Value) -> String {
+    if let Some(s) = operator.as_str() {
+        return s.trim().to_string();
+    }
+    operator
+        .get("open_id")
+        .and_then(|v| v.as_str())
+        .or_else(|| operator.get("union_id").and_then(|v| v.as_str()))
+        .or_else(|| operator.get("user_id").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// 文档是否属于某条推送：只核对真实 obj_token / Wiki token 和数据表。
+/// 绑定上的 App ID、旧凭证 ID、启用状态和创建先后均不参与拦截。
+fn document_matches(b: &BaseSyncConfig, file_token: &str, table_id: &str) -> bool {
+    if b.app_token.trim().is_empty()
+        || b.table_id.trim().is_empty()
+        || b.table_id.trim() != table_id
+    {
+        return false;
+    }
+    file_token == b.app_token.trim()
+        || (!b.wiki_token.trim().is_empty() && file_token == b.wiki_token.trim())
+}
+
+/// 独立保存的运行时文档绑定。base_sync 仅是初始化表单，不参与推送识别和事件下发。
+fn all_documents(cfg: &LightConfig) -> Vec<&BaseSyncConfig> {
+    cfg.documents.iter().collect()
+}
+
+fn select_event_binding(
+    cfg: &LightConfig,
+    file_token: &str,
+    table_id: &str,
+) -> Option<BaseSyncConfig> {
+    all_documents(cfg)
+        .into_iter()
+        .filter(|b| document_matches(b, file_token, table_id))
+        .min_by_key(|b| if binding_fields_ready(b) { 0 } else { 1 })
+        .cloned()
+}
+
+/// Base 记录变更事件：来源 App ID 存在于当前客户端凭证库即可进入处理。
+/// 本地完整绑定仅作接口失败时的离线回退；无论字段由哪个客户端同步，
+/// 都优先按本次事件的 App ID、文档和数据表动态解析字段，不以本地绑定作为前置条件。
+pub fn on_base_record(app_id: &str, payload: &Value) {
+    let app_id = app_id.trim();
+    if app_id.is_empty()
+        || !crate::credentials::saved_brief()
+            .iter()
+            .any(|(_, _, saved_app_id)| saved_app_id == app_id)
+    {
+        return;
+    }
+    let cfg = load_config();
+    let ev = payload.get("event").cloned().unwrap_or(Value::Null);
+    let file_token = ev.get("file_token").and_then(|v| v.as_str()).unwrap_or("");
+    let table_id = ev.get("table_id").and_then(|v| v.as_str()).unwrap_or("");
+    let binding =
+        select_event_binding(&cfg, file_token, table_id).unwrap_or_else(|| BaseSyncConfig {
+            app_id: app_id.to_string(),
+            app_token: file_token.to_string(),
+            table_id: table_id.to_string(),
+            ..Default::default()
+        });
+    let event_app_id = app_id.to_string();
+
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        // 多台时逐台下发：每台都会自动建连，失败的那台各自记一条
-        for id in targets {
-            let ctx = ctx.clone();
-            handle.spawn(async move {
-                let _ = send_action(Some(&id), action, &[], "", Some(ctx)).await;
-            });
-        }
+        let payload = payload.clone();
+        handle.spawn(async move {
+            let binding = match crate::modules::light_base_sync::resolve_event_binding(
+                &event_app_id,
+                &payload,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(_) if binding_fields_ready(&binding) => binding,
+                Err(error) => {
+                    log_base("", "", "事件处理失败", &error, "", "", &binding);
+                    return;
+                }
+            };
+            if let Err(error) =
+                crate::modules::light_base_sync::apply_base_event(&cfg, &binding, &payload).await
+            {
+                log_base("", "", "事件处理失败", &error, "", "", &binding);
+            }
+        });
     }
 }
 
-// ---------------- 模块定义 ----------------
+/// 区域判定事件入口：判定与回写联动已移除，归属匹配后也不回拉、不判定、不产生记录流水。
+pub fn on_region_record(app_id: &str, payload: &Value) {
+    let cfg = load_config();
+    let r = &cfg.region_sync;
+    if r.app_token.trim().is_empty() {
+        return;
+    }
+    let ev = payload.get("event").cloned().unwrap_or(Value::Null);
+    if ev.get("file_token").and_then(|v| v.as_str()).unwrap_or("") != r.app_token.trim() {
+        return;
+    }
+    // 区域绑定与事件来源也统一按 App ID 核对。
+    let want = if r.app_id.trim().is_empty() {
+        credential_app_id(&r.credential).unwrap_or_default()
+    } else {
+        r.app_id.trim().to_string()
+    };
+    if want.is_empty() || want != app_id.trim() {
+        return;
+    }
+}
+
+/// 指定文档绑定的来源类型。
+pub fn base_type_name(binding: &BaseSyncConfig) -> &'static str {
+    if binding.wiki_token.trim().is_empty() {
+        "云盘"
+    } else {
+        "知识库"
+    }
+}
+
+/// 记录一条来自多维表格的下发/未下发流水，供面板「下发记录」排查。
+pub fn log_base(
+    device: &str,
+    hit: &str,
+    note: &str,
+    why: &str,
+    text: &str,
+    duration: &str,
+    binding: &BaseSyncConfig,
+) {
+    let base_type = base_type_name(binding);
+    log_entry(&json!({
+        "time": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        "t": chrono::Utc::now().timestamp_millis(),
+        "device_id": "",
+        "device": device,
+        "addr": "",
+        "action": "",
+        "name": "多维表格",
+        "cmd": "",
+        "frame": "",
+        "ok": true,
+        "note": note,
+        "error": why,
+        "text": text,
+        "hit": hit,
+        "source": "base",
+        "base_type": base_type,
+        "ms": 0,
+        "duration": duration,
+    }));
+}
 
 pub struct LightModule;
 
@@ -2129,8 +3364,9 @@ impl WorkModule for LightModule {
         ModuleMeta {
             key: "light".to_string(),
             title: "飞书灯控".to_string(),
-            description: "多台串口服务器常连接管理，YX02S 全量指令（37 条）单发或批量下发，查询带回包解析，支持群内关键词触发。"
-                .to_string(),
+            description:
+                "多台串口服务器常连接管理，YX02S 全量指令（37 条）单发下发，查询带回包解析。"
+                    .to_string(),
             icon: "bolt".to_string(),
             version: "1.3".to_string(),
             inputs: Vec::new(),
@@ -2167,197 +3403,107 @@ impl WorkModule for LightModule {
 
 #[cfg(test)]
 mod gdgj_tests {
-    use super::{gdgj_action, parse_gdgj, parse_gdgj_detail, GdgjCmd};
+    use super::{gdgj_action, parse_gdgj, parse_gdgj_detail, GdgjCmd, GdgjTarget};
 
     #[test]
-    fn parses_the_documented_form() {
-        // GDGJ-曲目-模式：两段式，文件夹默认 0（根目录）
+    fn parses_track_command() {
+        let c = parse_gdgj("GDGJ-报警2-曲目-1").unwrap();
+        assert_eq!(c.device, "报警2");
+        assert_eq!(c.target, GdgjTarget::Track(1));
+        // 大小写、下划线、空格、@ 前缀都能认；后面带人话不读歪
         assert_eq!(
-            parse_gdgj("GDGJ-2-0"),
-            Some(GdgjCmd { folder: 1, track: 2, times: 0 })
+            parse_gdgj("@_user_1 gdgj_报警2_曲目_7").unwrap().target,
+            GdgjTarget::Track(7)
         );
         assert_eq!(
-            parse_gdgj("GDGJ-2-1"),
-            Some(GdgjCmd { folder: 1, track: 2, times: 1 })
-        );
-        // 大小写、全角横杠、空格、@ 前缀都能认
-        assert_eq!(
-            parse_gdgj("@_user_1 gdgj_3_0"),
-            Some(GdgjCmd { folder: 1, track: 3, times: 0 })
+            parse_gdgj("GDGJ 报警2 曲目 12 请播放").unwrap().target,
+            GdgjTarget::Track(12)
         );
         assert_eq!(
-            parse_gdgj("GDGJ 4－1"),
-            Some(GdgjCmd { folder: 1, track: 4, times: 1 })
+            parse_gdgj("GDGJ-报警2-曲目-5，谢谢").unwrap().target,
+            GdgjTarget::Track(5)
         );
-        // 三段：GDGJ-文件夹-曲目-模式
-        assert_eq!(
-            parse_gdgj("GDGJ-2-7-0"),
-            Some(GdgjCmd { folder: 2, track: 7, times: 0 })
-        );
-        // 后面跟一句人话、还带数字，也不能把参数读歪
-        assert_eq!(
-            parse_gdgj("GDGJ-4-0 请循环第 4 首"),
-            Some(GdgjCmd { folder: 1, track: 4, times: 0 })
-        );
-        assert_eq!(
-            parse_gdgj("GDGJ-2-1 播 3 次"),
-            Some(GdgjCmd { folder: 1, track: 2, times: 1 })
-        );
-        assert_eq!(
-            parse_gdgj("GDGJ-2-0，谢谢"),
-            Some(GdgjCmd { folder: 1, track: 2, times: 0 })
-        );
+    }
+
+    #[test]
+    fn parses_light_command() {
+        let cases = [
+            ("爆闪", "flash"),
+            ("慢闪", "slow"),
+            ("常亮", "on"),
+            ("熄灭", "off"),
+        ];
+        for (word, key) in cases {
+            let text = format!("GDGJ-报警2-灯光-{word}");
+            let c = parse_gdgj(&text).unwrap();
+            assert_eq!(c.device, "报警2");
+            assert_eq!(c.target, GdgjTarget::Light(key));
+        }
     }
 
     #[test]
     fn rejects_bad_input() {
         assert_eq!(parse_gdgj("没有指令"), None);
-        assert_eq!(parse_gdgj("GDGJ"), None);            // 缺参数
-        // 一段式现在是合法的：GDGJ-1 = 第 1 首循环
-        assert_eq!(
-            parse_gdgj("GDGJ-1"),
-            Some(GdgjCmd { folder: 1, track: 1, times: 0 })
-        );
-        assert_eq!(parse_gdgj("GDGJ-0-1"), None);        // 曲目从 1 开始
-        assert_eq!(parse_gdgj("GDGJ-3001-1"), None);     // 曲目上限 3000
-        assert_eq!(parse_gdgj("GDGJ-1-0-1"), None);      // 四段以上不认
+        assert_eq!(parse_gdgj("GDGJ"), None);
+        // 旧的数字格式不再兼容：段里没有设备名/类型，直接拒
+        assert_eq!(parse_gdgj("GDGJ-1"), None);
+        assert_eq!(parse_gdgj("GDGJ-2-1"), None);
+        // 类型非法
+        assert!(parse_gdgj_detail("GDGJ-报警2-声音-1").is_err());
+        // 灯光指令非法
+        assert!(parse_gdgj_detail("GDGJ-报警2-灯光-旋转").is_err());
+        // 曲目不是数字
+        assert!(parse_gdgj_detail("GDGJ-报警2-曲目-abc").is_err());
+        // 曲目超范围
+        assert_eq!(parse_gdgj("GDGJ-报警2-曲目-0"), None);
+        assert_eq!(parse_gdgj("GDGJ-报警2-曲目-3001"), None);
     }
 
     #[test]
-    fn only_zero_and_one_are_accepted() {
-        // 严格执行新规则：第 3 段写 2、3、30 一律拒绝
-        for mode in [2u32, 3, 4, 30] {
-            let text = format!("GDGJ-2-{mode}");
-            assert_eq!(parse_gdgj(&text), None, "{text} 应该被拒");
-            let err = parse_gdgj_detail(&text).unwrap_err();
-            assert!(
-                err.contains("只能写 0") && err.contains("1"),
-                "{text} 的报错要说清只能写 0 或 1，实际：{err}"
-            );
-        }
-        // 三段式同样严格
-        assert_eq!(parse_gdgj("GDGJ-2-5-2"), None);
-    }
-
-    #[test]
-    fn zero_means_loop_one_means_play_once() {
-        // 0 = 循环：两步下发（开单曲循环 + 指定曲目）
-        for t in [1u32, 2, 3, 4] {
-            let c = GdgjCmd { folder: 1, track: t, times: 0 };
+    fn action_mapping() {
+        // 曲目固定循环
+        for t in [1u32, 2, 3, 300] {
+            let c = GdgjCmd {
+                device: "d".into(),
+                target: GdgjTarget::Track(t),
+            };
             assert_eq!(gdgj_action(&c).unwrap(), ("loop_track", String::new()));
         }
-        // 1 = 播一遍：组合播放单段，播完自停
-        for t in [1u32, 2, 3, 4] {
-            let c = GdgjCmd { folder: 1, track: t, times: 1 };
-            assert_eq!(
-                gdgj_action(&c).unwrap(),
-                ("combo_play", format!("01-{t:02}"))
-            );
+        // 灯光直通对应动作
+        for key in ["flash", "slow", "on", "off"] {
+            let c = GdgjCmd {
+                device: "d".into(),
+                target: GdgjTarget::Light(key),
+            };
+            assert_eq!(gdgj_action(&c).unwrap(), (key, String::new()));
         }
-        // 循环不能生成空参数（0 不是「播 0 遍」）
-        let (act, pairs) = gdgj_action(&GdgjCmd { folder: 0, track: 7, times: 0 }).unwrap();
-        assert_eq!(act, "loop_track");
-        assert!(pairs.is_empty());
-    }
-
-    #[test]
-    fn maps_folder_and_big_track() {
-        // 指定文件夹：02 文件夹第 7 首，播一遍
-        assert_eq!(
-            gdgj_action(&GdgjCmd { folder: 2, track: 7, times: 1 }).unwrap(),
-            ("combo_play", "02-07".to_string())
-        );
-        // 一段式：GDGJ-1 = 第 1 首循环（默认文件夹 1，走 0x19 00 + 0x03）
-        assert_eq!(
-            gdgj_action(&parse_gdgj_detail("GDGJ-1").unwrap()).unwrap(),
-            ("loop_track", String::new())
-        );
-        let c = parse_gdgj_detail("GDGJ-12").unwrap();
-        assert_eq!((c.folder, c.track, c.times), (1, 12, 0));
-        // 带人话也认：GDGJ-3 播放第 3 首
-        assert_eq!(parse_gdgj_detail("GDGJ-3 循环第 3 首").unwrap().track, 3);
-        // 两位数曲目必须是十进制：第 10 曲不能写成 0A
-        assert_eq!(
-            gdgj_action(&GdgjCmd { folder: 1, track: 10, times: 1 }).unwrap(),
-            ("combo_play", "01-10".to_string())
-        );
-        // 曲目号超过 255，组合播放装不下，退回 0x03
-        assert_eq!(
-            gdgj_action(&GdgjCmd { folder: 0, track: 300, times: 1 }).unwrap(),
-            ("play_track", String::new())
-        );
-        // 但还是可以循环（0x03 本来就能循环）
-        assert_eq!(
-            gdgj_action(&GdgjCmd { folder: 0, track: 300, times: 0 }).unwrap(),
-            ("loop_track", String::new())
-        );
-        // 防御：任何非 0/1 的模式直接报错，绝不猜成「播 N 遍」
-        assert!(gdgj_action(&GdgjCmd { folder: 0, track: 2, times: 3 }).is_err());
     }
 }
 
 #[cfg(test)]
-mod trigger_tests {
-    use super::resolve_trigger;
+mod base_field_tests {
+    use super::resolve_base_cmd;
 
-    fn ids(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    #[test]
+    fn cmd_light_words_resolve() {
+        assert_eq!(resolve_base_cmd("爆闪"), Some(("flash", vec![])));
+        assert_eq!(resolve_base_cmd("慢闪"), Some(("slow", vec![])));
+        assert_eq!(resolve_base_cmd("常亮"), Some(("on", vec![])));
+        assert_eq!(resolve_base_cmd("熄灭"), Some(("off", vec![])));
     }
 
     #[test]
-    fn disabled_never_fires() {
-        assert_eq!(resolve_trigger(false, &ids(&["cli_a"]), "cli_a", "爆闪"), None);
+    fn cmd_track_number_resolves_loop() {
+        assert_eq!(resolve_base_cmd("第 3 首"), Some(("loop_track", vec![3])));
+        assert_eq!(resolve_base_cmd("12"), Some(("loop_track", vec![12])));
+        assert_eq!(resolve_base_cmd("曲目 5"), Some(("loop_track", vec![5])));
     }
 
     #[test]
-    fn unbound_credential_never_fires() {
-        assert_eq!(resolve_trigger(true, &ids(&[]), "cli_a", "爆闪"), None);
-    }
-
-    #[test]
-    fn other_app_never_fires() {
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_b", "爆闪"), None);
-    }
-
-    #[test]
-    fn any_bound_app_fires() {
-        // 绑了多个应用：每个应用发来的消息都要能触发
-        let bound = ids(&["cli_a", "cli_b", "cli_c"]);
-        for app in ["cli_a", "cli_b", "cli_c"] {
-            assert_eq!(resolve_trigger(true, &bound, app, "爆闪"), Some("flash"), "应用 {app}");
-        }
-        assert_eq!(resolve_trigger(true, &bound, "cli_d", "爆闪"), None);
-    }
-
-    #[test]
-    fn four_commands_map_to_actions() {
-        let cases = [("爆闪", "flash"), ("慢闪", "slow"), ("常亮", "on"), ("熄灭", "off")];
-        for (text, want) in cases {
-            assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", text), Some(want), "文本 {text}");
-        }
-    }
-
-    #[test]
-    fn stop_words_are_recognized() {
-        // 现场发的最多的就是「停止」两个字，早先只认「停止播放」导致发了没反应
-        for text in ["停止", "停止播放", "停止声音", "停播", "别响了", "停一下"] {
-            assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", text), Some("stop"), "文本 {text}");
-        }
-        // 别被「停止」抢走：熄灭/关灯仍走 off，开灯仍走 on
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "关灯"), Some("off"));
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "开灯"), Some("on"));
-    }
-
-    #[test]
-    fn mention_prefix_still_matches() {
-        // 群里 @机器人 后文本会带 @_user_1 前缀
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "@_user_1 熄灭"), Some("off"));
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "@_user_1  爆闪 "), Some("flash"));
-    }
-
-    #[test]
-    fn unrelated_text_ignored() {
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", "今天天气不错"), None);
-        assert_eq!(resolve_trigger(true, &ids(&["cli_a"]), "cli_a", ""), None);
+    fn cmd_unknown_or_out_of_range_ignored() {
+        assert_eq!(resolve_base_cmd(""), None);
+        assert_eq!(resolve_base_cmd("今天天气不错"), None);
+        assert_eq!(resolve_base_cmd("0"), None);
+        assert_eq!(resolve_base_cmd("3001"), None);
     }
 }

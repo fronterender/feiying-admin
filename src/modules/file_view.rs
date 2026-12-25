@@ -15,11 +15,11 @@ use chrono::{DateTime, Local, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use serde_json::Value;
 
 use super::{FieldSpec, FieldType, ModuleContext, ModuleError, ModuleMeta, WorkModule};
 
@@ -539,7 +539,9 @@ fn explain(code: i32, msg: &str) -> String {
             "user_access_token 缺少用户身份权限（scope）：把权限清单导入开发者后台、重新授权后再查"
                 .to_string()
         }
-        99991672 => "缺少接口权限：应用未开通对应权限（scope），请在开发者后台申请并发布版本".to_string(),
+        99991672 => {
+            "缺少接口权限：应用未开通对应权限（scope），请在开发者后台申请并发布版本".to_string()
+        }
         99991673 => "应用未获得该资源的访问权限".to_string(),
         131006 => "缺少知识库权限：当前用户不是该空间成员，或没有该节点阅读权限".to_string(),
         131005 | 1061003 => "资源不存在：空间或节点已被删除/移动".to_string(),
@@ -572,8 +574,9 @@ fn extract_scopes(msg: &str) -> Vec<String> {
                 for part in inner.split(',') {
                     let s = part.trim();
                     let looks_like_scope = s.contains(':')
-                        && s.chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-'))
+                        && s.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '.' | '-')
+                        })
                         && !s.is_empty();
                     if looks_like_scope && !out.contains(&s.to_string()) {
                         out.push(s.to_string());
@@ -689,7 +692,9 @@ impl FileViewModule {
             "文件预览",
             client.post(url).json(&payload),
             Some(payload.clone()),
-        ).await else {
+        )
+        .await
+        else {
             return Err(ModuleError::Network("请求没有发出去".to_string()));
         };
         let body: TokenResp = serde_json::from_str(&text)
@@ -713,7 +718,11 @@ impl FileViewModule {
         let url = format!("{base}/open-apis/authen/v1/user_info");
         match Self::get::<UserInfoData>(client, &url, token, &[]).await {
             Ok((0, _, Some(d), _)) => {
-                let name = if d.name.trim().is_empty() { d.en_name } else { d.name };
+                let name = if d.name.trim().is_empty() {
+                    d.en_name
+                } else {
+                    d.name
+                };
                 let label = if name.trim().is_empty() {
                     Some(d.open_id.clone())
                 } else if d.open_id.is_empty() {
@@ -756,14 +765,14 @@ impl FileViewModule {
             query.push(("page_token", t.clone()));
         }
 
-        let (code, msg, data, status) = match Self::get::<DriveData>(client, &url, token, &query).await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                out.warn = Some(format!("云盘「{}」：{}", dir.path, e.message()));
-                return out;
-            }
-        };
+        let (code, msg, data, status) =
+            match Self::get::<DriveData>(client, &url, token, &query).await {
+                Ok(v) => v,
+                Err(e) => {
+                    out.warn = Some(format!("云盘「{}」：{}", dir.path, e.message()));
+                    return out;
+                }
+            };
         if code != 0 {
             out.scopes = extract_scopes(&msg);
             out.warn = Some(format!(
@@ -782,7 +791,11 @@ impl FileViewModule {
                         format!(
                             "{} / {}",
                             dir.path,
-                            if f.name.trim().is_empty() { "未命名文件夹" } else { &f.name }
+                            if f.name.trim().is_empty() {
+                                "未命名文件夹"
+                            } else {
+                                &f.name
+                            }
                         ),
                         dir.depth + 1,
                     ));
@@ -797,7 +810,11 @@ impl FileViewModule {
                 continue;
             }
             out.items.push(FileItem {
-                name: if f.name.trim().is_empty() { f.token.clone() } else { f.name },
+                name: if f.name.trim().is_empty() {
+                    f.token.clone()
+                } else {
+                    f.name
+                },
                 kind: drive_kind(&f.file_type),
                 source: "drive".to_string(),
                 source_name: "我的云空间".to_string(),
@@ -876,10 +893,7 @@ impl FileViewModule {
         node: &SavedNode,
         me: &str,
     ) -> WikiPage {
-        let url = format!(
-            "{base}/open-apis/wiki/v2/spaces/{}/nodes",
-            node.space_id
-        );
+        let url = format!("{base}/open-apis/wiki/v2/spaces/{}/nodes", node.space_id);
         let mut out = WikiPage::default();
 
         let mut query: Vec<(&str, String)> = vec![("page_size", WIKI_PAGE.to_string())];
@@ -890,14 +904,14 @@ impl FileViewModule {
             query.push(("page_token", t.clone()));
         }
 
-        let (code, msg, data, status) = match Self::get::<NodesData>(client, &url, token, &query).await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                out.warn = Some(format!("「{}」节点列表：{}", node.space_name, e.message()));
-                return out;
-            }
-        };
+        let (code, msg, data, status) =
+            match Self::get::<NodesData>(client, &url, token, &query).await {
+                Ok(v) => v,
+                Err(e) => {
+                    out.warn = Some(format!("「{}」节点列表：{}", node.space_name, e.message()));
+                    return out;
+                }
+            };
         if code != 0 {
             out.scopes = extract_scopes(&msg);
             out.warn = Some(format!(
@@ -916,7 +930,11 @@ impl FileViewModule {
                     format!(
                         "{} / {}",
                         node.path,
-                        if n.title.trim().is_empty() { "未命名节点" } else { &n.title }
+                        if n.title.trim().is_empty() {
+                            "未命名节点"
+                        } else {
+                            &n.title
+                        }
                     ),
                     node.depth + 1,
                 ));
@@ -939,7 +957,11 @@ impl FileViewModule {
                 continue;
             }
             out.items.push(FileItem {
-                name: if n.title.trim().is_empty() { n.node_token.clone() } else { n.title },
+                name: if n.title.trim().is_empty() {
+                    n.node_token.clone()
+                } else {
+                    n.title
+                },
                 kind: wiki_kind(&n.obj_type),
                 source: node.source.clone(),
                 source_name: node.space_name.clone(),
@@ -1137,7 +1159,9 @@ impl WorkModule for FileViewModule {
         // 线程数按 CPU 核数走，限制在 3–5：每个 worker 负责「一个文件夹的一页」，
         // 拉完一页发现还有 page_token 就把它放回队列继续翻；发现子文件夹也放回队列，
         // 于是相当于当前线程递归进去，同时最多 3–5 个文件夹在并行查。
-        let cpu = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+        let cpu = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(4);
         let workers = cpu.clamp(3, 5);
         println!("[文件查看] 并发线程数 {workers}（CPU {cpu} 核）");
 
@@ -1346,11 +1370,7 @@ impl WorkModule for FileViewModule {
                                 let mut sp = Probe::new();
                                 let mut req = 0usize;
                                 let spaces = FileViewModule::list_spaces(
-                                    &http,
-                                    &base,
-                                    &token,
-                                    &mut sp,
-                                    &mut req,
+                                    &http, &base, &token, &mut sp, &mut req,
                                 )
                                 .await;
                                 {
@@ -1415,7 +1435,7 @@ impl WorkModule for FileViewModule {
                                 save_shared(&ck, &last_save, true);
                                 if done {
                                     return;
-                                    }
+                                }
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
@@ -1555,7 +1575,14 @@ fn build_output(
 
     let mut warnings: Vec<String> = Vec::new();
     // 只保留本页（云盘 / 知识库 / 我的文档库）的错误，避免把通讯录、审计等其它功能的报错混进来
-    const FOREIGN: [&str; 6] = ["通讯录", "应用审计", "用户授权", "节日祝福", "推送记录", "MCP"];
+    const FOREIGN: [&str; 6] = [
+        "通讯录",
+        "应用审计",
+        "用户授权",
+        "节日祝福",
+        "推送记录",
+        "MCP",
+    ];
     // 旧版按「单轮请求总数」截断产生的提示：频控由时间窗口控制，旧断点里的这类残留不再展示
     const LEGACY_CAP: [&str; 2] = ["请求次数达到上限", "知识空间列表可能不完整"];
     for w in &ck.warnings {
@@ -1616,7 +1643,10 @@ fn fmt_ts(ts: &str) -> String {
         Err(_) => return "—".to_string(),
     };
     match DateTime::<Utc>::from_timestamp(secs, 0) {
-        Some(dt) => dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+        Some(dt) => dt
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
         None => "—".to_string(),
     }
 }
@@ -1683,7 +1713,11 @@ mod tests {
             .push("「知识库」节点列表：网络错误 error sending request".to_string());
         let out = build_output(&ck, 10, 0, false, false);
         let list = out["warnings"].as_array().expect("warnings 数组");
-        assert_eq!(list.len(), 1, "其它功能的报错不应出现在文件查看页：{list:?}");
+        assert_eq!(
+            list.len(),
+            1,
+            "其它功能的报错不应出现在文件查看页：{list:?}"
+        );
         assert!(list[0].as_str().unwrap().contains("知识库"));
     }
 
@@ -1700,8 +1734,13 @@ mod tests {
     fn checkpoint_expires_after_two_hours() {
         let now = 1_000_000_000;
         assert!(!checkpoint_expired(0, now), "无时间戳的旧断点不判过期");
-        assert!(!checkpoint_expired(now - CACHE_TTL_SECS, now), "刚好 2 小时仍有效");
-        assert!(checkpoint_expired(now - CACHE_TTL_SECS - 1, now), "超过 2 小时失效");
+        assert!(
+            !checkpoint_expired(now - CACHE_TTL_SECS, now),
+            "刚好 2 小时仍有效"
+        );
+        assert!(
+            checkpoint_expired(now - CACHE_TTL_SECS - 1, now),
+            "超过 2 小时失效"
+        );
     }
 }
-

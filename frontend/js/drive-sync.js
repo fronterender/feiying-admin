@@ -1,5 +1,5 @@
 /* File-level local -> Drive synchronization. Browser grants local access; secrets stay on server. */
-const DRIVE_SYNC={authorizing:false,needsConsent:false,configLoaded:false,loading:false,handle:null,localName:'',credentials:[],entries:[],files:new Map(),plan:null,lastPlan:null,busy:false,stop:false,pauseRequested:false,paused:false,resumeWaiters:[],messageText:'',messageError:false,seq:0,credential:'',folder:'',folders:[],statuses:new Map(),demo:false,queue:[],roots:[],selected:new Set(),explicit:new Set(),implied:new Set(),expanded:new Set(),fsHome:null,fsNodes:new Map(),fsExpanded:new Set(),fsExplicit:new Set(),fsDown:new Set(),fsLoading:false,fsError:''};
+const DRIVE_SYNC={authorizing:false,needsConsent:false,configLoaded:false,loading:false,handle:null,localName:'',credentials:[],entries:[],files:new Map(),plan:null,lastPlan:null,busy:false,stop:false,pauseRequested:false,paused:false,resumeWaiters:[],messageText:'',messageError:false,seq:0,credential:'',folder:'',folders:[],statuses:new Map(),demo:false,queue:[],roots:[],selected:new Set(),explicit:new Set(),implied:new Set(),expanded:new Set(),fsHome:null,fsNodes:new Map(),fsExpanded:new Set(),fsExplicit:new Set(),fsDown:new Set(),fsLoading:false,fsError:'',fsLocating:false,fsPathInput:'',fsLocateError:''};
 const DS_CONFIG='platform.drive-sync.config.v1';
 let dsHandleDb=null;
 function dsConfig(){try{const c=JSON.parse(localStorage.getItem(DS_CONFIG)||'{}');return c&&typeof c==='object'&&!Array.isArray(c)?c:{}}catch{return {}}}
@@ -188,15 +188,44 @@ async function dsFsLoadChildren(node){
   }catch(e){node.loading=false;dsMessage(e.message,true);return;}
   node.loading=false;dsRenderFsPicker();
 }
+function dsFsDisplayPath(path){
+  const raw=String(path||'');
+  if(raw.startsWith('\\\\?\\UNC\\'))return '\\\\'+raw.slice(8);
+  if(raw.startsWith('\\\\?\\'))return raw.slice(4);
+  return raw;
+}
+function dsFsSetHome(data){
+  DRIVE_SYNC.fsHome=data;
+  const root=dsFsGetNode(data.path);root.name=data.name;root.parent=data.parent||'';
+  root.items=(data.items||[]).map(it=>({name:it.name,path:it.path,parent:data.path}));
+  for(const it of root.items){const c=dsFsGetNode(it.path);c.parent=data.path;c.name=it.name;}
+  root.loaded=true;
+}
 async function dsFsEnsureHome(){
   if(DRIVE_SYNC.fsHome)return;
   const r=await apiGet('/api/tools/drive-sync/fs/home',{cache:'no-store'});
-  if(!r?.success)throw Error(r?.message||'主目录读取失败');
-  DRIVE_SYNC.fsHome=r.data;
-  const root=dsFsGetNode(r.data.path);root.name=r.data.name;root.parent=r.data.parent||'';
-  root.items=(r.data.items||[]).map(it=>({name:it.name,path:it.path,parent:r.data.path}));
-  for(const it of root.items){const c=dsFsGetNode(it.path);c.parent=r.data.path;c.name=it.name;}
-  root.loaded=true;
+  if(!r?.success)throw Error(r?.message||'系统根目录读取失败');
+  dsFsSetHome(r.data);
+}
+async function dsFsVisit(path){
+  if(DRIVE_SYNC.fsLocating)return;
+  DRIVE_SYNC.fsLocating=true;DRIVE_SYNC.fsLocateError='';dsRenderFsPicker();
+  try{
+    const r=await apiGet('/api/tools/drive-sync/fs/children?path='+encodeURIComponent(path),{cache:'no-store'});
+    if(!r?.success)throw Error(r?.message||'目录定位失败');
+    dsFsSetHome(r.data);DRIVE_SYNC.fsPathInput=dsFsDisplayPath(r.data.path);DRIVE_SYNC.fsExpanded.clear();
+  }catch(e){DRIVE_SYNC.fsLocateError=e.message;}
+  DRIVE_SYNC.fsLocating=false;dsRenderFsPicker();
+}
+function dsFsLocate(){
+  const path=String(DRIVE_SYNC.fsPathInput||'').trim();
+  if(!path){DRIVE_SYNC.fsLocateError='请输入要定位的本机目录，例如 D:\\projects\\platform';dsRenderFsPicker();return;}
+  return dsFsVisit(path);
+}
+function dsFsGoHome(){DRIVE_SYNC.fsPathInput='';return dsFsVisit('');}
+function dsFsSelectCurrent(){
+  const path=DRIVE_SYNC.fsHome?.path;if(!path)return;
+  dsFsToggle(path,!DRIVE_SYNC.fsExplicit.has(path));dsRenderFsPicker();
 }
 // 节点是否被整选：用户直接勾选，或被父整选向下覆盖
 function dsFsIsChecked(abs){return DRIVE_SYNC.fsExplicit.has(abs)||DRIVE_SYNC.fsDown.has(abs);}
@@ -277,9 +306,11 @@ function dsRenderFsPicker(){
   const root=DRIVE_SYNC.fsNodes.get(DRIVE_SYNC.fsHome.path);
   const rootItems=root?root.items.filter(it=>!it.name.startsWith('.')):[];
   const groups=rootItems.map(it=>{const c=DRIVE_SYNC.fsNodes.get(it.path)||dsFsGetNode(it.path);return dsRenderFsNode(c,0);}).join('');
-  const rootLine=root?`<div class="ds-tree-root"><span>${escapeHtml(DRIVE_SYNC.fsHome.name)} · ${escapeHtml(DRIVE_SYNC.fsHome.path)}</span></div>`:'';
+  const systemRoot=!DRIVE_SYNC.fsHome.path;
+  const currentSelected=!systemRoot&&DRIVE_SYNC.fsExplicit.has(DRIVE_SYNC.fsHome.path);
+  const rootLine=root?`<div class="ds-tree-root"><div class="ds-tree-current"><span>${escapeHtml(DRIVE_SYNC.fsHome.name)}${systemRoot?' · 系统根目录':' · '+escapeHtml(dsFsDisplayPath(DRIVE_SYNC.fsHome.path))}</span><div class="ds-tree-current-acts">${systemRoot?'':`<button type="button" class="btn btn-light" onclick="dsFsGoHome()" ${DRIVE_SYNC.fsLocating?'disabled':''}>返回此电脑</button><button type="button" class="btn btn-light" onclick="dsFsSelectCurrent()">${currentSelected?'取消选择当前文件夹':'选择当前文件夹'}</button>`}</div></div></div>`:'';
   const picked=[...DRIVE_SYNC.fsExplicit].length;
-  body.innerHTML=`<div class="ds-picker"><div class="ds-picker-tip">勾选要同步的文件夹；勾选子文件夹时连带其父文件夹，不会勾选兄弟节点。目录由本机服务读取，前端仅展示与选择。<div class="ds-picker-quota">限额：每日最多同步 10000 个文件，单个文件不超过 20M。</div></div><div class="ds-tree">${rootLine}${groups}</div><div class="ds-picker-acts"><span class="ds-picker-spacer"></span><button type="button" class="btn btn-light" onclick="closeModal()">取消</button><button type="button" class="btn btn-primary" onclick="dsConfirmFsSelection()" ${picked?'':'disabled'}>确定选择</button></div></div>`;
+  body.innerHTML=`<div class="ds-picker"><div class="ds-fs-location"><label for="ds-fs-path">本机文件目录</label><div class="ds-fs-location-row"><input id="ds-fs-path" class="ds-fs-path" value="${escapeHtml(DRIVE_SYNC.fsPathInput)}" placeholder="例如 D:/projects/platform" oninput="DRIVE_SYNC.fsPathInput=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();dsFsLocate();}" ${DRIVE_SYNC.fsLocating?'disabled':''}><button type="button" class="btn btn-light" onclick="dsFsLocate()" ${DRIVE_SYNC.fsLocating?'disabled':''}>${DRIVE_SYNC.fsLocating?'定位中…':'定位'}</button></div>${DRIVE_SYNC.fsLocateError?`<div class="ds-fs-locate-error">${escapeHtml(DRIVE_SYNC.fsLocateError)}</div>`:'<div class="ds-fs-location-tip">输入完整本机路径后按 Enter 或点击“定位”，再选择当前文件夹或其子文件夹。</div>'}</div><div class="ds-picker-tip">勾选要同步的文件夹；勾选子文件夹时连带其父文件夹，不会勾选兄弟节点。目录由本机服务读取，前端仅展示与选择。<div class="ds-picker-quota">限额：每日最多同步 10000 个文件，单个文件不超过 20M。</div></div><div class="ds-tree">${rootLine}${groups}</div><div class="ds-picker-acts"><span class="ds-picker-count">已选 ${picked} 个文件夹</span><span class="ds-picker-spacer"></span><button type="button" class="btn btn-light" onclick="closeModal()">取消</button><button type="button" class="btn btn-primary" onclick="dsConfirmFsSelection()" ${picked?'':'disabled'}>确定选择</button></div></div>`;
   const nextTree=body.querySelector('.ds-tree');
   if(nextTree)nextTree.scrollTop=scrollTop;
   body.querySelectorAll('input[data-indet]').forEach(c=>{c.indeterminate=true;});
@@ -294,8 +325,9 @@ function dsRenderFsPicker(){
 }
 async function dsOpenPicker(){
   openModal('选择本地文件夹','<div id="ds-picker-body"></div>');
-  DRIVE_SYNC.fsError='';DRIVE_SYNC.fsLoading=true;
-  DRIVE_SYNC.fsExplicit.clear();DRIVE_SYNC.fsDown.clear();
+  document.querySelector('#modal-root .modal')?.classList.add('ds-fs-modal');
+  DRIVE_SYNC.fsError='';DRIVE_SYNC.fsLoading=true;DRIVE_SYNC.fsLocating=false;DRIVE_SYNC.fsLocateError='';DRIVE_SYNC.fsPathInput='';DRIVE_SYNC.fsHome=null;
+  DRIVE_SYNC.fsExplicit.clear();DRIVE_SYNC.fsDown.clear();DRIVE_SYNC.fsExpanded.clear();
   dsRenderFsPicker();
   try{await dsFsEnsureHome();}catch(e){DRIVE_SYNC.fsError=e.message;}
   DRIVE_SYNC.fsLoading=false;dsRenderFsPicker();

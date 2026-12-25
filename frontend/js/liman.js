@@ -19,6 +19,7 @@ function lmRemember(v) {
     localStorage.setItem(LM.storeKey, JSON.stringify({
       org: v.org,
       ticket: v.ticket !== undefined ? v.ticket : (prev.ticket || ""),
+      order: v.order !== undefined ? v.order : (prev.order || ""),
     }));
   } catch (e) { /* 隐私模式忽略 */ }
 }
@@ -44,6 +45,7 @@ function renderLiman(m) {
         <div class="lm-hero-tags">
           <span class="lm-hero-tag">LM 账号登录</span>
           <span class="lm-hero-tag">基础服务支持查单</span>
+          <span class="lm-hero-tag">任务列表工单查询</span>
           <span class="lm-hero-tag ok">MCP 已就绪</span>
         </div>
       </div>
@@ -92,6 +94,38 @@ function renderLiman(m) {
 
       <div class="lm-card">
         <div class="lm-head">
+          <div class="lm-title">工单查询<span class="lm-tag">任务列表 · 待我审核</span></div>
+          <div class="lm-ops">
+            <button class="lm-btn" id="lm-wo-go" onclick="lmWorkOrder()">工单查询</button>
+          </div>
+        </div>
+        <div class="lm-form">
+          <label class="lm-f wide"><span>订单号（业务单号）</span>
+            <input id="lm-order-no" placeholder="例如 MPGD20260500006"
+                   value="${escapeHtml(saved.order || "MPGD20260500006")}"></label>
+        </div>
+        <div class="lm-hint">用上面填的地址 / 账号 / 密码登录，登录后<b>就在当前任务列表页</b>把订单号填进「业务单号」，点旁边的「查询」，<b>返回查询到的第一条工单</b>的全部字段（功能、业务单号、流程名称、组织、事项备注等）。不操作其他页面。<br>
+          查询固定走<b>后台无头浏览器</b>（不弹窗口），结果、执行记录和步骤截图就直接显示在本卡片下方。</div>
+        <div id="lm-wo-result"></div>
+      </div>
+
+      <div class="lm-card">
+        <div class="lm-head">
+          <div class="lm-title">工单查询接口<span class="lm-tag ok">可直接调用</span></div>
+          <div class="lm-ops"><button class="lm-btn ghost" onclick="lmCopyWorkOrderApi()">复制地址</button></div>
+        </div>
+        <div class="lm-mcp">
+          <div class="lm-row"><span>接口地址</span><code>${escapeHtml(location.origin + "/api/modules/liman/workorder")}</code></div>
+          <div class="lm-row"><span>请求方式</span><code>POST · JSON</code></div>
+          <div class="lm-row"><span>必传参数</span><code>order_no（订单号 / 业务单号）</code></div>
+          <div class="lm-row"><span>登录方式</span><code>use_saved=true 用本机保存的账号密码（本机与外部机器均可）；或显式传 url / account / password（可选 org_code）</code></div>
+          <div class="lm-row"><span>返回内容</span><code>found 是否查到 · ticket 第一条工单全部字段 · count 条数 · message（查不到返回「工单不存在」）；传 full=true 可附执行过程与截图</code></div>
+        </div>
+        <div class="lm-hint">登录后在当前任务列表页按「业务单号」查询，<b>只取第一条结果</b>，不操作其他页面；查询走后台无头浏览器，单次约需数十秒。请求示例：<code>{"order_no":"MPGD20260500006","use_saved":true}</code></div>
+      </div>
+
+      <div class="lm-card">
+        <div class="lm-head">
           <div class="lm-title">MCP 服务<span class="lm-tag ok">已就绪</span></div>
           <div class="lm-ops"><button class="lm-btn ghost" onclick="lmCopyMcp()">复制地址</button></div>
         </div>
@@ -100,6 +134,7 @@ function renderLiman(m) {
           <div class="lm-row"><span>方法</span><code>initialize · tools/list · tools/call</code></div>
           <div class="lm-row"><span>工具</span><code>liman_login(url, account, password, org_code?, login_method?)</code></div>
           <div class="lm-row"><span>工具</span><code>liman_ticket(service_no, url, account, password, org_code?, login_method?)</code></div>
+          <div class="lm-row"><span>工具</span><code>liman_work_order(order_no, url, account, password, org_code?, login_method?)</code></div>
         </div>
       </div>
 
@@ -284,6 +319,62 @@ async function lmTicket() {
   if (error) { toast(error); return; }
   lmRemember({ org, ticket: no });
   toast(d.found ? "已返回第一条服务单" : (d.message || "没查到"));
+}
+
+async function lmWorkOrder() {
+  if (LM.running) return;
+  const no = lmVal("lm-order-no");
+  if (!no) { toast("先填订单号（业务单号）"); return; }
+  const credentials = lmCredentials();
+  if (!credentials) return;
+  const org = lmVal("lm-org");
+
+  LM.running = true;
+  const btn = document.getElementById("lm-wo-go");
+  if (btn) { btn.classList.add("disabled"); btn.innerText = "查询中…"; }
+  // 进度与结果都直接显示在「工单查询」卡片里
+  const box = document.getElementById("lm-wo-result");
+  const t0 = Date.now();
+  const tick = () => {
+    const el = document.getElementById("lm-wo-log");
+    if (el) el.innerText = `无头浏览器执行中… 已用 ${((Date.now() - t0) / 1000).toFixed(1)}s`;
+  };
+  if (box) {
+    box.innerHTML = `<div class="lm-log"><div class="lm-log-hd"><b>执行记录</b><span>无头浏览器</span></div>
+      <div class="lm-log-live" id="lm-wo-log">无头浏览器执行中… 已用 0.0s</div></div>`;
+  }
+  if (LM.timer) clearInterval(LM.timer);
+  LM.timer = setInterval(tick, 200);
+
+  let res = null;
+  try {
+    res = await apiPost("/api/modules/liman/workorder", {
+      ...credentials,
+      org_code: org,
+      login_method: "lm",
+      order_no: no,
+      // 页面要展示执行记录与步骤截图，取完整诊断；外部接口调用默认只回工单信息
+      full: true,
+      // 工单查询固定无头：不弹窗口，过程全部写进卡片内的记录
+      headless: true,
+    });
+  } catch (e) {
+    res = null;
+  }
+
+  LM.running = false;
+  if (LM.timer) { clearInterval(LM.timer); LM.timer = null; }
+  if (btn) { btn.classList.remove("disabled"); btn.innerText = "工单查询"; }
+  if (!res?.success) {
+    const error = res?.message || "本地服务没响应";
+    if (box) box.innerHTML = `<div class="lm-empty bad">${escapeHtml(error)}</div>`;
+    toast(error);
+    return;
+  }
+  lmRemember({ org, order: no });
+  const d = res.data || {};
+  lmRenderWorkOrder(d);
+  toast(d.found ? `查到 ${d.count ?? 0} 条工单` : (d.message || "没查到"));
 }
 
 function lmFmtMs(ms) {
@@ -513,6 +604,43 @@ function lmStepsLog(steps, d) {
   return `<div class="lm-log">${head}<div class="lm-log-body">${rows}</div></div>`;
 }
 
+function lmRenderWorkOrder(d) {
+  // 结果渲染在「工单查询」卡片内的结果区
+  const box = document.getElementById("lm-wo-result");
+  if (!box) return;
+  d = d || {};
+  const log = lmStepsLog(d.steps, d);
+
+  if (!d.ok) {
+    const pe = Array.isArray(d.pageErrors) && d.pageErrors.length
+      ? `<div class="lm-log-d" style="padding:0 14px 8px">页面提示：${escapeHtml(d.pageErrors.join(" / "))}</div>`
+      : "";
+    box.innerHTML = `<div class="lm-banner bad">
+        <span class="lm-banner-t">工单查询失败</span>
+        <span class="lm-banner-m">${escapeHtml(d.message || "工单查询失败")}</span>
+        <span class="lm-banner-x">${escapeHtml(lmFmtMs(d.elapsedMs))}</span></div>
+      ${pe}${log}${lmDiagBlock(d, "工单")}`;
+    return;
+  }
+
+  const rows = Array.isArray(d.rows) ? d.rows.filter(r => r && typeof r === "object") : [];
+  const keys = [];
+  rows.forEach(r => Object.keys(r).forEach(k => { if (!keys.includes(k)) keys.push(k); }));
+  const engine = d.engine === "browser" ? "无头浏览器执行" : "HTTP 探测";
+  const table = rows.length
+    ? `<table class="lm-tk"><thead><tr>${keys.map(k => `<th>${escapeHtml(k)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.map(r => `<tr>${keys.map(k =>
+          `<td>${escapeHtml(String(r[k] === null || r[k] === undefined ? "" : r[k]))}</td>`).join("")}</tr>`).join("")}</tbody></table>`
+    : `<div class="lm-empty">${escapeHtml(d.message || "没有查到记录")}</div>`;
+  box.innerHTML = `<div class="lm-banner ${d.found ? "ok" : "bad"}">
+      <span class="lm-banner-t">${d.found ? "查到工单" : "没查到"}</span>
+      <span class="lm-banner-m">${escapeHtml(d.message || "")}</span>
+      <span class="lm-banner-x">${escapeHtml(lmFmtMs(d.elapsedMs))}</span></div>
+    <div class="lm-tk-head">共 <b>${escapeHtml(String(d.count ?? rows.length))}</b> 条工单 · ${engine} · 页面 <code>${escapeHtml(d.frameUrl || d.queryUrl || "")}</code></div>
+    ${table}
+    ${log}${lmDiagBlock(d, "工单")}`;
+}
+
 function lmRenderTicket(d) {
   const box = document.getElementById("lm-result");
   if (!box) return;
@@ -657,6 +785,16 @@ function lmRenderResult(r) {
 function lmCopyMcp() {
   const text = `${location.origin}/api/liman/mcp`;
   const done = () => toast("MCP 地址已复制");
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => toast(text));
+  } else {
+    toast(text);
+  }
+}
+
+function lmCopyWorkOrderApi() {
+  const text = `${location.origin}/api/modules/liman/workorder`;
+  const done = () => toast("工单查询接口地址已复制");
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done).catch(() => toast(text));
   } else {

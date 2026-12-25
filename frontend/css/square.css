@@ -15,6 +15,7 @@
   background: linear-gradient(180deg, #2f6bff, #8b5cf6);
 }
 .section-title .sec-bar.alt { background: linear-gradient(180deg, #9aa3b2, #c3c9d4); }
+.section-title .sec-bar.sole { background: linear-gradient(180deg, #14b8a6, #0ea5e9); }
 .section-title .count {
   font-size: 12px; font-weight: 600; color: #4b5563;
   background: #eef1f6; border-radius: 8px; padding: 1px 7px;

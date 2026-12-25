@@ -59,8 +59,9 @@ impl WorkModule for QccModule {
         ModuleMeta {
             key: "qcc".into(),
             title: "企业查询".into(),
-            description: "在当前浏览器的新标签页按企业名称查询天眼查或企查查，展示网页可见的搜索结果。"
-                .into(),
+            description:
+                "在当前浏览器的新标签页按企业名称查询天眼查或企查查，展示网页可见的搜索结果。"
+                    .into(),
             icon: "search".into(),
             icon_bg: Some("blue".into()),
             category: Some("企业查询".into()),
@@ -174,8 +175,12 @@ pub async fn search(
         let mut cdp = Cdp::attach_target(remote.port, &target_id)
             .await
             .map_err(|_| "无法连接本机浏览器的新标签页".to_string())?;
-        cdp.call("Page.enable", json!({})).await.map_err(|_| "无法初始化标签页".to_string())?;
-        cdp.call("Page.bringToFront", json!({})).await.map_err(|e| format!("无法激活查询标签页：{e}"))?;
+        cdp.call("Page.enable", json!({}))
+            .await
+            .map_err(|_| "无法初始化标签页".to_string())?;
+        cdp.call("Page.bringToFront", json!({}))
+            .await
+            .map_err(|e| format!("无法激活查询标签页：{e}"))?;
         let out = search_page(
             &mut cdp,
             &url,
@@ -199,8 +204,12 @@ pub async fn search(
             result["elapsed_ms"] = json!(started.elapsed().as_millis());
             ApiResponse::ok(result)
         }
-        Ok(Err(message)) => ApiResponse::ok(json!({"status":"error","message":message,"screenshots":shots,"site":site.name(),"company":company})),
-        Err(_) => ApiResponse::ok(json!({"status":"error","message":"自动查询超时，不能据此判定网站无法打开；请查看截图或在浏览器中核对。","screenshots":shots})),
+        Ok(Err(message)) => ApiResponse::ok(
+            json!({"status":"error","message":message,"screenshots":shots,"site":site.name(),"company":company}),
+        ),
+        Err(_) => ApiResponse::ok(
+            json!({"status":"error","message":"自动查询超时，不能据此判定网站无法打开；请查看截图或在浏览器中核对。","screenshots":shots}),
+        ),
     }
 }
 
@@ -274,7 +283,11 @@ async fn take_shot(cdp: &mut Cdp, shots: &mut Vec<Value>, step: &str, started: I
 }
 
 fn navigation_error(result: &Value) -> Option<&str> {
-    result.get("errorText").and_then(Value::as_str).map(str::trim).filter(|e| !e.is_empty())
+    result
+        .get("errorText")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
 }
 
 async fn search_page(
@@ -306,7 +319,9 @@ async fn search_page(
         }
         if !loaded {
             take_shot(cdp, shots, "打开网站异常（保留现场）", started).await;
-            return Err(format!("自动打开未完成：{error}。这不等于网站无法手动打开，请查看现场截图。"));
+            return Err(format!(
+                "自动打开未完成：{error}。这不等于网站无法手动打开，请查看现场截图。"
+            ));
         }
     }
     sleep(Duration::from_millis(600)).await;
@@ -410,7 +425,7 @@ async fn search_page(
                 take_shot(cdp, shots, "搜索结果页（无匹配）", started).await;
                 return Ok(
                     json!({"status":"empty","firms":[],"message":"查询页面未找到匹配的企业。","closed_ads":closed}),
-                )
+                );
             }
             _ => {}
         }
@@ -432,15 +447,23 @@ async fn search_page(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::chromium::Browser;
+    use super::*;
 
     #[test]
     fn navigation_checks_nonempty_error_text_only() {
-        for value in [json!({}), json!({"errorText": null}), json!({"errorText": ""}), json!({"errorText": "  "})] {
+        for value in [
+            json!({}),
+            json!({"errorText": null}),
+            json!({"errorText": ""}),
+            json!({"errorText": "  "}),
+        ] {
             assert_eq!(navigation_error(&value), None);
         }
-        assert_eq!(navigation_error(&json!({"errorText":"net::ERR_ABORTED"})),Some("net::ERR_ABORTED"));
+        assert_eq!(
+            navigation_error(&json!({"errorText":"net::ERR_ABORTED"})),
+            Some("net::ERR_ABORTED")
+        );
     }
 
     #[test]

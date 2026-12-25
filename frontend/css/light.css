@@ -15,15 +15,16 @@
 .lt-sub { font-size: 12px; color: #8f959e; }
 .lt-link { color: #3370ff; cursor: pointer; }
 .lt-link:hover { text-decoration: underline; }
-.lt-trigger-tip { font-size: 12.5px; color: #8f959e; margin-top: -2px; }
-.lt-conn.ok #lt-trigger-text { color: #2ea121; }
 
 /* 添加设备 */
 .lt-add {
+  position: relative;
   height: 28px; padding: 0 12px; border-radius: 6px; cursor: pointer;
   border: 1px solid #3370ff; background: #f0f5ff; color: #3370ff;
   font-size: 12.5px; font-weight: 600; transition: background .15s;
 }
+.lt-badge { position: absolute; top: -3px; right: -3px; width: 8px; height: 8px; border-radius: 50%; background: #c9cdd4; border: 1.5px solid #fff; }
+.lt-badge.on { background: #34c724; }
 .lt-add:hover { background: #e0ebff; }
 .lt-head-ops { display: flex; align-items: center; gap: 8px; }
 .lt-add.ghost { border-color: #dee0e3; background: #fff; color: #646a73; }
@@ -98,19 +99,6 @@
 .lt-op.off { color: #c9cdd4; cursor: not-allowed; }
 .lt-op.off:hover { text-decoration: none; }
 
-/* 批量下发 */
-.lt-chips { display: flex; flex-wrap: wrap; gap: 8px; }
-.lt-chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  height: 28px; padding: 0 10px; box-sizing: border-box;
-  border: 1px solid #dee0e3; border-radius: 14px; background: #fff;
-  font-size: 12.5px; color: #1f2329; cursor: pointer; user-select: none;
-  transition: border-color .15s, background .15s;
-}
-.lt-chip:hover { border-color: #a9c2ff; }
-.lt-chip.on { border-color: #3370ff; background: #f0f4ff; color: #1a4fd6; }
-.lt-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: #c9cdd4; flex: none; }
-.lt-chip-dot.ok { background: #34c724; }
 /* 指令分组 */
 .lt-groups { display: flex; flex-direction: column; gap: 16px; }
 .lt-sec-title {
@@ -147,16 +135,9 @@
 .lt-pgo:hover { background: #e0ebff; }
 .lt-pin-cmd { width: 190px; text-align: left; letter-spacing: .02em; }
 .lt-pin-track { width: 86px; }
-.lt-pin-mode { width: 74px; }
 .lt-cmd-hint { margin-top: 8px; font-size: 11.5px; color: #a0a6ae; }
 
 .lt-btn.disabled, .lt-pgo.disabled { opacity: .5; pointer-events: none; }
-
-.lt-batch-res { margin-top: 12px; font-size: 12.5px; color: #8f959e; min-height: 18px; }
-.lt-batch-res.ok { color: #2ea121; }
-.lt-batch-res.warn { color: #d88600; }
-.lt-batch-res.bad { color: #d83931; }
-.lt-batch-fails { display: block; margin-top: 4px; color: #646a73; }
 
 /* 连接状态 */
 .lt-conn { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: #8f959e; }
@@ -166,6 +147,8 @@
 .lt-conn.bad .lt-dot { background: #f54a45; }
 .lt-conn.bad #lt-conn-text { color: #d83931; }
 .lt-conn.wait .lt-dot { background: #ff8800; }
+.lt-conn.lt-clickable { cursor: pointer; }
+.lt-conn.ok #lt-reconn-text { color: #2ea121; }
 
 /* 表单行 */
 .lt-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
@@ -198,39 +181,17 @@
 .lt-select:focus { border-color: #3370ff; }
 .lt-select:disabled { color: #8f959e; cursor: default; }
 
-/* 凭证多选面板 */
-.lt-pick { position: relative; }
-.lt-pick-btn {
-  height: 30px; min-width: 160px; max-width: 260px; padding: 0 26px 0 10px; box-sizing: border-box;
-  border: 1px solid #dee0e3; border-radius: 6px; background: #fff; text-align: left;
-  font-size: 13px; color: #1f2329; outline: none; cursor: pointer;
-  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  background-image: url("data:image/svg+xml;charset=utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5L6 8l3-3.5' fill='none' stroke='%238f959e' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat; background-position: right 8px center;
-}
-.lt-pick-btn:hover { border-color: #b8bcc3; }
-.lt-pick-pop {
-  display: none; position: absolute; right: 0; top: 34px; z-index: 40; width: 300px;
+.lt-ac { position: relative; flex: 1; min-width: 0; }
+.lt-ac input.lt-in { width: 100%; min-width: 0; }
+.lt-ac-pop {
+  display: none; position: absolute; left: 0; right: 0; top: 34px; z-index: 40;
   background: #fff; border: 1px solid #e6e8eb; border-radius: 8px; padding: 6px;
-  box-shadow: 0 8px 24px rgba(31, 35, 41, .12);
+  box-shadow: 0 8px 24px rgba(31, 35, 41, .12); max-height: 240px; overflow: auto;
 }
-.lt-pick-list { max-height: 240px; overflow: auto; }
-.lt-pick-item {
-  display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 6px;
-  font-size: 13px; color: #1f2329; cursor: pointer;
-}
-.lt-pick-item:hover { background: #f5f6f7; }
-.lt-pick-item input { margin: 0; cursor: pointer; }
-.lt-pick-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.lt-pick-miss { margin-left: auto; flex: none; font-size: 11.5px; color: #8f959e; }
-.lt-pick-ws { flex: none; font-size: 11.5px; color: #a0a6ae; }
-.lt-pick-ws.ok { color: #2ea121; }
-.lt-pick-foot {
-  display: flex; align-items: center; gap: 8px;
-  margin-top: 4px; padding: 8px 8px 2px; border-top: 1px solid #f2f3f5;
-}
-.lt-pick-hint { flex: 1; font-size: 12px; color: #8f959e; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.lt-pick-empty { padding: 16px 8px; text-align: center; color: #8f959e; font-size: 12.5px; }
+.lt-ac-item { padding: 7px 8px; border-radius: 6px; font-size: 13px; color: #1f2329; cursor: pointer; }
+.lt-ac-item:hover { background: #f5f6f7; }
+.lt-ac-item.lt-ac-sub { color: #8f959e; cursor: default; }
+.lt-ac-item.ltb-ac-create { color: #3370ff; }
 
 /* 开关 */
 .lt-switch { display: inline-flex; align-items: center; cursor: pointer; }
@@ -271,10 +232,16 @@
 /* 记录表 */
 .lt-logs { display: flex; flex-direction: column; }
 .lt-log-row {
-  display: grid; grid-template-columns: 68px 1fr 108px 82px 1.05fr 52px 1.15fr 64px;
+  display: grid; grid-template-columns: 68px 1fr 88px 92px 108px 82px 1.05fr 52px 1.15fr 64px 56px;
   align-items: center; gap: 12px;
   padding: 9px 2px; border-bottom: 1px solid #f2f3f5; font-size: 12.5px; color: #1f2329;
 }
+.lt-log-copy-col { display: flex; justify-content: flex-end; }
+.lt-log-copy {
+  border: 1px solid #d0d3d6; background: #fff; color: #646a73; border-radius: 6px;
+  padding: 3px 10px; font-size: 12px; cursor: pointer;
+}
+.lt-log-copy:hover { color: #3370ff; border-color: #3370ff; }
 .lt-log-row.head { color: #8f959e; font-size: 12px; border-bottom: 1px solid #e6e8eb; }
 .lt-log-row:last-child { border-bottom: none; }
 .lt-mono { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 11.5px; color: #646a73; }
@@ -288,12 +255,52 @@
 .lt-res { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .lt-empty { padding: 22px 0; text-align: center; color: #8f959e; font-size: 12.5px; }
 
+.lt-tabs { display: flex; align-items: center; gap: 4px; }
+.lt-tab {
+  border: none; background: transparent; padding: 6px 12px; font-size: 13px;
+  color: #646a73; cursor: pointer; border-radius: 8px;
+}
+.lt-tab:hover { color: #1f2329; }
+.lt-tab.active { color: #3370ff; font-weight: 600; background: #f0f4ff; }
+.lt-help {
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
+  width: 14px; height: 14px; margin-left: 4px; border-radius: 50%;
+  font-size: 10px; font-weight: 600; line-height: 1; color: #8f959e;
+  border: 1px solid #c9cdd4; cursor: help;
+}
+.lt-help:hover, .lt-help:focus { color: #3370ff; border-color: #3370ff; }
+.lt-help-tip {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 30;
+  width: 232px; padding: 8px 10px; border-radius: 8px;
+  background: #1f2329; color: #fff; font-size: 12px; font-weight: 400;
+  line-height: 1.6; white-space: normal; text-align: left;
+  box-shadow: 0 6px 20px rgba(31, 35, 41, .18);
+  opacity: 0; visibility: hidden; transition: opacity .15s ease; pointer-events: none;
+}
+.lt-help-tip::before {
+  content: ""; position: absolute; bottom: 100%; left: 6px;
+  border: 5px solid transparent; border-bottom-color: #1f2329;
+}
+.lt-help:hover .lt-help-tip, .lt-help:focus .lt-help-tip { opacity: 1; visibility: visible; }
+.lt-log-row.hb { grid-template-columns: 68px 108px 82px 1.6fr 52px; }
+.lt-log-row.push { grid-template-columns: 68px 100px 132px 1.15fr 88px 1.05fr .95fr 62px 56px; }
+.lt-push-item { border-bottom: 1px solid #f2f3f5; }
+.lt-push-item .lt-log-row { border-bottom: none; }
+.lt-push-raw { padding: 0 2px 10px 80px; color: #646a73; font-size: 12px; }
+.lt-push-raw summary { width: max-content; cursor: pointer; color: #3370ff; user-select: none; }
+.lt-push-raw pre {
+  margin: 8px 0 0; padding: 12px; max-height: 360px; overflow: auto;
+  border: 1px solid #e5e6eb; border-radius: 6px; background: #f7f8fa;
+  color: #1f2329; font: 12px/1.6 "SF Mono", Menlo, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
+
 /* 弹窗表单 */
 .lt-form { display: flex; flex-direction: column; gap: 12px; }
 .lt-f { display: flex; align-items: center; gap: 8px; }
 .lt-f-label { width: 64px; flex: none; font-size: 13px; color: #646a73; }
 .lt-form-foot { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
-.lt-form-msg { flex: 1; font-size: 12.5px; color: #8f959e; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lt-form-msg { flex: 1; min-width: 0; font-size: 12.5px; line-height: 1.55; color: #8f959e; white-space: normal; overflow-wrap: anywhere; }
 .lt-form-msg.ok { color: #2ea121; }
 .lt-form-msg.bad { color: #d83931; }
 
@@ -332,10 +339,18 @@
   font-size: 11.5px; color: #646a73; white-space: nowrap; cursor: pointer;
   margin-left: 2px;
 }
-.lt-vol-lock input { width: 13px; height: 13px; margin: 0; cursor: pointer; accent-color: #1A887D; }
+.lt-vol-lock input { width: 13px; height: 13px; margin: 0; cursor: pointer; accent-color: #3370ff; }
 .lt-vol-tip {
   font-size: 11.5px; color: #8f959e; white-space: nowrap;
   margin-left: 6px; padding-left: 8px; border-left: 1px solid #f0f1f2;
 }
 .lt-vol-tip.ok { color: #2ea121; }
 .lt-vol-tip.warn { color: #c88400; }
+.lt-vol-tip.pending { color: #3370ff; }
+
+/* 多维表格事件通知弹窗 */
+.lt-event-row { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px solid #f0f1f2; font-size: 13px; line-height: 1.6; }
+.lt-event-row:last-child { border-bottom: none; }
+.lt-event-k { flex: none; width: 52px; color: #646a73; }
+.lt-event-v { flex: 1; color: #1f2329; word-break: break-all; }
+.lt-event-body { margin: 4px 0 0; padding: 10px; background: #f7f8fa; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.55; color: #1f2329; white-space: pre-wrap; word-break: break-all; max-height: 240px; overflow: auto; }

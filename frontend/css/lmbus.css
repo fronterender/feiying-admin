@@ -1,0 +1,224 @@
+/* =========================================================
+   理文 LMBUS 多表展示
+   ========================================================= */
+.lmbus-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 12px 0 24px;
+  color: #1d2129;
+}
+.lmbus-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 20px 22px;
+  border-radius: 12px;
+  color: #fff;
+  background: linear-gradient(120deg, #123d58 0%, #176b70 58%, #16877c 100%);
+  box-shadow: 0 6px 20px rgba(20, 77, 88, .12);
+}
+.lmbus-brand {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  border: 1px solid rgba(255, 255, 255, .35);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .13);
+  font-size: 18px;
+  font-weight: 750;
+  letter-spacing: .5px;
+}
+.lmbus-hero-text { flex: 1; min-width: 0; }
+.lmbus-hero-text h2 { margin: 0; font-size: 18px; line-height: 1.4; }
+.lmbus-hero-text p { margin: 5px 0 0; font-size: 12px; opacity: .78; }
+.lmbus-demo-badge {
+  flex: none;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 255, 255, .25);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .12);
+  font-size: 12px;
+}
+.lmbus-panel {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+.lmbus-tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  overflow-x: auto;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+  background: #fafbfc;
+}
+.lmbus-tab {
+  position: relative;
+  flex: none;
+  min-width: 82px;
+  height: 50px;
+  padding: 0 15px;
+  border: 0;
+  background: transparent;
+  color: #646a73;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.lmbus-tab:hover { color: #1676d2; background: #f2f7fb; }
+.lmbus-tab.active { color: #1676d2; font-weight: 650; }
+.lmbus-tab.active::after {
+  content: "";
+  position: absolute;
+  right: 12px;
+  bottom: -1px;
+  left: 12px;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: #2d7ef7;
+}
+.lmbus-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 20px 22px 15px;
+}
+.lmbus-table-title { font-size: 17px; font-weight: 650; }
+.lmbus-table-subtitle { margin-top: 4px; color: var(--muted); font-size: 12px; }
+.lmbus-row-count {
+  flex: none;
+  padding: 4px 9px;
+  border-radius: 5px;
+  color: #546175;
+  background: #f2f3f5;
+  font-size: 12px;
+}
+.lmbus-table-scroll {
+  max-height: 520px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 22px;
+  scrollbar-gutter: stable;
+}
+.lmbus-table {
+  width: 100%;
+  min-width: 760px;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 13px;
+}
+.lmbus-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 11px 14px;
+  border: 1px solid #e5e9ef;
+  border-right: 0;
+  color: #4e5969;
+  background: #f5f7fa;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.lmbus-table th:last-child { border-right: 1px solid #e5e9ef; }
+.lmbus-table th:first-child { border-radius: 7px 0 0 0; }
+.lmbus-table th:last-child { border-radius: 0 7px 0 0; }
+.lmbus-table td {
+  padding: 14px;
+  border-bottom: 1px solid #edf0f4;
+  color: #353b45;
+  white-space: nowrap;
+}
+.lmbus-table tbody tr:hover { background: #f8fbff; }
+.lmbus-table tbody tr:last-child td { border-bottom-color: transparent; }
+.lmbus-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 8px;
+  border-radius: 999px;
+  color: #14715d;
+  background: #eaf8f2;
+  font-size: 12px;
+}
+.lmbus-foot {
+  margin: 8px 22px 0;
+  padding: 13px 0 16px;
+  border-top: 1px solid #edf0f4;
+  color: #8a919e;
+  font-size: 12px;
+}
+.lmbus-demo-badge.offline { background: rgba(255, 255, 255, .07); opacity: .8; }
+.lmbus-endpoint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: -6px;
+  padding: 0 4px;
+  color: #7b8491;
+  font-size: 12px;
+}
+.lmbus-endpoint code {
+  overflow: hidden;
+  color: #426171;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lmbus-connection { margin-top: 7px; color: #8a919e; font-size: 12px; }
+.lmbus-connection.online { color: #158466; }
+.lmbus-table-actions { display: flex; align-items: center; gap: 10px; flex: none; }
+.lmbus-table-actions .btn { height: 34px; padding: 0 15px; }
+.lmbus-table-actions .btn:disabled { cursor: not-allowed; opacity: .55; }
+.lmbus-filters {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 22px 16px;
+  padding: 14px;
+  border: 1px solid #e5ebef;
+  border-radius: 9px;
+  background: #f7fafb;
+}
+.lmbus-filters label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #4e5969;
+  font-size: 12px;
+  font-weight: 550;
+}
+.lmbus-filters input {
+  width: 158px;
+  height: 34px;
+  box-sizing: border-box;
+  padding: 0 9px;
+  border: 1px solid #d6dde5;
+  border-radius: 6px;
+  outline: none;
+  background: #fff;
+  color: #1d2129;
+  font-size: 13px;
+}
+.lmbus-filters input:focus { border-color: #5a96e8; box-shadow: 0 0 0 2px rgba(45, 126, 247, .08); }
+.lmbus-filter-hint { padding-bottom: 8px; color: #8a919e; font-size: 12px; }
+.lmbus-data-source { margin: -3px 22px 10px; color: #8a919e; font-size: 12px; }
+.lmbus-empty { height: 90px; color: #8a919e !important; text-align: center; }
+@media (max-width: 760px) {
+  .lmbus-hero { align-items: flex-start; flex-wrap: wrap; padding: 16px; }
+  .lmbus-demo-badge { margin-left: 62px; }
+  .lmbus-tabs { padding: 0 10px; }
+  .lmbus-table-head { align-items: flex-start; padding: 16px 14px 12px; }
+  .lmbus-table-actions { flex-direction: column; align-items: flex-end; }
+  .lmbus-table-scroll { padding: 0 14px; }
+  .lmbus-filters { margin-right: 14px; margin-left: 14px; }
+  .lmbus-data-source { margin-right: 14px; margin-left: 14px; }
+  .lmbus-foot { margin-right: 14px; margin-left: 14px; }
+}

@@ -6,20 +6,22 @@
   <title>飞鹰服务管理端</title>
   <link rel="stylesheet" href="css/base.css?v=5.35" />
   <link rel="stylesheet" href="css/layout.css?v=5.36" />
-  <link rel="stylesheet" href="css/square.css?v=5.35" />
+  <link rel="stylesheet" href="css/square.css?v=5.36" />
   <link rel="stylesheet" href="css/module.css?v=5.35" />
   <link rel="stylesheet" href="css/audit.css?v=5.35" />
   <link rel="stylesheet" href="css/ai-usage.css?v=5.35" />
   <link rel="stylesheet" href="css/files.css?v=5.35" />
-  <link rel="stylesheet" href="css/credentials.css?v=5.36" />
+  <link rel="stylesheet" href="css/credentials.css?v=5.37" />
   <link rel="stylesheet" href="css/connections.css?v=3" />
   <link rel="stylesheet" href="css/identity.css?v=5.35" />
   <link rel="stylesheet" href="css/blessing.css?v=5.35" />
   <link rel="stylesheet" href="css/logs.css?v=5.35" />
   <link rel="stylesheet" href="css/authz.css?v=5.35" />
-  <link rel="stylesheet" href="css/tools.css?v=5.54" />
-  <link rel="stylesheet" href="css/light.css?v=5.35" />
+  <link rel="stylesheet" href="css/tools.css?v=5.62" />
+  <link rel="stylesheet" href="css/light.css?v=5.42" />
 <link rel="stylesheet" href="css/liman.css?v=5.48">
+<link rel="stylesheet" href="css/liman-alarm.css?v=2">
+<link rel="stylesheet" href="css/lmbus.css?v=3">
 <link rel="stylesheet" href="css/pdf.css?v=5.42">
 <link rel="stylesheet" href="css/mail.css?v=5.96">
   <script>
@@ -73,16 +75,10 @@
         <div class="side-section">系统配置</div>
         <div class="side-nav" id="side-nav-sys"></div>
 
-        <div class="side-section">账户</div>
-        <div class="side-nav">
-          <div class="side-item" onclick="toast('账户设置暂未开放')"><span id="si-gear"></span> 账户设置</div>
-          <div class="side-item" onclick="toast('使用文档暂未开放')"><span id="si-book"></span> 使用文档</div>
-        </div>
-
         <div class="side-footer">
           <div class="settings-menu" id="settings-menu">
             <div class="settings-item" onclick="showDataDir()"><span id="si-folder"></span> 数据目录</div>
-            <div class="settings-item danger" onclick="quitApp()"><span id="si-power"></span> 关闭程序</div>
+            <div class="settings-item danger" onclick="quitApp()"><span id="si-power"></span> 退出程序</div>
           </div>
           <div class="side-item settings-entry" id="settings-entry" onclick="toggleSettingsMenu(event)">
             <span id="si-gear2"></span> 设置
@@ -106,17 +102,19 @@
   <script src="js/config.js?v=5.36"></script>
   <script src="js/api.js?v=5.37"></script>
   <script src="js/ui.js?v=5.35"></script>
-  <script src="js/nav.js?v=5.58"></script>
+  <script src="js/nav.js?v=5.60"></script>
   <script src="js/qcc.js?v=5.55"></script>
-  <script src="js/square.js?v=5.35"></script>
+  <script src="js/square.js?v=5.38"></script>
   <script src="js/workspace.js?v=5.35"></script>
   <script src="js/audit.js?v=5.35"></script>
   <script src="js/ai-usage.js?v=5.35"></script>
   <script src="js/files.js?v=5.35"></script>
   <script src="js/blessing.js?v=5.35"></script>
   <script src="js/logs.js?v=5.35"></script>
-  <script src="js/light.js?v=5.35"></script>
+  <script src="js/light.js?v=5.77"></script>
   <script src="js/liman.js?v=5.40"></script>
+  <script src="js/liman-alarm.js?v=3"></script>
+  <script src="js/lmbus.js?v=4"></script>
   <script src="vendor/pdfjs/pdf.min.js?v=5.35"></script>
   <script src="js/docx.js?v=5.35"></script>
   <script src="js/pdf.js?v=5.70"></script>
@@ -125,16 +123,16 @@
 <script src="js/mail-logistics.js?v=5"></script>
 <script src="js/mail-lingyun.js?v=10"></script>
 <script src="js/mail-drafts.js?v=3"></script><script src="js/mail.js?v=6.73"></script><script src="js/mail-auto-collect.js?v=5"></script><script src="js/mail-folder-cache.js?v=4"></script><script src="js/mail-cache.js?v=16"></script>
-  <script src="js/credentials.js?v=5.36"></script>
+  <script src="js/credentials.js?v=5.46"></script>
   <script src="js/connections.js?v=4"></script>
   <script src="js/authz.js?v=5.35"></script>
-  <script src="js/drive-sync.js?v=25"></script>
-  <script src="js/hana-base-sync.js?v=32"></script>
-  <script src="js/tools.js?v=5.63"></script>
+  <script src="js/drive-sync.js?v=26"></script>
+  <script src="js/hana-base-sync.js?v=37"></script>
+  <script src="js/tools.js?v=5.70"></script>
   <script src="js/identity.js?v=5.35"></script>
-  <script src="js/settings.js?v=5.35"></script>
+  <script src="js/settings.js?v=5.36"></script>
   <script src="js/winbar.js?v=5.35"></script>
   <script src="js/port-startup.js?v=1"></script>
-  <script src="js/main.js?v=5.38"></script>
+  <script src="js/main.js?v=5.39"></script>
 </body>
 </html>

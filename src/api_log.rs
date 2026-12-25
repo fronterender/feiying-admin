@@ -18,7 +18,12 @@ fn log_path() -> PathBuf {
 
 /// 把 query 里的 token / secret 类参数打码，日志里绝不出现真实凭证。
 fn mask_url(url: &str) -> String {
-    let keys = ["tenant_access_token", "user_access_token", "access_token", "app_secret"];
+    let keys = [
+        "tenant_access_token",
+        "user_access_token",
+        "access_token",
+        "app_secret",
+    ];
     let mut s = url.to_string();
     for k in keys {
         s = mask_one(&s, k);
@@ -180,8 +185,12 @@ pub fn list(limit: usize, offset: usize, q: &str) -> Value {
     let kw = q.trim().to_lowercase();
     let mut items: Vec<Value> = Vec::new();
     for line in read_lines().iter().rev() {
-        let Some(t) = secure_store::open_line(line) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+        let Some(t) = secure_store::open_line(line) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&t) else {
+            continue;
+        };
         if !kw.is_empty() {
             let hay = format!(
                 "{} {} {} {} {}",
@@ -199,7 +208,11 @@ pub fn list(limit: usize, offset: usize, q: &str) -> Value {
         items.push(v);
     }
     let total = items.len();
-    let page: Vec<Value> = items.into_iter().skip(offset).take(limit.clamp(1, 500)).collect();
+    let page: Vec<Value> = items
+        .into_iter()
+        .skip(offset)
+        .take(limit.clamp(1, 500))
+        .collect();
     json!({
         "items": page,
         "total": total,

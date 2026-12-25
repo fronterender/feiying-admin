@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "理文 LMBUS 数据助手",
+  "version": "2.1.1",
+  "description": "连接 platform WebSocket，按 Supplier 更新请求分页查询 PurchaseInvoiceQuery，同时保留采购费用查询与导出。",
+  "minimum_chrome_version": "116",
+  "permissions": ["storage", "downloads"],
+  "host_permissions": [
+    "https://lmbusuat.leemanpaper.com/*",
+    "http://127.0.0.1:8899/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://lmbusuat.leemanpaper.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "理文 LMBUS 数据助手"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

@@ -1,6 +1,356 @@
 {
-  "devices": [],
-  "feishu_enabled": false,
-  "allow_chats": "",
-  "trigger_app_ids": []
+  "devices": [
+    {
+      "id": "d179792237029100",
+      "name": "五楼",
+      "host": "172.23.47.6",
+      "port": 23,
+      "timeout_ms": 3000,
+      "auto_off_secs": 0,
+      "mac": "",
+      "model": "",
+      "volume": 4,
+      "volume_lock": false
+    }
+  ],
+  "base_sync": {
+    "enabled": false,
+    "credential": "cred-49312222fa20",
+    "app_id": "cli_ab9dd70d46791cf3",
+    "credential_type": "app",
+    "state": "",
+    "app_token": "SHAAbOJe0adsNGs2q3nclvvCnrB",
+    "wiki_token": "HnotwUb1oi2u3jkEEo0cXS7dn8B",
+    "table_id": "tblfbZf9TSETZfuw",
+    "device_field_id": "",
+    "device_field_name": "",
+    "cmd_field_id": "",
+    "cmd_field_name": "",
+    "duration_field_id": "",
+    "duration_field_name": "",
+    "field_options": {
+      "fld2g7tkxc": {
+        "optke3boBl": ""
+      },
+      "fldDoBXCQX": {
+        "optIHBqKxv": "第4曲",
+        "optRCn0QPr": "第6曲",
+        "optUx9KGql": "第1曲",
+        "optbp0LYAg": "第3曲",
+        "optmm8r9Pu": "常亮",
+        "optvoyVNed": "继续播放",
+        "optH6bgqtn": "熄灭",
+        "optfJYHkie": "第5曲",
+        "optH6ykVEs": "爆闪",
+        "opt9feCbfx": "暂停",
+        "opt9z7q84U": "第7曲",
+        "optmWu9VaK": "慢闪",
+        "optTG43e3w": "停止",
+        "optXnbg0FB": "第2曲"
+      },
+      "fldIcenfCz": {
+        "optToIjV8G": "报警灯 5楼",
+        "optmw9ujJz": "报警灯 1楼"
+      },
+      "fldOuprE7E": {
+        "optPOkwAgD": "五楼",
+        "optx6E8lw0": "1楼"
+      },
+      "fldo2xzMUS": {
+        "optR2YS82p": "",
+        "optZtUgPTA": "第6曲",
+        "optlmZreTq": "第4曲",
+        "optkZYei4c": "第7曲",
+        "optY5r0Klv": "熄灭",
+        "opthscoG8m": "第2曲",
+        "optnhkd0PP": "常亮",
+        "optfdm5m8a": "第1曲",
+        "optBtjQG2u": "爆闪",
+        "optCl4cTkB": "",
+        "optnNVCpbq": "继续播放",
+        "optjqAkdp4": "第5曲",
+        "optDMZSOSl": "暂停",
+        "opt3jQF3j2": "停止",
+        "opt9Xtxv38": "第3曲",
+        "optOH9apyz": "慢闪"
+      },
+      "fldkFz0qE1": {
+        "optFhUCL4T": "五楼",
+        "optwk5UW7d": "1楼"
+      },
+      "fldwZSsv3W": {
+        "optm8pG7mR": "第5曲",
+        "optvgKDq4J": "停止",
+        "opt7bcirUK": "常亮",
+        "optPLVoDan": "慢闪",
+        "optm1c5zHm": "暂停",
+        "optD20gm7p": "第6曲",
+        "optBxDqUT5": "第2曲",
+        "optXdx1Bop": "爆闪",
+        "optDYu4gEU": "第1曲",
+        "optWKZUgdb": "继续播放",
+        "optxqArOkL": "熄灭",
+        "optrExY8hH": "第4曲",
+        "optNeeq6hx": "第7曲",
+        "optRnvQg35": "第3曲"
+      },
+      "fldBr6NA7c": {
+        "optZnGmkBF": "灯光",
+        "optDrJAX0w": "曲目"
+      }
+    },
+    "subscribe_doc": true,
+    "last_sync": 1797832795,
+    "last_result": ""
+  },
+  "documents": [
+    {
+      "enabled": true,
+      "credential": "cred-2f5934c169b5",
+      "app_id": "",
+      "credential_type": "app",
+      "state": "",
+      "app_token": "SHAAbOJe0adsNGs2q3nclvvCnrB",
+      "wiki_token": "HnotwUb1oi2u3jkEEo0cXS7dn8B",
+      "table_id": "tblfbZf9TSETZfuw",
+      "device_field_id": "fldIcenfCz",
+      "device_field_name": "设备名",
+      "cmd_field_id": "fldo2xzMUS",
+      "cmd_field_name": "指令",
+      "duration_field_id": "fldJmgOtQL",
+      "duration_field_name": "持续时间",
+      "field_options": {
+        "fldIcenfCz": {
+          "optxi8XAtb": "1楼",
+          "optHMFQ8Gz": "五楼"
+        },
+        "fldo2xzMUS": {
+          "optfdm5m8a": "第1曲",
+          "optnhkd0PP": "常亮",
+          "optBtjQG2u": "爆闪",
+          "opt9Xtxv38": "第3曲",
+          "optZtUgPTA": "第6曲",
+          "optlmZreTq": "第4曲",
+          "optDMZSOSl": "暂停",
+          "opthscoG8m": "第2曲",
+          "optY5r0Klv": "熄灭",
+          "optjqAkdp4": "第5曲",
+          "optR2YS82p": "",
+          "optnNVCpbq": "继续播放",
+          "optOH9apyz": "慢闪",
+          "optCl4cTkB": "",
+          "optkZYei4c": "第7曲",
+          "opt3jQF3j2": "停止"
+        },
+        "fldJmgOtQL": {}
+      },
+      "subscribe_doc": true,
+      "last_sync": 0,
+      "last_result": ""
+    },
+    {
+      "enabled": false,
+      "credential": "cred-aa789159d8fa",
+      "app_id": "",
+      "credential_type": "app",
+      "state": "",
+      "app_token": "TxHAb5y3ha0JtYsRRajcfPhKnTA",
+      "wiki_token": "",
+      "table_id": "tblSNZpTjTbVw4Zc",
+      "device_field_id": "fldOuprE7E",
+      "device_field_name": "设备名",
+      "cmd_field_id": "fldwZSsv3W",
+      "cmd_field_name": "指令",
+      "duration_field_id": "fldcz5w91t",
+      "duration_field_name": "持续时间",
+      "field_options": {
+        "fldBr6NA7c": {
+          "optZnGmkBF": "灯光",
+          "optDrJAX0w": "曲目"
+        },
+        "fld2g7tkxc": {
+          "optke3boBl": ""
+        },
+        "fldDoBXCQX": {
+          "opt9feCbfx": "暂停",
+          "optIHBqKxv": "第4曲",
+          "optTG43e3w": "停止",
+          "optUx9KGql": "第1曲",
+          "opt9z7q84U": "第7曲",
+          "optH6bgqtn": "熄灭",
+          "optRCn0QPr": "第6曲",
+          "optXnbg0FB": "第2曲",
+          "optfJYHkie": "第5曲",
+          "optbp0LYAg": "第3曲",
+          "optH6ykVEs": "爆闪",
+          "optmWu9VaK": "慢闪",
+          "optvoyVNed": "继续播放",
+          "optmm8r9Pu": "常亮"
+        },
+        "fldOuprE7E": {
+          "optx6E8lw0": "1楼",
+          "optPOkwAgD": "五楼"
+        },
+        "fldIcenfCz": {
+          "optHMFQ8Gz": "五楼",
+          "optxi8XAtb": "1楼"
+        },
+        "fldo2xzMUS": {
+          "optfdm5m8a": "第1曲",
+          "optjqAkdp4": "第5曲",
+          "optkZYei4c": "第7曲",
+          "opthscoG8m": "第2曲",
+          "optnNVCpbq": "继续播放",
+          "optZtUgPTA": "第6曲",
+          "optnhkd0PP": "常亮",
+          "opt9Xtxv38": "第3曲",
+          "optCl4cTkB": "",
+          "optR2YS82p": "",
+          "optY5r0Klv": "熄灭",
+          "optBtjQG2u": "爆闪",
+          "optOH9apyz": "慢闪",
+          "opt3jQF3j2": "停止",
+          "optlmZreTq": "第4曲",
+          "optDMZSOSl": "暂停"
+        },
+        "fldkFz0qE1": {
+          "optFhUCL4T": "五楼",
+          "optwk5UW7d": "1楼"
+        },
+        "fldwZSsv3W": {
+          "optPLVoDan": "慢闪",
+          "optm8pG7mR": "第5曲",
+          "optvgKDq4J": "停止",
+          "optWKZUgdb": "继续播放",
+          "optxqArOkL": "熄灭",
+          "optDYu4gEU": "第1曲",
+          "optNeeq6hx": "第7曲",
+          "opt7bcirUK": "常亮",
+          "optRnvQg35": "第3曲",
+          "optBxDqUT5": "第2曲",
+          "optD20gm7p": "第6曲",
+          "optXdx1Bop": "爆闪",
+          "optm1c5zHm": "暂停",
+          "optrExY8hH": "第4曲"
+        }
+      },
+      "subscribe_doc": true,
+      "last_sync": 1797832795,
+      "last_result": ""
+    },
+    {
+      "enabled": false,
+      "credential": "cred-49312222fa20",
+      "app_id": "cli_ab9dd70d46791cf3",
+      "credential_type": "app",
+      "state": "",
+      "app_token": "SHAAbOJe0adsNGs2q3nclvvCnrB",
+      "wiki_token": "HnotwUb1oi2u3jkEEo0cXS7dn8B",
+      "table_id": "tblfbZf9TSETZfuw",
+      "device_field_id": "",
+      "device_field_name": "",
+      "cmd_field_id": "",
+      "cmd_field_name": "",
+      "duration_field_id": "",
+      "duration_field_name": "",
+      "field_options": {
+        "fldBr6NA7c": {
+          "optZnGmkBF": "灯光",
+          "optDrJAX0w": "曲目"
+        },
+        "fldIcenfCz": {
+          "optToIjV8G": "报警灯 5楼",
+          "optmw9ujJz": "报警灯 1楼"
+        },
+        "fldOuprE7E": {
+          "optPOkwAgD": "五楼",
+          "optx6E8lw0": "1楼"
+        },
+        "fldwZSsv3W": {
+          "optm8pG7mR": "第5曲",
+          "optDYu4gEU": "第1曲",
+          "optBxDqUT5": "第2曲",
+          "optm1c5zHm": "暂停",
+          "optrExY8hH": "第4曲",
+          "optxqArOkL": "熄灭",
+          "opt7bcirUK": "常亮",
+          "optXdx1Bop": "爆闪",
+          "optvgKDq4J": "停止",
+          "optD20gm7p": "第6曲",
+          "optPLVoDan": "慢闪",
+          "optNeeq6hx": "第7曲",
+          "optRnvQg35": "第3曲",
+          "optWKZUgdb": "继续播放"
+        },
+        "fldkFz0qE1": {
+          "optFhUCL4T": "五楼",
+          "optwk5UW7d": "1楼"
+        },
+        "fldo2xzMUS": {
+          "optfdm5m8a": "第1曲",
+          "optjqAkdp4": "第5曲",
+          "optBtjQG2u": "爆闪",
+          "optZtUgPTA": "第6曲",
+          "optY5r0Klv": "熄灭",
+          "optkZYei4c": "第7曲",
+          "opthscoG8m": "第2曲",
+          "optlmZreTq": "第4曲",
+          "optnNVCpbq": "继续播放",
+          "optOH9apyz": "慢闪",
+          "optDMZSOSl": "暂停",
+          "optR2YS82p": "",
+          "opt9Xtxv38": "第3曲",
+          "opt3jQF3j2": "停止",
+          "optCl4cTkB": "",
+          "optnhkd0PP": "常亮"
+        },
+        "fld2g7tkxc": {
+          "optke3boBl": ""
+        },
+        "fldDoBXCQX": {
+          "optfJYHkie": "第5曲",
+          "optbp0LYAg": "第3曲",
+          "optUx9KGql": "第1曲",
+          "optvoyVNed": "继续播放",
+          "optRCn0QPr": "第6曲",
+          "optmm8r9Pu": "常亮",
+          "optH6ykVEs": "爆闪",
+          "optIHBqKxv": "第4曲",
+          "opt9z7q84U": "第7曲",
+          "optTG43e3w": "停止",
+          "optXnbg0FB": "第2曲",
+          "optmWu9VaK": "慢闪",
+          "opt9feCbfx": "暂停",
+          "optH6bgqtn": "熄灭"
+        }
+      },
+      "subscribe_doc": true,
+      "last_sync": 1797832795,
+      "last_result": ""
+    }
+  ],
+  "region_sync": {
+    "enabled": true,
+    "credential": "cred-49312222fa20",
+    "app_id": "cli_ab9dd70d46791cf3",
+    "credential_type": "app",
+    "state": "",
+    "app_token": "MJndbukFXaamBmsAF3TcQ9D2nCy",
+    "wiki_token": "",
+    "source_url": "https://nwl3ezu8nrd.feishu.cn/base/MJndbukFXaamBmsAF3TcQ9D2nCy?table=tbl9wRg97TNnpaNN&view=vewnogK7D5",
+    "table_id": "tbl9wRg97TNnpaNN",
+    "region_field_id": "flduukUzsI",
+    "region_field_name": "区域",
+    "point_field_id": "fld6RC9UAu",
+    "point_field_name": "点",
+    "result_field_id": "fldo2Mcq48",
+    "result_field_name": "判定结果",
+    "subscribe_doc": true,
+    "last_sync": 1798170253,
+    "last_result": "订阅成功，等待记录变更推送"
+  },
+  "reconnect": {
+    "enabled": false,
+    "interval_min": 15
+  }
 }

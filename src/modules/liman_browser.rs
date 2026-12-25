@@ -9,8 +9,8 @@
 
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
 use super::chromium::{Browser, Cdp};
+use serde_json::{json, Value};
 
 impl Cdp {
     pub async fn frame_tree(&mut self) -> Result<Value, String> {
@@ -67,14 +67,25 @@ struct StepShots<'a> {
 
 impl<'a> StepShots<'a> {
     fn new(enabled: bool, account: &'a str, password: &'a str) -> Self {
-        Self { enabled, account, password, items: Vec::new() }
+        Self {
+            enabled,
+            account,
+            password,
+            items: Vec::new(),
+        }
     }
 
     async fn capture(&mut self, cdp: &mut Cdp, step: &str, t0: Instant, login_page: bool) {
-        if !self.enabled || self.items.len() >= 12 { return; }
+        if !self.enabled || self.items.len() >= 12 {
+            return;
+        }
         let ms = t0.elapsed().as_millis() as u64;
         // 不改 input 的真实值，不触发事件；只往各文档绘制临时遮罩。
-        let mask = format!("{SHOT_MASK_JS}({}, {}, {login_page})", js_str(self.account), js_str(self.password));
+        let mask = format!(
+            "{SHOT_MASK_JS}({}, {}, {login_page})",
+            js_str(self.account),
+            js_str(self.password)
+        );
         let cleanup = "window.__limanShotMask?.forEach(el => el.remove()); delete window.__limanShotMask; true";
         let mut mask_ctx = None;
         let capture = tokio::time::timeout(Duration::from_secs(4), async {
@@ -84,32 +95,61 @@ impl<'a> StepShots<'a> {
                 if let Ok(ctx) = cdp.world(frame_id).await {
                     mask_ctx = Some(ctx);
                     // 在隔离上下文脱敏，不把比对用的凭据交给页面脚本。
-                    if cdp.eval_in(&mask, Some(ctx)).await.ok().and_then(|v| v.as_bool()) == Some(true) {
+                    if cdp
+                        .eval_in(&mask, Some(ctx))
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    {
                         let image = cdp.screenshot().await;
                         // 跳转中的图片可能没遮罩；旧上下文失效时丢弃后重试。
-                        let still_masked = cdp.eval_in(
-                            "window.__limanShotMask?.every(el => el.isConnected) === true", Some(ctx)
-                        ).await.ok().and_then(|v| v.as_bool()) == Some(true);
-                        if image.is_some() && still_masked { return image; }
+                        let still_masked = cdp
+                            .eval_in(
+                                "window.__limanShotMask?.every(el => el.isConnected) === true",
+                                Some(ctx),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            == Some(true);
+                        if image.is_some() && still_masked {
+                            return image;
+                        }
                     }
                     let _ = cdp.eval_in(cleanup, Some(ctx)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             None
-        }).await.ok().flatten();
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(ctx) = mask_ctx {
-            let _ = tokio::time::timeout(Duration::from_millis(700), cdp.eval_in(cleanup, Some(ctx))).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(700), cdp.eval_in(cleanup, Some(ctx)))
+                    .await;
         }
-        self.items.push(json!({ "step": step, "ms": ms, "image": capture }));
+        self.items
+            .push(json!({ "step": step, "ms": ms, "image": capture }));
     }
 
-    fn finish(self, result: Result<Value, String>, t0: Instant, steps: &[Value]) -> Result<Value, String> {
-        if self.items.is_empty() { return result; }
-        let mut data = result.unwrap_or_else(|message| json!({
-            "ok": false, "engine": "browser", "stage": "browser", "message": message,
-            "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
-        }));
+    fn finish(
+        self,
+        result: Result<Value, String>,
+        t0: Instant,
+        steps: &[Value],
+    ) -> Result<Value, String> {
+        if self.items.is_empty() {
+            return result;
+        }
+        let mut data = result.unwrap_or_else(|message| {
+            json!({
+                "ok": false, "engine": "browser", "stage": "browser", "message": message,
+                "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
+            })
+        });
         data["screenshots"] = json!(self.items);
         Ok(data)
     }
@@ -583,7 +623,8 @@ async fn open_login_page(
     t0: Instant,
     steps: &mut Vec<Value>,
 ) -> Result<(), String> {
-    cdp.call("Page.navigate", json!({ "url": login_url })).await?;
+    cdp.call("Page.navigate", json!({ "url": login_url }))
+        .await?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut ready = false;
     while Instant::now() < deadline {
@@ -598,15 +639,15 @@ async fn open_login_page(
     // 框架到齐后再等一拍：首屏接口、动画、事件绑定都可能还没完
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let pw = cdp
-            .eval(
-                r#"(() => {
+        .eval(
+            r#"(() => {
   const all = [...document.querySelectorAll('input[type=password]')];
   const vis = all.filter(i => i.offsetParent !== null);
   return { count: all.length, visible: vis.length };
 })()"#,
-            )
-            .await
-            .unwrap_or(Value::Null);
+        )
+        .await
+        .unwrap_or(Value::Null);
     steps.push(json!({
         "step": "打开登录页",
         "url": cdp.eval("location.href").await.unwrap_or(Value::Null),
@@ -621,7 +662,9 @@ async fn open_login_page(
 async fn check_profile_origin(cdp: &mut Cdp) -> Result<(), String> {
     let actual = cdp.eval("location.origin").await?;
     let expected = reqwest::Url::parse(super::liman::PROFILE_URL)
-        .map_err(|_| "理文预设地址无效".to_string())?.origin().ascii_serialization();
+        .map_err(|_| "理文预设地址无效".to_string())?
+        .origin()
+        .ascii_serialization();
     if actual.as_str() != Some(expected.as_str()) {
         return Err("理文页面跳转到了其他站点，已停止自动填写密码".into());
     }
@@ -641,7 +684,9 @@ async fn perform_login(
     shots: &mut StepShots<'_>,
     saved: bool,
 ) -> Result<Value, String> {
-    if saved { check_profile_origin(cdp).await?; }
+    if saved {
+        check_profile_origin(cdp).await?;
+    }
     let want_len = password.chars().count() as i64;
 
     let prep = cdp.eval(&build_login_prep_js(account, org, saved)).await?;
@@ -674,28 +719,42 @@ async fn perform_login(
     }
 
     // 密码：insertText → 逐字符按键 → 原生 setter，三档兜底
-    if saved && cdp.eval(r#"(() => {
+    if saved
+        && cdp
+            .eval(
+                r#"(() => {
         const fields = [...document.querySelectorAll('input[type=password]')];
         const pw = fields.find(i => i.offsetParent !== null) || fields[0];
         return !pw?.form || new URL(pw.form.action, location.href).origin === location.origin;
-    })()"#).await?.as_bool() != Some(true) {
+    })()"#,
+            )
+            .await?
+            .as_bool()
+            != Some(true)
+    {
         return Err("理文登录表单指向其他站点，已停止自动登录".into());
     }
-    if saved { check_profile_origin(cdp).await?; }
+    if saved {
+        check_profile_origin(cdp).await?;
+    }
     let _ = cdp
         .call("Input.insertText", json!({ "text": password }))
         .await;
     let mut pwd_via = "keyboard";
     let mut pwd_len = read_pwd_len(cdp).await;
     if pwd_len != want_len {
-        if saved { check_profile_origin(cdp).await?; }
+        if saved {
+            check_profile_origin(cdp).await?;
+        }
         let _ = clear_pwd(cdp).await;
         let _ = type_text(cdp, password).await;
         pwd_len = read_pwd_len(cdp).await;
         pwd_via = "keys";
     }
     if pwd_len != want_len {
-        if saved { check_profile_origin(cdp).await?; }
+        if saved {
+            check_profile_origin(cdp).await?;
+        }
         let js = format!(
             r#"(() => {{
   const all = [...document.querySelectorAll('input[type=password]')];
@@ -709,12 +768,21 @@ async fn perform_login(
 }})()"#,
             pwd = js_str(password)
         );
-        pwd_len = cdp.eval(&js).await.ok().and_then(|v| v.as_i64()).unwrap_or(-1);
+        pwd_len = cdp
+            .eval(&js)
+            .await
+            .ok()
+            .and_then(|v| v.as_i64())
+            .unwrap_or(-1);
         pwd_via = "setVal";
     }
 
-    shots.capture(cdp, "填好账号密码 · 点击登录前", t0, true).await;
-    if saved { check_profile_origin(cdp).await?; }
+    shots
+        .capture(cdp, "填好账号密码 · 点击登录前", t0, true)
+        .await;
+    if saved {
+        check_profile_origin(cdp).await?;
+    }
     let submit = cdp.eval(LOGIN_SUBMIT_JS).await?;
     let btn = submit.get("btn").cloned().unwrap_or(Value::Null);
     let mut draft = prep.get("draft").cloned().unwrap_or_else(|| json!({}));
@@ -782,7 +850,9 @@ async fn perform_login(
         }
         let _ = type_text(cdp, password).await;
         let len2 = read_pwd_len(cdp).await;
-        shots.capture(cdp, "重新输入密码 · 再次登录前", t0, true).await;
+        shots
+            .capture(cdp, "重新输入密码 · 再次登录前", t0, true)
+            .await;
         let _ = cdp.eval(LOGIN_SUBMIT_JS).await;
         steps.push(json!({
             "step": "页面判密码为空，重敲密码并再提交",
@@ -847,7 +917,10 @@ async fn perform_login(
         "ms": t0.elapsed().as_millis() as u64,
     }));
 
-    let net = cdp.eval("window.__LM_NET__ || []").await.unwrap_or(Value::Null);
+    let net = cdp
+        .eval("window.__LM_NET__ || []")
+        .await
+        .unwrap_or(Value::Null);
     let page_errors = if login_ok {
         Value::Null
     } else {
@@ -866,8 +939,6 @@ async fn perform_login(
         "btn": btn,
     }))
 }
-
-
 
 pub async fn login_probe(
     login_url: &str,
@@ -1075,6 +1146,457 @@ const SNAP_FRAME_JS: &str = r#"(() => {
     buttons: [...new Set(btns)].slice(0, 20)
   };
 })()"#;
+
+fn collect_frames(node: &Value, out: &mut Vec<(String, String)>) {
+    if let Some(f) = node.get("frame") {
+        let id = f.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let url = f.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        if !id.is_empty() {
+            out.push((id.to_string(), url.to_string()));
+        }
+    }
+    if let Some(kids) = node.get("childFrames").and_then(|x| x.as_array()) {
+        for k in kids {
+            collect_frames(k, out);
+        }
+    }
+}
+
+async fn frames_all(cdp: &mut Cdp) -> Result<Vec<(String, String)>, String> {
+    let tree = cdp.frame_tree().await?;
+    let mut out = Vec::new();
+    collect_frames(&tree, &mut out);
+    Ok(out)
+}
+
+/// 任务列表页定位：页面上有没有「业务单号」输入框（顶层或任意 iframe）。
+/// 精确匹配（业务单号/订单号/工单号）优先，再放宽到「单号」。
+const WORK_LOCATE_JS: &str = r#"(() => {
+  const vis = (el) => el.offsetParent !== null && !el.disabled && !el.readOnly;
+  const inputs = [...document.querySelectorAll('input')]
+    .filter(i => vis(i) && (i.type === 'text' || i.type === '' || i.type === 'search' || i.type === 'tel'));
+  if (!inputs.length) return '';
+  const near = (el) => ((el.closest('td,th,tr,div,label,form') || {}).innerText || '')
+    + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '');
+  let t = inputs.find(i => /(业务单号|订单号|工单号)/.test(near(i)));
+  if (!t) t = inputs.find(i => /单号/.test(near(i)));
+  if (!t) t = inputs.find(i => /(billno|bill_no|orderno|order_no|taskno|task_no|ticketno)/i.test((i.name || '') + (i.id || '')));
+  if (!t) return '';
+  return (t.name || t.id || 'anon').slice(0, 60);
+})()"#;
+
+/// 等待查询生效：直到可见表格的行文本里出现订单号（说明表格已刷新成查询结果），
+/// 或页面出现「无数据」提示。真实系统查询慢，不能只看「有行」——那可能是查询前的旧列表。
+const WORK_WAIT_JS: &str = r#"(() => {
+  const no = window.__limanOrderNo || '';
+  const vis = (el) => !!(el && el.offsetParent !== null);
+  const grids = [...document.querySelectorAll('.datagrid')].filter(vis);
+  let rowCount = 0, matched = 0;
+  for (const g of grids) {
+    for (const tr of g.querySelectorAll('tr.datagrid-row')) {
+      rowCount++;
+      if (no && (tr.innerText || '').indexOf(no) >= 0) matched++;
+    }
+  }
+  for (const tr of document.querySelectorAll('table tbody tr')) {
+    if (!vis(tr) || tr.querySelectorAll('td').length < 2) continue;
+    rowCount++;
+    if (no && (tr.innerText || '').indexOf(no) >= 0) matched++;
+  }
+  if (matched) return 'match:' + matched;
+  const txt = (document.body && document.body.innerText) || '';
+  if (/没有数据|无数据|暂无数据|暂无记录|查无|共\s*0\s*条|No records/i.test(txt)) return 'empty';
+  return rowCount ? ('stale:' + rowCount) : '';
+})()"#;
+
+/// 读全部结果行：枚举每个**可见**的 datagrid 表头，配对它所属表体的行，
+/// 全部带回去由 Rust 侧挑「含业务单号列且有数据行」的那一块。
+/// 页面上往往还有左侧流程树（treegrid，无表头）和隐藏页签的表格，不能混着读。
+const WORK_GRAB_JS: &str = r#"(() => {
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => !!(el && el.offsetParent !== null);
+  const cellText = (td) => {
+    const c = td.querySelector('.datagrid-cell');
+    return clean(c ? c.innerText : td.innerText);
+  };
+  const blocks = [];
+  for (const h of [...document.querySelectorAll('.datagrid-header')].filter(vis)) {
+    // EasyUI 冻结列会把一行拆到 view1（行号/复选框）和 view2（数据列）两张表，
+    // 表头必须与**同一个 view 内**的表体配对，否则列是数据的、行却只剩行号。
+    const wrap = h.closest('.datagrid-view1, .datagrid-view2, .datagrid-view')
+      || h.closest('.datagrid') || h.parentElement;
+    const body = wrap ? wrap.querySelector('.datagrid-body') : null;
+    const columns = [...h.querySelectorAll('.datagrid-cell')].filter(vis).map(c => clean(c.innerText));
+    const rows = body
+      ? [...body.querySelectorAll('tr.datagrid-row')].map(tr => [...tr.querySelectorAll('td')].map(cellText))
+      : [];
+    blocks.push({ columns, rows: rows.slice(0, 50) });
+  }
+  if (blocks.length) return { kind: 'easyui', blocks: blocks };
+  const tbls = [...document.querySelectorAll('table')].filter(vis);
+  for (const tbl of tbls) {
+    const th = [...tbl.querySelectorAll('thead th')].map(x => clean(x.innerText));
+    const trs = [...tbl.querySelectorAll('tbody tr')].filter(tr => tr.querySelectorAll('td').length > 1);
+    if (trs.length) {
+      return { kind: 'table', blocks: [{ columns: th, rows: trs.map(tr => [...tr.querySelectorAll('td')]
+        .map(td => clean(td.innerText))).slice(0, 50) }] };
+    }
+  }
+  return { kind: 'none', blocks: [] };
+})()"#;
+
+async fn find_work_frame(cdp: &mut Cdp) -> Result<Option<(String, String, i64)>, String> {
+    for (id, url) in frames_all(cdp).await? {
+        if let Ok(ctx) = cdp.world(&id).await {
+            if let Ok(v) = cdp.eval_in(WORK_LOCATE_JS, Some(ctx)).await {
+                if v.as_str().map(|s| !s.is_empty()).unwrap_or(false) {
+                    return Ok(Some((id, url, ctx)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// 工单查询主流程：登录 → 进入任务列表（待我审核）→ 输入订单号 → 点查询 → 读全部结果行。
+pub async fn run_work_order(
+    login_url: &str,
+    account: &str,
+    password: &str,
+    org_code: &str,
+    order_no: &str,
+    headless: bool,
+    capture_steps: bool,
+    saved: bool,
+) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let br = Browser::launch_with(headless)?;
+    let exe = br.exe_name();
+    let mut cdp = Cdp::attach(br.port).await?;
+    cdp.call("Page.enable", json!({})).await?;
+    cdp.call("Runtime.enable", json!({})).await?;
+
+    let mut steps: Vec<Value> = vec![json!({
+        "step": if headless { "启动无头浏览器" } else { "启动浏览器窗口" },
+        "browser": exe,
+        "ms": t0.elapsed().as_millis() as u64,
+    })];
+
+    let mut shots = StepShots::new(headless && capture_steps, account, password);
+    let result = async {
+    open_login_page(&mut cdp, login_url, t0, &mut steps).await?;
+    shots.capture(&mut cdp, "打开登录页", t0, true).await;
+
+    let lg = perform_login(&mut cdp, account, password, org_code, t0, &mut steps, &mut shots, saved).await?;
+    let login_ok = lg["ok"].as_bool() == Some(true);
+    shots.capture(&mut cdp, if login_ok { "登录成功 · 系统首页" } else { "登录未通过 · 当前页面" }, t0, !login_ok).await;
+    let draft = lg.get("draft").cloned().unwrap_or(Value::Null);
+    let org_picked = draft
+        .get("orgPicked")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(true);
+    if !login_ok {
+        let state = lg.get("state").and_then(|x| x.as_str()).unwrap_or("");
+        let page_hint = lg.get("pageHint").cloned().unwrap_or(Value::Null);
+        let hint_txt = page_hint
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("、"))
+            .unwrap_or_default();
+        let msg: String = if lg.get("stage").and_then(|x| x.as_str()) == Some("login-form") {
+            lg.get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("登录表单没提交成功")
+                .to_string()
+        } else if state == "login" {
+            if !org_picked {
+                "登录没通过：组织没选中（登录页要求选公司），请把下拉里显示的公司名填到「组织」".to_string()
+            } else if lg.get("captcha").and_then(|x| x.as_bool()).unwrap_or(false) {
+                "登录没通过：登录页有验证码，无头方式过不去".to_string()
+            } else if !hint_txt.is_empty() {
+                format!("登录没通过：页面提示「{hint_txt}」")
+            } else {
+                "账号或密码没通过，页面还停在登录页".to_string()
+            }
+        } else {
+            "登录后没看到系统首页".to_string()
+        };
+        return Ok(json!({
+            "ok": false, "engine": "browser",
+            "stage": lg.get("stage").cloned().unwrap_or(json!("login")),
+            "message": msg,
+            "state": lg.get("state").cloned().unwrap_or(Value::Null),
+            "pageHint": lg.get("pageHint").cloned().unwrap_or(Value::Null),
+            "pageErrors": lg.get("pageErrors").cloned().unwrap_or(Value::Null),
+            "netLog": lg.get("netLog").cloned().unwrap_or(Value::Null),
+            "btn": lg.get("btn").cloned().unwrap_or(Value::Null),
+            "notes": lg.get("notes").cloned().unwrap_or(Value::Null),
+            "captcha": lg.get("captcha").cloned().unwrap_or(Value::Null),
+            "draft": draft,
+            "steps": steps,
+            "elapsedMs": t0.elapsed().as_millis() as u64,
+        }));
+    }
+
+    // 只在登录后的当前页面操作：等当前页（含其 iframe）出现「业务单号」输入框，
+    // 不点其他菜单、不跳转其他页面。
+    let mut target: Option<(String, String, i64)> = None;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        if let Some(t) = find_work_frame(&mut cdp).await? {
+            target = Some(t);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let Some((frame_id, frame_url, ctx)) = target else {
+        shots.capture(&mut cdp, "当前页没有业务单号输入框", t0, false).await;
+        return Ok(json!({
+            "ok": false, "engine": "browser", "stage": "page",
+            "message": "当前页面上没有「业务单号」输入框（未离开当前页，未做其他操作）",
+            "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
+        }));
+    };
+    let _ = wait_for(
+        &mut cdp,
+        Some(ctx),
+        "document.readyState === 'complete' ? 'ready' : ''",
+        Duration::from_secs(15),
+    )
+    .await;
+    steps.push(json!({
+        "step": "定位当前页业务单号输入框",
+        "ok": true,
+        "frameUrl": frame_url,
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+    shots.capture(&mut cdp, "打开任务列表", t0, false).await;
+
+    // 输入订单号，截图，再点查询
+    let fill_js = format!(
+        r#"(function(){{
+  const no = {no};
+  const vis = (el) => el.offsetParent !== null && !el.disabled && !el.readOnly;
+  const inputs = [...document.querySelectorAll('input')]
+    .filter(i => vis(i) && (i.type === 'text' || i.type === '' || i.type === 'search' || i.type === 'tel'));
+  if (!inputs.length) return {{ ok: false, reason: '任务列表页上没有可填写的输入框' }};
+  const near = (el) => ((el.closest('td,th,tr,div,label,form') || {{}}).innerText || '')
+    + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '');
+  let target = inputs.find(i => /(业务单号|订单号|工单号)/.test(near(i)));
+  if (!target) target = inputs.find(i => /单号/.test(near(i)));
+  if (!target) target = inputs.find(i => /(billno|bill_no|orderno|order_no|taskno|task_no|ticketno)/i.test((i.name || '') + (i.id || '')));
+  if (!target) target = inputs[0];
+  const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), 'value');
+  if (d && d.set) d.set.call(target, no); else target.value = no;
+  target.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  target.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  // EasyUI textbox 的真实取值在隐藏的 input.textbox-value 上（查询表单读它），
+  // 只改可见输入框的值，查询时插件可能还拿旧值。两边都写，再试着走插件 API。
+  const wrap = target.closest('.textbox');
+  const hidden = wrap ? wrap.querySelector('input.textbox-value') : null;
+  if (hidden) {{
+    hidden.value = no;
+    hidden.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }}
+  try {{ if (window.jQuery) jQuery(target).textbox('setValue', no); }} catch (e) {{}}
+  window.__limanSubmitWork = () => {{
+    const btn = [...document.querySelectorAll('a,button,span,div,input[type=button]')]
+      .find(b => b.offsetParent !== null && /^(查询|搜索|查找)$/.test((b.innerText || b.value || '').replace(/\s+/g, '')));
+    if (btn) {{ btn.click(); return true; }}
+    if (target.form) target.form.submit();
+    else target.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', keyCode: 13, bubbles: true }}));
+    return false;
+  }};
+  return {{ ok: true, field: target.name || target.id || '' }};
+}})()"#,
+        no = js_str(order_no)
+    );
+    let filled = cdp.eval_in(&fill_js, Some(ctx)).await?;
+    let fill_ok = filled["ok"].as_bool() == Some(true);
+    shots.capture(&mut cdp, if fill_ok { "填好订单号 · 点击查询前" } else { "未能填写订单号 · 当前页面" }, t0, false).await;
+    let clicked = if fill_ok {
+        cdp.eval_in("(() => { const submit = window.__limanSubmitWork; delete window.__limanSubmitWork; return submit(); })()", Some(ctx)).await?
+    } else {
+        Value::Null
+    };
+    steps.push(json!({
+        "step": "输入订单号并点查询",
+        "ok": fill_ok,
+        "field": filled.get("field").cloned().unwrap_or(Value::Null),
+        "clicked": clicked,
+        "reason": filled.get("reason").cloned().unwrap_or(Value::Null),
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+    if !fill_ok {
+        return Ok(json!({
+            "ok": false, "engine": "browser", "stage": "form",
+            "frameUrl": frame_url,
+            "message": filled.get("reason").and_then(|x| x.as_str()).unwrap_or("订单号没填进去"),
+            "steps": steps, "elapsedMs": t0.elapsed().as_millis() as u64,
+        }));
+    }
+
+    // 等查询生效（先让一拍，再等到行里出现订单号 / 无数据提示）
+    let _ = cdp
+        .eval_in(&format!("window.__limanOrderNo = {};", js_str(order_no)), Some(ctx))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut wait_state = String::new();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < deadline {
+        wait_state = cdp
+            .eval_in(WORK_WAIT_JS, Some(ctx))
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        if wait_state.starts_with("match:") || wait_state == "empty" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    shots.capture(&mut cdp, "查询结果页", t0, false).await;
+
+    // 读全部结果行
+    let grabbed = cdp.eval_in(WORK_GRAB_JS, Some(ctx)).await?;
+    let kind = grabbed.get("kind").and_then(|x| x.as_str()).unwrap_or("none");
+    // 从所有可见表格里挑结果表：含「业务单号」列的优先，其次有表头、行多的
+    let blocks = grabbed
+        .get("blocks")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let block_score = |b: &Value| -> i64 {
+        let binding = Vec::new();
+        let cols = b.get("columns").and_then(|x| x.as_array()).unwrap_or(&binding);
+        let has_no = cols.iter().any(|c| {
+            let s = c.as_str().unwrap_or("");
+            s.contains("业务单号") || s.contains("订单号") || s.contains("工单号")
+        });
+        let rows = b.get("rows").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+        (if has_no { 1000 } else { 0 }) + (if cols.is_empty() { 0 } else { 100 }) + rows as i64
+    };
+    let best = blocks
+        .iter()
+        .max_by_key(|b| block_score(b))
+        .cloned()
+        .unwrap_or_else(|| json!({ "columns": [], "rows": [] }));
+    let columns: Vec<String> = best
+        .get("columns")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect())
+        .unwrap_or_default();
+    let cell_rows: Vec<Vec<String>> = best
+        .get("rows")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().map(|r| {
+            r.as_array()
+                .map(|c| c.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect())
+                .unwrap_or_default()
+        }).collect())
+        .unwrap_or_default();
+    // 丢掉整列都空的列（复选框列、占位列），列与单元格同步过滤
+    let width = columns.len().max(cell_rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    let keep: Vec<bool> = (0..width)
+        .map(|i| {
+            columns.get(i).map(|h| !h.trim().is_empty()).unwrap_or(false)
+                || cell_rows.iter().any(|r| r.get(i).map(|v| !v.is_empty()).unwrap_or(false))
+        })
+        .collect();
+    let columns: Vec<String> = columns
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keep.get(*i).copied().unwrap_or(false))
+        .map(|(_, c)| c)
+        .collect();
+    let cell_rows: Vec<Vec<String>> = cell_rows
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .enumerate()
+                .filter(|(i, _)| keep.get(*i).copied().unwrap_or(false))
+                .map(|(_, v)| v)
+                .collect()
+        })
+        .filter(|r: &Vec<String>| r.iter().any(|v| !v.is_empty()))
+        .collect();
+    let rows: Vec<Value> = cell_rows
+        .iter()
+        .map(|cells| {
+            let mut obj = serde_json::Map::new();
+            for (i, v) in cells.iter().enumerate() {
+                let k = columns
+                    .get(i)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("col{}", i + 1));
+                obj.insert(k, Value::String(v.clone()));
+            }
+            Value::Object(obj)
+        })
+        .collect();
+    // 只保留业务单号与订单号匹配的记录，再取第一条返回
+    let mut rows: Vec<Value> = match columns
+        .iter()
+        .find(|c| c.contains("业务单号") || c.contains("订单号") || c.contains("工单号"))
+    {
+        Some(key) => rows
+            .into_iter()
+            .filter(|r| {
+                r.get(key)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.contains(order_no))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        None => rows,
+    };
+    rows.truncate(1);
+    let found = !rows.is_empty();
+    let total = rows.len();
+
+    steps.push(json!({
+        "step": "读取查询结果",
+        "ok": found,
+        "rows": total,
+        "kind": kind,
+        "wait": wait_state,
+        "ms": t0.elapsed().as_millis() as u64,
+    }));
+
+    Ok(json!({
+        "ok": true,
+        "engine": "browser",
+        "stage": "done",
+        "found": found,
+        "orderNo": order_no,
+        "total": total,
+        "count": total,
+        "first": rows.first().cloned().unwrap_or(Value::Null),
+        "rows": rows,
+        "columns": columns,
+        "gridKind": kind,
+        "gridDebug": blocks.iter().map(|b| {
+            let empty = Vec::new();
+            let rs = b.get("rows").and_then(|x| x.as_array()).unwrap_or(&empty);
+            json!({
+                "columns": b.get("columns").cloned().unwrap_or(Value::Null),
+                "rowCount": rs.len(),
+                "firstRow": rs.first().cloned().unwrap_or(Value::Null),
+            })
+        }).collect::<Vec<_>>(),
+        "frameUrl": frame_url,
+        "queryUrl": frame_url,
+        "message": if found {
+            format!("在当前页查到订单号 {order_no} 的工单，已取第一条")
+        } else {
+            format!("没查到订单号 {order_no} 的工单（表格 0 行）")
+        },
+        "steps": steps,
+        "elapsedMs": t0.elapsed().as_millis() as u64,
+    }))
+    }.await;
+    shots.finish(result, t0, &steps)
+}
 
 /// 主流程：登录 → 进「基础服务支持」→ 输单号 → 查询 → 取第一条。
 pub async fn run(
@@ -1421,17 +1943,25 @@ document.getElementById('btn').addEventListener('click', function () {
         let port = l.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
-                let Ok((mut s, _)) = l.accept().await else { break };
+                let Ok((mut s, _)) = l.accept().await else {
+                    break;
+                };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 8192];
                     let n = s.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]).to_string();
                     let (ct, body) = if req.starts_with("GET /home") {
-                        ("text/html; charset=utf-8", "<html><body><h1>home</h1></body></html>".to_string())
+                        (
+                            "text/html; charset=utf-8",
+                            "<html><body><h1>home</h1></body></html>".to_string(),
+                        )
                     } else if req.starts_with("GET /api/org") {
                         ("application/json", "{\"ok\":true}".to_string())
                     } else if req.starts_with("POST /api/login") {
-                        ("application/json", "{\"code\":500,\"message\":\"mock\"}".to_string())
+                        (
+                            "application/json",
+                            "{\"code\":500,\"message\":\"mock\"}".to_string(),
+                        )
                     } else {
                         ("text/html; charset=utf-8", PAGE.to_string())
                     };
@@ -1451,7 +1981,9 @@ document.getElementById('btn').addEventListener('click', function () {
     async fn mock_login_flow() {
         let port = serve().await;
         let url = format!("http://127.0.0.1:{port}/login.html");
-        let r = login_probe(&url, "LM036531", "abc123", "", true, false).await.unwrap();
+        let r = login_probe(&url, "LM036531", "abc123", "", true, false)
+            .await
+            .unwrap();
         println!("{}", serde_json::to_string_pretty(&r).unwrap());
         let d = &r["draft"];
         assert_eq!(d["account"], "LM036531");

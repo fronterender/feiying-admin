@@ -264,7 +264,10 @@ pub fn dispatch(app_id: &str, event_key: &str, payload: &Value) {
     if targets.is_empty() {
         return;
     }
-    let eid = payload["header"]["event_id"].as_str().unwrap_or("").to_string();
+    let eid = payload["header"]["event_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     for r in targets {
         let body = payload.clone();
         let aid = app_id.to_string();
@@ -285,7 +288,17 @@ async fn push_one(app_id: &str, event_key: &str, event_id: &str, r: Rule, payloa
     {
         Ok(c) => c,
         Err(e) => {
-            record(app_id, event_key, event_id, &r.url, 0, t0.elapsed().as_millis(), &e.to_string(), &req_text, "");
+            record(
+                app_id,
+                event_key,
+                event_id,
+                &r.url,
+                0,
+                t0.elapsed().as_millis(),
+                &e.to_string(),
+                &req_text,
+                "",
+            );
             return;
         }
     };
@@ -303,7 +316,9 @@ async fn push_one(app_id: &str, event_key: &str, event_id: &str, r: Rule, payloa
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
             let ms = t0.elapsed().as_millis();
-            record(app_id, event_key, event_id, &r.url, status, ms, "", &req_text, &text);
+            record(
+                app_id, event_key, event_id, &r.url, status, ms, "", &req_text, &text,
+            );
             // 规则上的「最近一次」只改内存，不每条都写盘
             if let Ok(mut t) = table().lock() {
                 if let Some(x) = t.iter_mut().find(|x| x.id == r.id) {
@@ -313,7 +328,17 @@ async fn push_one(app_id: &str, event_key: &str, event_id: &str, r: Rule, payloa
             }
         }
         Err(e) => {
-            record(app_id, event_key, event_id, &r.url, 0, t0.elapsed().as_millis(), &e.to_string(), &req_text, "");
+            record(
+                app_id,
+                event_key,
+                event_id,
+                &r.url,
+                0,
+                t0.elapsed().as_millis(),
+                &e.to_string(),
+                &req_text,
+                "",
+            );
             if let Ok(mut t) = table().lock() {
                 if let Some(x) = t.iter_mut().find(|x| x.id == r.id) {
                     x.last_at = chrono::Utc::now().timestamp_millis();
@@ -413,8 +438,12 @@ pub async fn logs(Query(q): Query<LogQuery>) -> Json<ApiResponse<Value>> {
     let kw = q.q.trim().to_lowercase();
     let mut items: Vec<Value> = Vec::new();
     for line in read_lines().iter().rev() {
-        let Some(t) = secure_store::open_line(line) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+        let Some(t) = secure_store::open_line(line) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&t) else {
+            continue;
+        };
         if !kw.is_empty() {
             let hay = format!(
                 "{} {} {} {} {} {}",
@@ -433,7 +462,11 @@ pub async fn logs(Query(q): Query<LogQuery>) -> Json<ApiResponse<Value>> {
         items.push(v);
     }
     let total = items.len();
-    let page: Vec<Value> = items.into_iter().skip(offset).take(limit.clamp(1, 500)).collect();
+    let page: Vec<Value> = items
+        .into_iter()
+        .skip(offset)
+        .take(limit.clamp(1, 500))
+        .collect();
     ApiResponse::ok(json!({
         "items": page,
         "total": total,

@@ -1,0 +1,62 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+  width: 400px;
+  font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #202124;
+  background: #f8f9fa;
+  padding: 12px;
+}
+
+header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+h1 { font-size: 15px; color: #1a73e8; }
+.status { font-size: 12px; color: #5f6368; }
+
+.supplier-panel { padding: 10px; margin-bottom: 10px; border: 1px solid #dadce0; border-radius: 6px; background: #fff; }
+.supplier-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+.supplier-head strong { font-size: 12px; color: #176b70; }
+.ws-status { flex: none; font-size: 11px; color: #5f6368; }
+.ws-status.online { color: #13795b; }
+.ws-status.busy { color: #1a73e8; }
+.ws-endpoint { overflow: hidden; margin-bottom: 6px; color: #5f6368; font: 10px/1.4 Consolas, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.supplier-summary { margin-bottom: 8px; color: #3c4043; font-size: 11px; line-height: 1.5; }
+#btnReconnect { width: 100%; padding: 6px 10px; font-size: 12px; }
+
+.query { margin-bottom: 10px; }
+.info { font-size: 11px; color: #5f6368; margin-bottom: 6px; }
+
+button {
+  font-family: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  border: 1px solid #dadce0;
+  border-radius: 6px;
+  background: #fff;
+  color: #202124;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+button:hover { background: #f1f3f4; border-color: #1a73e8; color: #1a73e8; }
+#btnRun { width: 100%; background: #1a73e8; color: #fff; border-color: #1a73e8; }
+#btnRun:hover { background: #1558b0; }
+
+.result { background: #fff; border: 1px solid #dadce0; border-radius: 6px; margin-bottom: 10px; overflow: hidden; }
+.summary { padding: 7px 9px; font-size: 12px; color: #3c4043; border-bottom: 1px solid #eee; }
+pre {
+  max-height: 240px;
+  overflow: auto;
+  padding: 8px 9px;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #333;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.empty { padding: 14px 9px; color: #9aa0a6; text-align: center; }
+
+.actions { display: flex; gap: 8px; margin-bottom: 8px; }
+.actions button { flex: 1; }
+
+footer { font-size: 10px; color: #9aa0a6; text-align: center; }

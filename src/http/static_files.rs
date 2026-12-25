@@ -77,13 +77,17 @@ pub fn mount(router: Router) -> Router {
     #[cfg(feature = "embed-frontend")]
     {
         println!("📦 前端目录: 已编进二进制（内嵌）");
-        return router.fallback(embedded::serve).layer(middleware::from_fn(no_cache));
+        return router
+            .fallback(embedded::serve)
+            .layer(middleware::from_fn(no_cache));
     }
 
     #[cfg(not(feature = "embed-frontend"))]
     {
         println!("⚠️ 未找到 frontend/ 目录，界面将无法打开（可用 PLATFORM_FRONTEND 指定）");
-        router.fallback(no_frontend_page).layer(middleware::from_fn(no_cache))
+        router
+            .fallback(no_frontend_page)
+            .layer(middleware::from_fn(no_cache))
     }
 }
 
@@ -138,7 +142,10 @@ code{{background:#f2f3f5;padding:1px 5px;border-radius:4px;font-size:12.5px}}
         path = path
     );
     (
-        [(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"))],
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
         Body::from(html),
     )
         .into_response()
@@ -184,7 +191,10 @@ mod embedded {
         let key = if raw.is_empty() { "index.html" } else { raw };
         match Assets::get(key) {
             Some(file) => (
-                [(header::CONTENT_TYPE, HeaderValue::from_static(content_type(key)))],
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(content_type(key)),
+                )],
                 Body::from(file.data.into_owned()),
             )
                 .into_response(),

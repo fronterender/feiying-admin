@@ -113,6 +113,7 @@ const NAV_PAGE_ALIAS = {
   log: "logs",
   light: "light",
   liman: "liman",
+  lmbus: "lmbus",
   pdf: "pdf",
   tools: "tools",
   credentials: "credentials",
@@ -185,7 +186,9 @@ function openModule(key) {
   }
   else if (key === "log") renderLogs(m);
   else if (key === "light") renderLight(m);
+  else if (key === "liman_alarm") renderLimanAlarm(m);
   else if (key === "liman") renderLiman(m);
+  else if (key === "lmbus") renderLmbus(m);
   else if (key === "pdf") renderPdf(m);
   else if (key === "mail") renderMail(m);
   else if (key === "qcc") renderQcc();

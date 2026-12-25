@@ -105,7 +105,14 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
 }
 
 fn dec_frame(buf: &[u8]) -> Option<Frame> {
-    let mut f = Frame { seq: 0, log: 0, service: 0, method: 0, headers: Vec::new(), payload: Vec::new() };
+    let mut f = Frame {
+        seq: 0,
+        log: 0,
+        service: 0,
+        method: 0,
+        headers: Vec::new(),
+        payload: Vec::new(),
+    };
     let mut pos = 0usize;
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)? as u32;
@@ -169,7 +176,10 @@ fn dec_frame(buf: &[u8]) -> Option<Frame> {
 }
 
 fn header_of<'a>(f: &'a Frame, key: &str) -> Option<&'a str> {
-    f.headers.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    f.headers
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
 }
 
 // ---------------- 事件留痕 ----------------
@@ -268,16 +278,21 @@ fn append_event(app_id: &str, app_name: &str, cred_id: &str, event: &str, payloa
         "payload": payload,
     });
     // 事件日志按行加密落盘（旧明文行仍可读）
-    let line = crate::secure_store::seal_line(&rec.to_string())
-        .unwrap_or_else(|| rec.to_string());
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+    let line = crate::secure_store::seal_line(&rec.to_string()).unwrap_or_else(|| rec.to_string());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+    {
         let _ = writeln!(f, "{}", line);
     }
     let _ = crate::credentials::restrict(&file);
 
-    // 飞书灯控：命中关键词就下发指令（模块内自行判断开关、凭证绑定与白名单）。
-    if event.contains("message.receive") {
-        crate::modules::light::on_message(app_id, &payload);
+    // 飞书灯控：多维表格记录变更，按配置的设备名 / 指令 / 持续时间字段回拉记录并下发。
+    if event.contains("bitable_record_changed") {
+        crate::modules::light::on_base_record(app_id, &payload);
+        crate::modules::light::on_region_record(app_id, &payload);
+        crate::modules::liman_alarm::on_record(app_id, &payload);
     }
 }
 
@@ -342,7 +357,11 @@ struct EndpointCfg {
     reconnect_secs: u64,
 }
 
-async fn pull_endpoint(client: &reqwest::Client, app_id: &str, secret: &str) -> Result<EndpointCfg, String> {
+async fn pull_endpoint(
+    client: &reqwest::Client,
+    app_id: &str,
+    secret: &str,
+) -> Result<EndpointCfg, String> {
     let url = format!("{}/callback/ws/endpoint", api_base());
     let resp = client
         .post(&url)
@@ -351,7 +370,10 @@ async fn pull_endpoint(client: &reqwest::Client, app_id: &str, secret: &str) -> 
         .send()
         .await
         .map_err(|e| format!("请求长连接地址失败：{e}"))?;
-    let v: Value = resp.json().await.map_err(|e| format!("解析长连接地址失败：{e}"))?;
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析长连接地址失败：{e}"))?;
     let code = v["code"].as_i64().unwrap_or(-1);
     if code != 0 {
         return Err(format!(
@@ -359,7 +381,10 @@ async fn pull_endpoint(client: &reqwest::Client, app_id: &str, secret: &str) -> 
             v["msg"].as_str().unwrap_or("")
         ));
     }
-    let url = v["data"]["URL"].as_str().ok_or("响应里没有 URL")?.to_string();
+    let url = v["data"]["URL"]
+        .as_str()
+        .ok_or("响应里没有 URL")?
+        .to_string();
     let cfg = &v["data"]["ClientConfig"];
     Ok(EndpointCfg {
         url,
@@ -386,7 +411,15 @@ async fn run_conn(
             set_live(&live, "closed", None);
             return;
         }
-        set_live(&live, if attempt == 0 { "connecting" } else { "reconnecting" }, None);
+        set_live(
+            &live,
+            if attempt == 0 {
+                "connecting"
+            } else {
+                "reconnecting"
+            },
+            None,
+        );
         let cfg = match pull_endpoint(&client, &app_id, &secret).await {
             Ok(c) => c,
             Err(e) => {
@@ -416,7 +449,8 @@ async fn run_conn(
                 if CONNECTED_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     crate::modules::blessing::request_refresh(&app_id);
                 }
-                if let Err(e) = pump_ws(ws, &app_id, &app_name, &cred_id, &cfg, &live, &stop).await {
+                if let Err(e) = pump_ws(ws, &app_id, &app_name, &cred_id, &cfg, &live, &stop).await
+                {
                     set_live(&live, "reconnecting", Some(e));
                 }
             }
@@ -451,7 +485,9 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = ws.split();
-    let service: i64 = query_param(&cfg.url, "service_id").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let service: i64 = query_param(&cfg.url, "service_id")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let mut ping_secs = cfg.ping_secs;
     let mut ticker = tokio::time::interval(Duration::from_secs(ping_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -539,16 +575,26 @@ where
                         // 落盘与业务处理挪到独立线程：接收循环只负责尽快 ack，不写文件也不解析业务
                         let (aid, aname, cid) = (app_id.to_string(), app_name.to_string(), cred_id.to_string());
                         tokio::task::spawn_blocking(move || {
+                            let raw_payload = String::from_utf8_lossy(&bytes).into_owned();
                             let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return };
-                            let eid = v["header"]["event_id"].as_str().unwrap_or("").to_string();
-                            if seen_event(&eid) {
-                                return; // 重推的同一条事件：已处理过，不再重复落盘
-                            }
                             let et = v["header"]["event_type"]
                                 .as_str()
                                 .or_else(|| v["event"]["type"].as_str())
                                 .unwrap_or("unknown")
                                 .to_string();
+                            // 凭证改名后，新推送立即使用最新名称；App ID 仍是真正的关联键。
+                            let aname = crate::credentials::saved_brief()
+                                .into_iter()
+                                .find(|x| x.0 == cid)
+                                .map(|x| x.1)
+                                .filter(|x| !x.trim().is_empty())
+                                .unwrap_or(aname);
+                            // 灯控「推送记录」逐次登记实际收到的事件与原始报文，包括飞书重推；业务去重仍在后面执行。
+                            crate::modules::light::log_push(&aid, &aname, &cid, &et, &v, &raw_payload);
+                            let eid = v["header"]["event_id"].as_str().unwrap_or("").to_string();
+                            if seen_event(&eid) {
+                                return; // 重推的同一条事件：已处理过，不再重复业务处理
+                            }
                             append_event(&aid, &aname, &cid, &et, v.clone());
                             // 入职 / 离职事件：刷新该凭证的通讯录缓存
                             crate::modules::blessing::ingest_event(&aid, &et, &v);
@@ -572,6 +618,17 @@ where
 fn last_closed() -> &'static Mutex<HashMap<String, i64>> {
     static C: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 凭证改名后立即更新连接状态中的显示名称，不要求用户重连。
+pub fn rename_credential(cred_id: &str, name: &str) {
+    if let Ok(mut m) = conns().lock() {
+        for conn in m.values_mut() {
+            if conn.cred_id == cred_id {
+                conn.name = name.to_string();
+            }
+        }
+    }
 }
 
 pub fn disconnect_app(app_id: &str) {
@@ -638,7 +695,9 @@ pub async fn connect(Json(req): Json<ConnectReq>) -> Json<ApiResponse<Value>> {
         };
         match found {
             Some(s) => s,
-            None => return ApiResponse::fail("这条凭证还没有保存 App Secret，请先在凭证管理里填写密钥"),
+            None => {
+                return ApiResponse::fail("这条凭证还没有保存 App Secret，请先在凭证管理里填写密钥")
+            }
         }
     } else {
         secret
@@ -673,7 +732,10 @@ pub async fn connect(Json(req): Json<ConnectReq>) -> Json<ApiResponse<Value>> {
         }
     }
     // 每个应用只允许一条长连接：新的连接注册进表时，同 AppID 的旧连接直接被顶掉并中止。
-    let live = Arc::new(Mutex::new(Live { state: "connecting".to_string(), ..Default::default() }));
+    let live = Arc::new(Mutex::new(Live {
+        state: "connecting".to_string(),
+        ..Default::default()
+    }));
     let stop = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(run_conn(
         app_id.clone(),
@@ -711,7 +773,11 @@ async fn online_instances(client: &reqwest::Client, app_id: &str) -> Option<i64>
 }
 
 /// 调用方已拿到密钥时用这个：连接前检查不依赖本机存储。
-async fn online_instances_with(client: &reqwest::Client, app_id: &str, secret: &str) -> Option<i64> {
+async fn online_instances_with(
+    client: &reqwest::Client,
+    app_id: &str,
+    secret: &str,
+) -> Option<i64> {
     let base = api_base();
     let tok = crate::token_cache::tenant_token(client, app_id, secret, &base)
         .await
@@ -768,7 +834,11 @@ pub async fn status() -> Json<ApiResponse<Value>> {
                 }
             }
             let l = c.live.lock().map(|x| x.clone()).unwrap_or_default();
-            let state = if l.state.is_empty() { "idle".to_string() } else { l.state.clone() };
+            let state = if l.state.is_empty() {
+                "idle".to_string()
+            } else {
+                l.state.clone()
+            };
             if state == "connected" {
                 connected += 1;
             }

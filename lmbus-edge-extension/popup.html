@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>理文 LMBUS 数据助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>理文 LMBUS 数据助手</h1>
+    <span id="status" class="status"></span>
+  </header>
+
+  <section class="supplier-panel">
+    <div class="supplier-head">
+      <strong>Supplier_PurchaseInvoiceQuery</strong>
+      <span id="wsStatus" class="ws-status">未连接</span>
+    </div>
+    <div id="wsEndpoint" class="ws-endpoint"></div>
+    <div id="supplierSummary" class="supplier-summary">等待 platform 更新请求</div>
+    <button id="btnReconnect">重新连接 platform</button>
+  </section>
+
+  <div class="query">
+    <div class="info">PurchaseApplyCostQuery｜organizationCode=WFB-UK｜前 20 条</div>
+    <button id="btnRun">重新查询</button>
+  </div>
+
+  <div class="result">
+    <div id="summary" class="summary">尚未查询</div>
+    <pre id="out"></pre>
+  </div>
+
+  <div class="actions" id="actions">
+    <button id="btnCopy">复制 JSON</button>
+    <button id="btnJson">导出 JSON</button>
+    <button id="btnCsv">导出 CSV</button>
+  </div>
+
+  <footer>页面打开时自动查询一次；结果保存在本地，供查看与导出。</footer>
+  <script src="popup.js"></script>
+</body>
+</html>

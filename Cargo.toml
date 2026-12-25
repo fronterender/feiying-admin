@@ -9,7 +9,7 @@ edition = "2021"
 # 不给参数（或用 scripts/pack.sh）默认全量。
 [features]
 default = ["all-modules"]
-all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman", "pdf", "mail", "qcc"]
+all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman", "lmbus", "pdf", "mail", "qcc"]
 light = []
 blessing = []
 audit_app = []
@@ -18,6 +18,8 @@ ai_usage = []
 logs = []
 # 理文提单：LM 账号自动登录理文行政办公系统 + 对外 MCP 服务
 liman = []
+# 理文 LMBUS：七张业务表 + WebSocket 客户端接入与实时更新
+lmbus = ["axum/ws"]
 # 企业查询：本机无头浏览器读取公开查询结果
 qcc = []
 # PDF 批注：仿 WPS 的划词高亮 + 引线批注卡片（文件与批注存本地数据目录）

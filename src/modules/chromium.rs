@@ -237,7 +237,9 @@ impl Cdp {
     /// 在当前浏览器里新建一个空白标签页，返回 targetId（browser 级连接调用）。
     #[cfg(feature = "qcc")]
     pub async fn create_target(&mut self, url: &str) -> Result<String, String> {
-        let r = self.call("Target.createTarget", json!({ "url": url })).await?;
+        let r = self
+            .call("Target.createTarget", json!({ "url": url }))
+            .await?;
         r.get("targetId")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string())
@@ -247,7 +249,8 @@ impl Cdp {
     /// 关闭之前新建的标签页（browser 级连接调用）。
     #[cfg(feature = "qcc")]
     pub async fn close_target(&mut self, id: &str) -> Result<(), String> {
-        self.call("Target.closeTarget", json!({ "targetId": id })).await?;
+        self.call("Target.closeTarget", json!({ "targetId": id }))
+            .await?;
         Ok(())
     }
 
@@ -373,7 +376,8 @@ impl Cdp {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty() && s.len() <= 512 * 1024)
             .map(|s| format!("data:image/jpeg;base64,{s}"))
-    }}
+    }
+}
 
 /// 已开启远程调试端口的本机浏览器：复用当前浏览器，不另起独立进程。
 #[cfg(feature = "qcc")]
@@ -393,7 +397,14 @@ async fn probe_version(port: u16) -> Option<Value> {
         .build()
         .ok()?;
     let url = format!("http://127.0.0.1:{port}/json/version");
-    client.get(&url).send().await.ok()?.json::<Value>().await.ok()
+    client
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .json::<Value>()
+        .await
+        .ok()
 }
 
 /// 探测本机正在运行、且开启了远程调试端口的 Chrome / Edge。
@@ -416,7 +427,10 @@ pub async fn discover_remote_browser() -> Result<RemoteBrowser, String> {
             .and_then(|x| x.as_str())
             .unwrap_or_default();
         if ws.starts_with("ws://") || ws.starts_with("wss://") {
-            return Ok(RemoteBrowser { port, browser_ws: ws.to_string() });
+            return Ok(RemoteBrowser {
+                port,
+                browser_ws: ws.to_string(),
+            });
         }
     }
     Err("未发现开启远程调试端口的本机浏览器。请用调试模式启动 Chrome / Edge，或设置 QCC_DEBUG_PORT 后重试。".to_string())

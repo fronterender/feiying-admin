@@ -74,7 +74,12 @@ fn load_records(cap: usize) -> Vec<Value> {
         }
     }
     // 时间倒序：最新的在最前
-    out.sort_by(|a, b| b["t"].as_i64().unwrap_or(0).cmp(&a["t"].as_i64().unwrap_or(0)));
+    out.sort_by(|a, b| {
+        b["t"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["t"].as_i64().unwrap_or(0))
+    });
     out
 }
 

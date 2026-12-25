@@ -73,17 +73,18 @@ pub async fn tenant_token(
         return Ok(t);
     }
 
-    let url = format!("{}/open-apis/auth/v3/tenant_access_token/internal", base.trim_end_matches('/'));
+    let url = format!(
+        "{}/open-apis/auth/v3/tenant_access_token/internal",
+        base.trim_end_matches('/')
+    );
     let payload = serde_json::json!({ "app_id": app_id, "app_secret": secret });
-    let Some((_status, text)) = crate::api_log::send(
-        "凭证",
-        http.post(url).json(&payload),
-        Some(payload.clone()),
-    ).await else {
+    let Some((_status, text)) =
+        crate::api_log::send("凭证", http.post(url).json(&payload), Some(payload.clone())).await
+    else {
         return Err("换取 tenant_access_token 失败：网络异常".to_string());
     };
-    let body: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("解析 token 响应失败：{e}"))?;
+    let body: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析 token 响应失败：{e}"))?;
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     let token = body
         .get("tenant_access_token")
@@ -91,8 +92,13 @@ pub async fn tenant_token(
         .unwrap_or_default()
         .to_string();
     if code != 0 || token.is_empty() {
-        let msg = body.get("msg").and_then(|v| v.as_str()).unwrap_or("未返回 token");
-        return Err(format!("换取 tenant_access_token 失败（code {code}）：{msg}"));
+        let msg = body
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未返回 token");
+        return Err(format!(
+            "换取 tenant_access_token 失败（code {code}）：{msg}"
+        ));
     }
     let expire = body.get("expire").and_then(|v| v.as_i64()).unwrap_or(7200);
     let cached = CachedToken {

@@ -36,9 +36,8 @@ impl AiUsageModule {
         if let Ok(n) = s.parse::<i64>() {
             return Ok(n);
         }
-        let d = NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| {
-            ModuleError::InvalidInput(format!("日期格式应为 YYYY-MM-DD，收到 {s}"))
-        })?;
+        let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .map_err(|_| ModuleError::InvalidInput(format!("日期格式应为 YYYY-MM-DD，收到 {s}")))?;
         let (h, m, sec) = if end_of_day {
             (23u32, 59u32, 59u32)
         } else {
@@ -56,7 +55,11 @@ impl AiUsageModule {
 
     /// 主体维度允许的 entity_type：1 人 / 2 部门 / 3 应用。
     /// 日志接口的 `subject_type` 只有 1（人）与 3（应用），部门维度仅统计接口支持。
-    fn check_entity_type(mode: &str, subject_type: i64, entity_type: i64) -> Result<(), ModuleError> {
+    fn check_entity_type(
+        mode: &str,
+        subject_type: i64,
+        entity_type: i64,
+    ) -> Result<(), ModuleError> {
         let allowed: &[i64] = match subject_type {
             1 => &[1, 2, 4],
             2 => &[1],
@@ -113,11 +116,7 @@ impl WorkModule for AiUsageModule {
         }
     }
 
-    async fn run(
-        &self,
-        input: Value,
-        ctx: &ModuleContext,
-    ) -> Result<Value, ModuleError> {
+    async fn run(&self, input: Value, ctx: &ModuleContext) -> Result<Value, ModuleError> {
         let app_id = input
             .get("app_id")
             .and_then(Value::as_str)
@@ -128,7 +127,10 @@ impl WorkModule for AiUsageModule {
             return Err(ModuleError::InvalidInput("请先选择一条凭证".to_string()));
         }
         // 先看有没有直接录的 TAT/UAT（这类凭证不刷新，过期只能手动更新）
-        let cred_id = input.get("cred_id").and_then(Value::as_str).unwrap_or_default();
+        let cred_id = input
+            .get("cred_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let direct = crate::credentials::direct_token(cred_id, &app_id)
             .map_err(ModuleError::InvalidInput)?;
         let secret = crate::credentials::secret_for(&app_id).or_else(|| {
@@ -144,7 +146,11 @@ impl WorkModule for AiUsageModule {
             )));
         }
 
-        let mode = match input.get("action").and_then(Value::as_str).unwrap_or("detail") {
+        let mode = match input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("detail")
+        {
             "log" => "log",
             _ => "detail",
         };
@@ -156,7 +162,9 @@ impl WorkModule for AiUsageModule {
         let entity_type = input
             .get("entity_type")
             .and_then(Value::as_i64)
-            .ok_or_else(|| ModuleError::InvalidInput("请选择主体类型（entity_type）".to_string()))?;
+            .ok_or_else(|| {
+                ModuleError::InvalidInput("请选择主体类型（entity_type）".to_string())
+            })?;
         Self::check_entity_type(mode, subject_type, entity_type)?;
 
         let mut entity_ids: Vec<String> = Vec::new();
@@ -204,7 +212,9 @@ impl WorkModule for AiUsageModule {
         let date_start = Self::ts(input.get("date_start"), false)?;
         let date_end = Self::ts(input.get("date_end"), true)?;
         if date_end < date_start {
-            return Err(ModuleError::InvalidInput("结束日期早于开始日期".to_string()));
+            return Err(ModuleError::InvalidInput(
+                "结束日期早于开始日期".to_string(),
+            ));
         }
 
         let page_size = input
@@ -247,12 +257,10 @@ impl WorkModule for AiUsageModule {
 
         // 日志接口必填 locale；统计接口无此字段
         if mode == "log" {
-            body["locale"] = json!(
-                input
-                    .get("locale")
-                    .and_then(Value::as_str)
-                    .unwrap_or("zh-CN")
-            );
+            body["locale"] = json!(input
+                .get("locale")
+                .and_then(Value::as_str)
+                .unwrap_or("zh-CN"));
         }
 
         let token = if let Some((tok, _exp)) = direct {
@@ -285,7 +293,12 @@ impl WorkModule for AiUsageModule {
             let root = entity_ids.iter().any(|id| id == "0");
             params.push((
                 "department_id_type".to_string(),
-                if root { "department_id" } else { "open_department_id" }.to_string(),
+                if root {
+                    "department_id"
+                } else {
+                    "open_department_id"
+                }
+                .to_string(),
             ));
         }
         let rb = ctx
@@ -295,7 +308,8 @@ impl WorkModule for AiUsageModule {
             .query(&params);
 
         let started = std::time::Instant::now();
-        let Some((status, text)) = crate::api_log::send("AI 用量", rb.json(&body), Some(body.clone())).await
+        let Some((status, text)) =
+            crate::api_log::send("AI 用量", rb.json(&body), Some(body.clone())).await
         else {
             return Err(ModuleError::Network("请求没有发出去".to_string()));
         };

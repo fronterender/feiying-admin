@@ -30,7 +30,8 @@ impl AppState {
     }
 
     pub fn touch_ping(&self) {
-        self.last_ping.store(chrono::Utc::now().timestamp(), Ordering::SeqCst);
+        self.last_ping
+            .store(chrono::Utc::now().timestamp(), Ordering::SeqCst);
     }
 
     /// 距上次心跳超过阈值（秒）则认为前端已关闭。

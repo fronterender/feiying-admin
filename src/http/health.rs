@@ -1,7 +1,7 @@
 //! 心跳与进程生命周期：心跳只做存活标记（默认不据此退出），
 //! 退出走显式的 `/api/shutdown`（程序内关闭按钮触发）。
-use axum::Json;
 use axum::extract::State;
+use axum::Json;
 use serde_json::json;
 
 use crate::error::ApiResponse;
@@ -54,7 +54,10 @@ pub async fn paths() -> Json<ApiResponse<serde_json::Value>> {
         .filter(|p| p.exists())
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|s| s.trim().to_string());
-    let source = if std::env::var("PLATFORM_DATA").map(|s| !s.trim().is_empty()).unwrap_or(false) {
+    let source = if std::env::var("PLATFORM_DATA")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
         "环境变量 PLATFORM_DATA"
     } else if pointer.is_some() {
         "exe 同级 data-path.txt"

@@ -41,6 +41,8 @@ function openTools(tab) {
         <button class="log-tab" id="tool-tab-proxy" onclick="toolsTab('proxy')">MCP 转发</button>
         <button class="log-tab" id="tool-tab-drive" onclick="toolsTab('drive')">本地文件同步云盘</button>
         <button class="log-tab" id="tool-tab-test" onclick="toolsTab('test')">测试 MCP</button>
+        <button class="log-tab" id="tool-tab-region" onclick="toolsTab('region')">区域判定</button>
+        <button class="log-tab" id="tool-tab-liman" onclick="toolsTab('liman')">工单查询</button>
       </div>
 
       <div id="tool-panel-mcp">
@@ -134,16 +136,23 @@ function openTools(tab) {
               <div class="hana-tbl-head" id="hana-tbl-head">选择表后查看字段，点击「同步多维表格」读取最新数据</div>
               <div class="hana-query-actions">
                 <div class="hana-query-controls">
-                <label for="hana-row-limit">查询条数</label>
-                <input id="hana-row-limit" type="number" min="1" step="1" value="20000" list="hana-row-presets" aria-label="查询条数">
-                <datalist id="hana-row-presets"><option value="20"><option value="50"><option value="100"><option value="200"><option value="500"><option value="1000"><option value="5000"><option value="10000"><option value="20000"></datalist>
                 <button type="button" class="btn btn-light" id="hana-field-map" disabled onclick="hanaFieldMapping()">字段映射</button>
                 </div>
-                <span>同步时按查询条数读取最新数据 · 显示全部字段</span>
+                <span>查询数量请在「同步多维表格」弹窗中设置 · 显示全部字段</span>
                 <span class="hana-filter-summary" id="hana-filter-summary" role="status"></span>
               </div>
               <div id="hana-result" class="hana-result"></div>
             </div>
+          </div>
+          <div class="hana-sql hana-sql-preview">
+            <div class="hana-sql-h"><strong>查询语句（仅预览）</strong><span>查询结果只用于查看，不参与同步多维表格</span></div>
+            <textarea id="hana-sql-text" rows="4" placeholder="例如：SELECT TOP 100 * FROM &quot;SCHEMA&quot;.&quot;TABLE&quot;" onkeydown="if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();hanaRunSql();}"></textarea>
+            <div class="hana-sql-actions">
+              <label>预览条数 <input id="hana-sql-limit" type="number" min="1" step="1" value="200" /></label>
+              <span class="hana-sql-note">支持 SELECT / WITH 只读查询；同步仍按弹窗中的字段过滤、日期条件和查询条数执行。</span>
+              <button type="button" class="btn btn-light" id="hana-sql-btn" onclick="hanaRunSql()">执行查询</button>
+            </div>
+            <div id="hana-sql-result" class="hana-result hana-sql-result" aria-live="polite"></div>
           </div>
         </div>
       </div>
@@ -237,10 +246,64 @@ function openTools(tab) {
           <div id="tm-list"><div class="log-empty">正在读取…</div></div>
         </div>
       </div>
+
+      <div id="tool-panel-region" style="display:none">
+        <div class="log-card tools-card">
+          <div class="region-api">
+            <div class="region-api-row">
+              <span class="region-api-label">接口地址</span>
+              <code id="region-url" class="region-url"></code>
+              <button class="btn btn-light" onclick="toolsRegionCopyUrl()">复制</button>
+            </div>
+            <div class="region-api-tip">POST 请求，JSON 入参；点在区域内返回 <b>1</b>，区域外返回 <b>0</b>。</div>
+          </div>
+          <div class="tools-form tools-grid">
+            <label class="tool-field span3">
+              <span>区域顶点坐标（每行一个，格式 x,y 或 x y，至少 3 个）</span>
+              <textarea id="region-vertices" class="region-ta" rows="5" placeholder="0,0&#10;10,0&#10;10,10&#10;0,10"></textarea>
+            </label>
+            <label class="tool-field"><span>待判定点 X</span><input id="region-px" placeholder="如 5" /></label>
+            <label class="tool-field"><span>待判定点 Y</span><input id="region-py" placeholder="如 5" /></label>
+            <div class="tools-acts">
+              <button class="btn btn-primary" onclick="toolsRegionCheck()" id="region-check-btn">判定</button>
+              <button class="btn btn-light" onclick="toolsRegionSample()">填入示例</button>
+            </div>
+            <div id="region-result" class="miao-test"></div>
+          </div>
+          <div class="region-sample">
+            <span class="region-sample-h">请求示例</span>
+            <pre id="region-sample-body" class="region-pre"></pre>
+          </div>
+        </div>
+      </div>
+
+      <div id="tool-panel-liman" style="display:none">
+        <div class="log-card tools-card">
+          <div class="region-api">
+            <div class="region-api-row">
+              <span class="region-api-label">接口地址</span>
+              <code id="liman-url" class="region-url"></code>
+              <button class="btn btn-light" onclick="toolsLimanCopyUrl()">复制</button>
+            </div>
+            <div class="region-api-tip">POST 请求，JSON 入参。<b>order_no</b> 为订单号（业务单号）；<b>use_saved=true</b> 时使用本机已保存的理文账号密码自动登录（本机与外部机器均可调用），也可改传 <b>url / account / password</b>（可选 org_code）。登录后在当前任务列表页按业务单号查询，<b>只取第一条结果</b>，不操作其他页面。默认只返回工单信息（查到给全部字段，查不到提示「工单不存在」），传 <b>full=true</b> 才附执行过程与截图。查询走后台无头浏览器，单次约需数十秒。</div>
+          </div>
+          <div class="tools-form tools-grid">
+            <label class="tool-field span2"><span>订单号（业务单号）</span><input id="liman-order-no" value="MPGD20260500006" placeholder="如 MPGD20260500006" /></label>
+            <div class="tools-acts">
+              <button class="btn btn-primary" onclick="toolsLimanQuery()" id="liman-query-btn">调用查询</button>
+            </div>
+            <div id="liman-result" class="miao-test"></div>
+          </div>
+          <div class="region-sample">
+            <span class="region-sample-h">请求示例</span>
+            <pre id="liman-sample-body" class="region-pre"></pre>
+          </div>
+        </div>
+      </div>
     </div>`;
   hanaResetBrowse(); // A re-opened tools page must not retain an invisible demo/table state.
   if (typeof driveSyncRender==='function')driveSyncRender();
-  toolsTab(["miaoda","hana","proxy","test","drive"].includes(tab) ? tab : "mcp", true);
+  toolsTab(["miaoda","hana","proxy","test","drive","region","liman"].includes(tab) ? tab : "mcp", true);
   toolsHdrReset();
   toolsConnSync();
   hanaConnSync();
@@ -249,8 +312,8 @@ function openTools(tab) {
 }
 
 function toolsTab(which, silent) {
-  const panels = { mcp: "tool-panel-mcp", miaoda: "tool-panel-miaoda", hana: "tool-panel-hana", proxy: "tool-panel-proxy", test: "tool-panel-test", drive: "tool-panel-drive" };
-  const tabs = { mcp: "tool-tab-mcp", miaoda: "tool-tab-miaoda", hana: "tool-tab-hana", proxy: "tool-tab-proxy", test: "tool-tab-test", drive: "tool-tab-drive" };
+  const panels = { mcp: "tool-panel-mcp", miaoda: "tool-panel-miaoda", hana: "tool-panel-hana", proxy: "tool-panel-proxy", test: "tool-panel-test", drive: "tool-panel-drive", region: "tool-panel-region", liman: "tool-panel-liman" };
+  const tabs = { mcp: "tool-tab-mcp", miaoda: "tool-tab-miaoda", hana: "tool-tab-hana", proxy: "tool-tab-proxy", test: "tool-tab-test", drive: "tool-tab-drive", region: "tool-tab-region", liman: "tool-tab-liman" };
   for (const k of Object.keys(panels)) {
     const p = document.getElementById(panels[k]);
     const b = document.getElementById(tabs[k]);
@@ -258,6 +321,8 @@ function toolsTab(which, silent) {
     if (b) b.classList.toggle("active", k === which);
   }
   if (!silent && typeof navSetPath === "function") navSetPath("tools", { tab: which });
+  if (which === "region") toolsRegionActivate();
+  if (which === "liman") toolsLimanActivate();
 }
 
 /* ---------------- MCP 连接测试 ---------------- */
@@ -823,7 +888,10 @@ let HANA_SCHEMA = "";
 let HANA_TABLE = "";
 let HANA_COLUMNS = [], HANA_LAST_DATA = null, HANA_RESULT_TABLE = '';
 let HANA_BROWSE_SEQ = 0, HANA_QUERY_BUSY = false;
+let HANA_SQL_BUSY = false, HANA_SQL_SEQ = 0, HANA_SQL_DATA = null;
 let HANA_DEMO = false;
+let HANA_QUERY_LIMIT = 20000;
+try { const saved=Number(localStorage.getItem('hana-query-limit-v1'));if(Number.isSafeInteger(saved)&&saved>0)HANA_QUERY_LIMIT=saved; } catch {}
 const HANA_ZBSEGAI_ALIASES = Object.freeze(Object.assign({
   AWKEY:'参考键值', AWTYP:'参考过程', BELNR:'会计凭证编号', BUKRS:'公司代码', BUZEI:'会计凭证行项目编号',
   GJAHR:'会计年度', HKONT:'总账科目', HWAER:'本位币', LIFNR:'供应商账户号', MANDT:'客户端', MONAT:'会计期间', NAME1:'供应商名称',
@@ -844,10 +912,27 @@ function hanaIndexKey(table=HANA_TABLE) {
 function hanaIndexColumn(table=HANA_TABLE) {
   try {const raw=localStorage.getItem(hanaIndexKey(table));const v=raw?JSON.parse(raw):'';return typeof v==='string'?v.toUpperCase():'';}catch {return '';}
 }
-function hanaQueryLimit() {
-  const raw=hanaField('hana-row-limit').trim();const n=Number(raw);
-  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n<1) throw new Error('查询条数必须是正整数');
+function hanaQueryLimit(value=HANA_QUERY_LIMIT) {
+  const raw=String(value).trim();const n=Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n) || n<1) throw new Error('查询数量必须是正整数');
   return n;
+}
+// Read a small, read-only sample so any mapped field can be recognized by its content.
+async function hanaDetectDateFieldFormat(field){
+  const name=String(field||'').trim();if(!name)throw Error('请选择要识别的字段');
+  const currentIndex=HANA_LAST_DATA?.columns?.findIndex(c=>String(c).toUpperCase()===name.toUpperCase());
+  if(HANA_RESULT_TABLE===HANA_TABLE&&currentIndex>=0){
+    const values=(HANA_LAST_DATA.rows||[]).map(row=>row[currentIndex]).filter(v=>v!=null&&String(v).trim()!=='').slice(0,50);
+    if(values.length)return hanaBaseDetectDateFormat(values);
+  }
+  if(!HANA_SCHEMA||!HANA_TABLE)throw Error('请先选择模式和表');
+  const c=HANA_DEMO?{}:hanaCheckForm();if(!c)throw Error('请先连接 SAP HANA');
+  const ident=hanaSqlIdent(name),sql=`SELECT TOP 50 ${ident} FROM ${hanaSqlIdent(HANA_SCHEMA)}.${hanaSqlIdent(HANA_TABLE)} WHERE ${ident} IS NOT NULL`;
+  const res=HANA_DEMO?{success:true,data:{ok:true,...hanaDemoQuery(50)}}:await apiSend('POST','/api/tools/hana/query',{...c,sql,limit:50});
+  if(!res?.success||!res.data?.ok)throw Error(res?.data?.error||res?.message||'字段内容读取失败');
+  const data=res.data,index=(data.columns||[]).findIndex(c=>String(c).toUpperCase()===name.toUpperCase());
+  if(index<0)throw Error('未读取到该字段的内容');
+  return hanaBaseDetectDateFormat((data.rows||[]).map(row=>row[index]));
 }
 function hanaUpdateActions() {
   if(typeof hanaBaseUpdateAction==='function')hanaBaseUpdateAction();
@@ -866,7 +951,7 @@ function hanaColumnsHtml() {
 }
 function hanaPaintTableResult() {
   hanaPaintFilterSummary();
-  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">测试数据 · 仅在当前页面内存中，不连接真实SAP。同步到多维表格时会直接追加测试数据</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">点击「同步多维表格」时自动按查询条数读取当前表最新数据。</div>'));
+  hanaShowResult((HANA_DEMO?'<div class="hana-demo-note">测试数据 · 仅在当前页面内存中，不连接真实SAP。同步到多维表格时会直接追加测试数据</div>':'')+hanaColumnsHtml()+(HANA_LAST_DATA?hanaGridHtml(HANA_LAST_DATA,HANA_RESULT_TABLE):'<div class="log-empty">点击「同步多维表格」并在弹窗中设置查询数量，自动读取当前表最新数据。</div>'));
 }
 function hanaFieldMapping() {
   if (!HANA_TABLE) return toast('请先选择表');
@@ -1056,8 +1141,7 @@ function hanaResetBrowse() {
   if (head) head.innerText = "点左侧的表查看字段和数据";
   const res = document.getElementById("hana-result");
   if (res) res.innerHTML = "";
-  const sql = document.getElementById("hana-sql-text");
-  if (sql) sql.value = "";
+  hanaResetSqlPreview();
   hanaUpdateActions();
 }
 
@@ -1303,6 +1387,21 @@ function hanaShowResult(html) {
   if (out) out.innerHTML = html;
 }
 
+function hanaSqlShowResult(html) {
+  const out = document.getElementById("hana-sql-result");
+  if (out) out.innerHTML = html;
+}
+
+function hanaResetSqlPreview(clearText=true) {
+  ++HANA_SQL_SEQ;
+  HANA_SQL_BUSY=false;
+  HANA_SQL_DATA=null;
+  if(clearText){const text=document.getElementById('hana-sql-text');if(text)text.value='';}
+  const button=document.getElementById('hana-sql-btn');
+  if(button){button.disabled=false;button.textContent='执行查询';}
+  hanaSqlShowResult('');
+}
+
 async function hanaOpenTable(i) {
   const t=HANA_TABLE_VIEW[i];if(!t)return;
   if(!HANA_SCHEMA)return toast('请先选择模式');
@@ -1322,18 +1421,18 @@ async function hanaOpenTable(i) {
     HANA_COLUMNS=res.data.columns||[];hanaPaintTableResult();hanaUpdateActions();
   } catch(e){if(seq===HANA_BROWSE_SEQ)hanaShowResult(`<div class="hana-err">${escapeHtml(e.message)}</div>`);}
 }
-async function hanaQueryTable() {
+async function hanaQueryTable(options={}) {
   if(HANA_QUERY_BUSY)return;
   if(!HANA_SCHEMA||!HANA_TABLE)return toast('请先选择模式和表');
-  let limit;try{limit=hanaQueryLimit()}catch(e){return toast(e.message)}
+  let limit;try{limit=options.queryLimit===undefined?hanaQueryLimit():hanaQueryLimit(options.queryLimit)}catch(e){return toast(e.message)}
   const c=HANA_DEMO?{}:hanaCheckForm();if(!c)return;
   const schema=HANA_SCHEMA,table=HANA_TABLE,seq=++HANA_BROWSE_SEQ;
   const demo=HANA_DEMO;
   const head=document.getElementById('hana-tbl-head');if(head)head.textContent=schema+'.'+table+(demo?'（模拟）':'');
-  const sql=`SELECT TOP ${limit} * FROM ${hanaSqlIdent(schema)}.${hanaSqlIdent(table)}`;
+  const where=options.dateFilter&&typeof hanaBaseDateFilterWhere==='function'?hanaBaseDateFilterWhere(options.dateFilter,HANA_COLUMNS):'';
+  const sql=`SELECT TOP ${limit} * FROM ${hanaSqlIdent(schema)}.${hanaSqlIdent(table)}${where?' WHERE '+where:''}`;
   HANA_QUERY_BUSY=true;HANA_LAST_DATA=null;hanaUpdateActions();
   const button=document.getElementById('hana-table-query');if(button)button.textContent='查询中…';
-  const text=document.getElementById('hana-sql-text');if(text)text.value=sql;
   hanaShowResult(hanaColumnsHtml()+'<div class="log-empty">正在查询所选表…</div>');
   try {
     const res=demo?{success:true,data:{ok:true,...hanaDemoQuery(limit)}}:await apiSend('POST','/api/tools/hana/query',{...c,sql,limit});
@@ -1345,41 +1444,198 @@ async function hanaQueryTable() {
 }
 
 async function hanaRunSql() {
-  if(HANA_QUERY_BUSY)return;
+  if(HANA_SQL_BUSY)return;
   if(HANA_DEMO)return toast('模拟预览仅支持上方表查询，请退出模拟模式再执行手工 SQL');
   const sql = hanaField("hana-sql-text").trim();
   if (!sql) return toast("请输入 SQL 查询语句");
   const c = hanaCheckForm();
   if (!c) return;
-  let limit;try{limit=hanaQueryLimit()}catch(e){return toast(e.message)}
-  const seq=++HANA_BROWSE_SEQ;
-  HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=true;hanaUpdateActions();
+  let limit;try{limit=hanaQueryLimit(hanaField('hana-sql-limit'))}catch(e){return toast(e.message)}
+  const seq=++HANA_SQL_SEQ;
+  HANA_SQL_BUSY=true;
+  HANA_SQL_DATA=null;
   const btn = document.getElementById("hana-sql-btn");
-  const head = document.getElementById("hana-tbl-head");
-  if (btn) { btn.disabled = true; btn.innerText = "执行中…"; }
-  if (head) head.innerText = "SQL 查询结果";
-  hanaShowResult(`<div class="log-empty">正在执行…</div>`);
+  if (btn) { btn.disabled = true; btn.textContent = "执行中…"; }
+  hanaSqlShowResult(`<div class="log-empty">正在执行查询，结果仅供预览…</div>`);
   let res;
   try {
     res = await apiSend("POST", "/api/tools/hana/query", Object.assign({}, c, { sql, limit }));
   } catch (e) {
     res = { success: false, error: String((e && e.message) || e) };
   } finally {
-    if(seq===HANA_BROWSE_SEQ){HANA_QUERY_BUSY=false;hanaUpdateActions();}
-    if (btn) { btn.disabled = false; btn.innerText = "执行"; }
+    if(seq===HANA_SQL_SEQ){
+      HANA_SQL_BUSY=false;
+      if (btn) { btn.disabled = false; btn.textContent = "执行查询"; }
+    }
   }
-  if(seq!==HANA_BROWSE_SEQ)return;
+  if(seq!==HANA_SQL_SEQ)return;
   if (!res || res.success === false) {
-    hanaShowResult(`<div class="hana-err">执行失败：${escapeHtml((res && (res.error || res.message)) || "本地服务未响应")}</div>`);
+    hanaSqlShowResult(`<div class="hana-err">执行失败：${escapeHtml((res && (res.error || res.message)) || "本地服务未响应")}</div>`);
     return;
   }
   const d = res.data || {};
   if (!d.ok) {
-    hanaShowResult(`<div class="hana-err">执行失败：${escapeHtml(d.error || "未知错误")}</div>`);
+    hanaSqlShowResult(`<div class="hana-err">执行失败：${escapeHtml(d.error || "未知错误")}</div>`);
     return;
   }
-  HANA_LAST_DATA=d;
-  const simple = sql.trim().replace(/;\s*$/,'').match(/^SELECT\s+(?:TOP\s+\d+\s+)?\*\s+FROM\s+"((?:[^"]|"")+)"\."((?:[^"]|"")+)"\s*$/i);
-  HANA_RESULT_TABLE=simple&&simple[1].replace(/""/g,'"')===HANA_SCHEMA?simple[2].replace(/""/g,'"'):'';
-  hanaShowResult(hanaGridHtml(d,HANA_RESULT_TABLE));
+  // 手工 SQL 使用独立状态和结果区，绝不覆盖同步读取的 HANA_LAST_DATA。
+  HANA_SQL_DATA=d;
+  hanaSqlShowResult(hanaGridHtml(d,''));
+}
+
+/* ---------------- 区域判定（多边形内 / 外） ---------------- */
+
+function toolsRegionApiUrl() {
+  const base = (typeof API_BASE === "string" && API_BASE) ? API_BASE : location.origin;
+  return base.replace(/\/$/, "") + "/api/tools/region/contains";
+}
+
+async function toolsCopyText(text) {
+  const val = String(text || "");
+  if (!val) { toast("没有可复制的内容"); return; }
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+      ok = true;
+    }
+  } catch (e) { ok = false; }
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      ok = true;
+    } catch (e) { ok = false; }
+  }
+  toast(ok ? "已复制" : "复制失败，请手动复制");
+}
+
+function toolsRegionActivate() {
+  const url = document.getElementById("region-url");
+  if (url) url.innerText = toolsRegionApiUrl();
+  const pre = document.getElementById("region-sample-body");
+  if (pre) pre.innerText = JSON.stringify(
+    { vertices: [[0, 0], [10, 0], [10, 10], [0, 10]], point: [5, 5] },
+    null, 2
+  );
+}
+
+function toolsRegionCopyUrl() { toolsCopyText(toolsRegionApiUrl()); }
+
+function toolsRegionSample() {
+  document.getElementById("region-vertices").value = "0,0\n10,0\n10,10\n0,10";
+  document.getElementById("region-px").value = "5";
+  document.getElementById("region-py").value = "5";
+}
+
+function toolsRegionParseVertices() {
+  const ta = document.getElementById("region-vertices");
+  const lines = (ta.value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const verts = [];
+  for (const line of lines) {
+    const parts = line.split(/[,，\s]+/).filter(Boolean);
+    if (parts.length !== 2) return { error: `「${line}」格式应为 x,y 或 x y` };
+    const x = Number(parts[0]);
+    const y = Number(parts[1]);
+    if (!isFinite(x) || !isFinite(y)) return { error: `「${line}」坐标不是有效数字` };
+    verts.push([x, y]);
+  }
+  if (verts.length < 3) return { error: "区域至少需要 3 个顶点" };
+  return { vertices: verts };
+}
+
+async function toolsRegionCheck() {
+  const out = document.getElementById("region-result");
+  const btn = document.getElementById("region-check-btn");
+  const pv = toolsRegionParseVertices();
+  if (pv.error) { out.innerHTML = `<div class="hana-err">${escapeHtml(pv.error)}</div>`; return; }
+  const px = Number((document.getElementById("region-px").value || "").trim());
+  const py = Number((document.getElementById("region-py").value || "").trim());
+  if (!isFinite(px) || !isFinite(py)) {
+    out.innerHTML = `<div class="hana-err">请填写有效的待判定点 X、Y 坐标</div>`;
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.innerText = "判定中…"; }
+  try {
+    const res = await apiPost("/api/tools/region/contains", { vertices: pv.vertices, point: [px, py] });
+    if (!res || res.success === false) {
+      out.innerHTML = `<div class="hana-err">${escapeHtml((res && res.message) || "本地服务未响应")}</div>`;
+      return;
+    }
+    const d = res.data || {};
+    const inside = d.inside === true || d.result === 1;
+    const result = d.result !== undefined ? d.result : (inside ? 1 : 0);
+    const cls = inside ? "region-ok" : "region-no";
+    out.innerHTML = `<div class="region-result ${cls}">
+      <span class="region-result-num">${result}</span>
+      <span class="region-result-text">${inside ? "在区域内" : "不在区域内"}</span>
+      <span class="region-result-meta">点 (${px}, ${py}) · ${d.vertices ?? pv.vertices.length} 个顶点</span>
+    </div>`;
+  } catch (e) {
+    out.innerHTML = `<div class="hana-err">${escapeHtml(e.message || "请求失败")}</div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "判定"; }
+  }
+}
+
+/* ---------------- 理文工单查询（接口调用） ---------------- */
+
+function toolsLimanApiUrl() {
+  const base = (typeof API_BASE === "string" && API_BASE) ? API_BASE : location.origin;
+  return base.replace(/\/$/, "") + "/api/modules/liman/workorder";
+}
+
+function toolsLimanActivate() {
+  const url = document.getElementById("liman-url");
+  if (url) url.innerText = toolsLimanApiUrl();
+  const pre = document.getElementById("liman-sample-body");
+  if (pre) pre.innerText = JSON.stringify(
+    { order_no: "MPGD20260500006", use_saved: true },
+    null, 2
+  );
+}
+
+function toolsLimanCopyUrl() { toolsCopyText(toolsLimanApiUrl()); }
+
+async function toolsLimanQuery() {
+  const out = document.getElementById("liman-result");
+  const btn = document.getElementById("liman-query-btn");
+  const orderNo = ((document.getElementById("liman-order-no") || {}).value || "").trim();
+  if (!orderNo) { out.innerHTML = `<div class="hana-err">请填写订单号（业务单号）</div>`; return; }
+  if (btn) { btn.disabled = true; btn.innerText = "查询中…"; }
+  out.innerHTML = `<div class="mcp-hint">正在登录理文并查询（无头浏览器，约需数十秒）…</div>`;
+  try {
+    const res = await apiPost("/api/modules/liman/workorder", { order_no: orderNo, use_saved: true });
+    if (!res || res.success === false) {
+      out.innerHTML = `<div class="hana-err">${escapeHtml((res && res.message) || "本地服务未响应")}</div>`;
+      return;
+    }
+    const d = res.data || {};
+    if (d.ok === false) {
+      out.innerHTML = `<div class="hana-err">${escapeHtml(d.message || "查询失败")}</div>
+        <div class="region-sample"><span class="region-sample-h">返回详情</span><pre class="region-pre">${escapeHtml(JSON.stringify(d, null, 2))}</pre></div>`;
+      return;
+    }
+    const ticket = d.ticket && typeof d.ticket === "object" ? d.ticket : null;
+    let html = `<div class="region-result ${d.found ? "region-ok" : "region-no"}">
+      <span class="region-result-text">${escapeHtml(d.message || (d.found ? "查询成功" : "工单不存在"))}</span>
+      ${d.elapsedMs ? `<span class="region-result-meta">耗时 ${Math.round(d.elapsedMs / 1000)} 秒</span>` : ""}
+    </div>`;
+    if (ticket) {
+      html += `<div class="region-sample"><span class="region-sample-h">第一条工单字段</span><pre class="region-pre">${escapeHtml(JSON.stringify(ticket, null, 2))}</pre></div>`;
+    }
+    html += `<div class="region-sample"><span class="region-sample-h">完整返回</span><pre class="region-pre">${escapeHtml(JSON.stringify(d, null, 2))}</pre></div>`;
+    out.innerHTML = html;
+  } catch (e) {
+    out.innerHTML = `<div class="hana-err">${escapeHtml(e.message || "请求失败")}</div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "调用查询"; }
+  }
 }

@@ -86,7 +86,11 @@ fn load() -> Vec<TestMcp> {
                 token: it["token"].as_str().unwrap_or("").to_string(),
                 tools: it["tools"]
                     .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
                     .unwrap_or_default(),
                 created_at: it["createdAt"].as_i64().unwrap_or(0),
                 expires_at: it["expiresAt"].as_i64().unwrap_or(0),
@@ -209,7 +213,11 @@ pub async fn create(Json(req): Json<CreateReq>) -> Json<ApiResponse<Value>> {
     } else {
         req.name.trim().to_string()
     };
-    let mut tools: Vec<String> = req.tools.into_iter().filter(|t| matches!(t.as_str(), "echo" | "add" | "now")).collect();
+    let mut tools: Vec<String> = req
+        .tools
+        .into_iter()
+        .filter(|t| matches!(t.as_str(), "echo" | "add" | "now"))
+        .collect();
     if tools.is_empty() {
         tools.push("echo".to_string());
     }
@@ -221,7 +229,11 @@ pub async fn create(Json(req): Json<CreateReq>) -> Json<ApiResponse<Value>> {
         token: rand_hex(16),
         tools,
         created_at: now_ms,
-        expires_at: if hours == 0 { 0 } else { now_ms + hours * 3600_000 },
+        expires_at: if hours == 0 {
+            0
+        } else {
+            now_ms + hours * 3600_000
+        },
         calls: 0,
         last_at: 0,
     };
@@ -267,7 +279,9 @@ pub async fn list() -> Json<ApiResponse<Value>> {
         v["expired"] = json!(expired);
         out.push(v);
     }
-    ApiResponse::ok(json!({ "items": out, "lan": lan_ip(), "port": port(), "enabled": enabled(), "dir": path().display().to_string() }))
+    ApiResponse::ok(
+        json!({ "items": out, "lan": lan_ip(), "port": port(), "enabled": enabled(), "dir": path().display().to_string() }),
+    )
 }
 
 #[derive(Deserialize)]
@@ -279,7 +293,10 @@ pub struct EnableReq {
 /// 工具页的「开启测试 MCP」开关：关掉后外部调用一律 403，实例数据保留。
 pub async fn enable(Json(req): Json<EnableReq>) -> Json<ApiResponse<Value>> {
     set_enabled(req.enabled);
-    println!("[test-mcp] 总开关：{}", if req.enabled { "开启" } else { "关闭" });
+    println!(
+        "[test-mcp] 总开关：{}",
+        if req.enabled { "开启" } else { "关闭" }
+    );
     ApiResponse::ok(json!({ "enabled": enabled() }))
 }
 
@@ -300,7 +317,11 @@ pub async fn remove(Path(id): Path<String>) -> Json<ApiResponse<Value>> {
 /// 拼一段能直接跑、能拿到结果的 bash：三段 curl 依次 initialize / tools/list / tools/call。
 fn build_script(it: &TestMcp) -> String {
     let url = format!("http://{}:{}/api/mcp/test/{}", lan_ip(), port(), it.id);
-    let first_tool = it.tools.first().cloned().unwrap_or_else(|| "echo".to_string());
+    let first_tool = it
+        .tools
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "echo".to_string());
     let example_args = if first_tool == "add" {
         r#"{"a":3,"b":5}"#.to_string()
     } else if first_tool == "now" {
@@ -356,7 +377,8 @@ pub struct RpcQuery {
 }
 
 fn unauthorized(msg: &str) -> Response {
-    let body = json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32000, "message": msg } });
+    let body =
+        json!({ "jsonrpc": "2.0", "id": Value::Null, "error": { "code": -32000, "message": msg } });
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
         .header("content-type", "application/json")
@@ -426,7 +448,12 @@ pub async fn rpc(
             let args = &body["params"]["arguments"];
             let enabled = it.tools.iter().any(|t| t == tname);
             if !enabled {
-                return Json(json!(rpc_error(rid, -32602, format!("这个实例没有启用工具 {tname}")))).into_response();
+                return Json(json!(rpc_error(
+                    rid,
+                    -32602,
+                    format!("这个实例没有启用工具 {tname}")
+                )))
+                .into_response();
             }
             match tname {
                 "echo" => {
@@ -437,14 +464,32 @@ pub async fn rpc(
                     let a = args["a"].as_f64().unwrap_or(0.0);
                     let b = args["b"].as_f64().unwrap_or(0.0);
                     let s = a + b;
-                    let out = if s.fract() == 0.0 { format!("{}", s as i64) } else { format!("{s}") };
+                    let out = if s.fract() == 0.0 {
+                        format!("{}", s as i64)
+                    } else {
+                        format!("{s}")
+                    };
                     text_result(format!("{a} + {b} = {out}"))
                 }
-                "now" => text_result(chrono::Local::now().format("%Y-%m-%d %H:%M:%S +08:00").to_string()),
-                _ => return Json(json!(rpc_error(rid, -32601, "未实现的工具".to_string()))).into_response(),
+                "now" => text_result(
+                    chrono::Local::now()
+                        .format("%Y-%m-%d %H:%M:%S +08:00")
+                        .to_string(),
+                ),
+                _ => {
+                    return Json(json!(rpc_error(rid, -32601, "未实现的工具".to_string())))
+                        .into_response()
+                }
             }
         }
-        _ => return Json(json!(rpc_error(rid, -32601, format!("未实现的方法 {method}")))).into_response(),
+        _ => {
+            return Json(json!(rpc_error(
+                rid,
+                -32601,
+                format!("未实现的方法 {method}")
+            )))
+            .into_response()
+        }
     };
     let mut ok = json!({ "jsonrpc": "2.0", "id": rid, "result": result });
     if method == "tools/call" {

@@ -1,8 +1,7 @@
 /* =========================================================
    凭证管理：本地保存 名称 / App ID / App Secret
-   - 每条凭证有内部 id，复制到剪贴板时带上 id 与「来源页 id」
-   - 只有「别的页面」复制的凭证，才会提示一键添加；
-     当前页面自己复制的（来源页 id 相同）不会提示
+   - 复制凭证使用可移植格式，任意浏览器、任意页面均可检测并导入；
+     不限制来源页面，也不因本机已有相同 ID 而拦截。
    ========================================================= */
 
 const CRED_STORE_KEY = "platform.credentials.v1";
@@ -10,9 +9,8 @@ const CRED_PAGE_KEY = "platform.credentials.page";
 const CRED_KEY_STORE = "platform.credentials.key";
 const CRED_MARK = "__platform_credential";
 
-// ----- 剪贴板加密（AES-GCM，密钥只在本机浏览器里） -----
-// 复制出去的 payload 只有密文，名称/AppID/AppSecret 都不以明文出现；
-// 对方页面用同一把本机密钥解密，离开本机浏览器则解不开。
+// ----- 旧版剪贴板加密载荷兼容 -----
+// 新复制内容使用可移植格式；这里仅用于读取旧版本生成的加密载荷。
 
 function credB64(buf) {
   const arr = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -141,15 +139,19 @@ async function credMigrateLocal() {
   } catch (e) { legacy = []; }
   if (!legacy.length) return;
   if (!CRED_ITEMS.length) {
+    let allOk = true;
     for (const x of legacy) {
-      if (!x || !x.appId) continue;
+      if (!x || !x.appId) { allOk = false; continue; }
       try {
-        await apiPost("/api/credentials", {
+        const r = await apiPost("/api/credentials", {
           name: x.name || "", appId: x.appId, appSecret: x.appSecret || "",
         });
-      } catch (e) { /* 单条失败不影响其他 */ }
+        if (!r || !r.success) allOk = false;
+      } catch (e) { allOk = false; }
     }
     await credSync();
+    // 接口查询或保存失败时保留旧数据，网络恢复后还能继续迁移。
+    if (!allOk) return;
   }
   localStorage.removeItem(CRED_STORE_KEY);
 }
@@ -185,6 +187,46 @@ async function credFillSecret(id) {
   toast("密钥已加密保存，点「连接」建立长连接");
 }
 
+/** 修改显示名称；App ID、密钥和凭证 ID 保持不变，现有多维表格绑定不受影响。 */
+function credRename(id) {
+  const c = credAll().find((x) => x.id === id);
+  if (!c) return;
+  openModal("编辑凭证名称", `
+    <div class="cred-field">
+      <label>凭证名称</label>
+      <input id="cred-rename-input" maxlength="40" value="${escapeHtml(c.name || "")}"
+        placeholder="请输入凭证名称" onkeydown="if(event.key==='Enter')credRenameSave('${c.id}')" />
+      <div class="cred-muted" style="margin-top:8px;">App ID：${escapeHtml(c.appId)}</div>
+    </div>
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:18px;">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="credRenameSave('${c.id}')">保存</button>
+    </div>`);
+  setTimeout(() => {
+    const input = document.getElementById("cred-rename-input");
+    if (input) { input.focus(); input.select(); }
+  }, 0);
+}
+
+async function credRenameSave(id) {
+  const input = document.getElementById("cred-rename-input");
+  const name = input ? input.value.trim() : "";
+  if (!name) return toast("凭证名称不能为空");
+  let r = null;
+  try {
+    r = await apiSend("PUT", `/api/credentials/${encodeURIComponent(id)}/name`, { name });
+  } catch (e) {
+    return toast("保存失败：" + String((e && e.message) || e));
+  }
+  if (!r || !r.success) return toast((r && r.message) || "保存凭证名称失败");
+  await credSync();
+  closeModal();
+  credRenderList();
+  credNotifyChanged();
+  credWsRefresh(true);
+  toast("凭证名称已更新");
+}
+
 function credNewId() {
   return "cred-" + (crypto && crypto.randomUUID
     ? crypto.randomUUID().replace(/-/g, "").slice(0, 12)
@@ -216,20 +258,10 @@ async function openCredentials() {
   document.getElementById("content").innerHTML = `
     <div class="cred-page">
       <div class="cred-oauth-help" role="note"><strong>用户授权与自动续期</strong><span>应用管理员需在开发者后台的「权限管理 → API权限」开通 offline_access（持续访问已授权的数据）并发布生效。授权页提示20027表示所选应用尚未开通所请求的权限，刷新不能修复；若安全设置中有刷新 user_access_token 开关，也需开启后发布。已有后台授权会自动复用，不需重复授权。</span></div>
-      <div class="cred-detect" id="cred-detect" style="display:none">
-        <span class="cd-icon">🔔</span>
-        <span class="cd-text">
-          检测到您有凭证可以添加：<b id="cred-detect-name"></b>
-          <span class="cd-id" id="cred-detect-id"></span>
-        </span>
-        <button class="btn btn-primary cd-add" onclick="credApplyDetected()">一键添加</button>
-        <button class="tool-btn" onclick="credHideDetect()">忽略</button>
-      </div>
-
       <div class="cred-card">
         <div class="cred-card-head">
           <span class="cc-title">＋ 新增凭证</span>
-          <span class="cc-sub">凭证加密保存在本机 data 目录，密钥只在后端内存里解密使用</span>
+          <span class="cc-sub">名称手动填写；凭证加密保存在本机 data 目录，密钥只在后端内存里解密使用</span>
         </div>
         <div class="cred-form">
           <div class="cred-field">
@@ -244,7 +276,7 @@ async function openCredentials() {
             <label>App Secret</label>
             <input id="cred-secret" type="password" placeholder="应用密钥" />
           </div>
-          <button class="btn btn-primary cred-add-btn" onclick="credAdd()">添加</button>
+          <button class="btn btn-primary cred-add-btn" id="cred-add-btn" onclick="credAdd()">添加</button>
         </div>
       </div>
 
@@ -285,7 +317,15 @@ async function openCredentials() {
         <div class="cred-card-head">
           <span class="cc-title">已保存凭证 <span class="cc-count" id="cred-count"></span>
             <span class="cc-ws-total" id="cred-ws-total"></span></span>
-          <button class="tool-btn" onclick="credCheckClipboard()">检测剪贴板</button>
+        </div>
+        <div class="cred-detect" id="cred-detect" style="display:none">
+          <span class="cd-icon">🔔</span>
+          <span class="cd-text">
+            检测到您有凭证可以添加：<b id="cred-detect-name"></b>
+            <span class="cd-id" id="cred-detect-id"></span>
+          </span>
+          <button class="btn btn-primary cd-add" onclick="credApplyDetected()">一键添加</button>
+          <button class="tool-btn" onclick="credIgnoreDetected()">忽略</button>
         </div>
         <div id="cred-list"></div>
       </div>
@@ -346,6 +386,7 @@ function credRenderList() {
         <span class="cred-muted">${credExpireHtml(c)}</span>
         <span class="cred-muted">—</span>
         <span class="cred-acts">
+          <button class="tool-btn" onclick="credRename('${c.id}')">改名</button>
           <button class="tool-btn" onclick="credCopy('${c.id}')">复制</button>
           <button class="tool-btn cred-del" onclick="credDelete('${c.id}')">删除</button>
         </span>
@@ -367,6 +408,7 @@ function credRenderList() {
       <span class="cred-acts">
         ${credWsBtnHtml(c)}
         ${credPushBtnHtml(c)}
+        <button class="tool-btn" onclick="credRename('${c.id}')">改名</button>
         <button class="tool-btn" onclick="credCopy('${c.id}')">复制</button>
         <button class="tool-btn cred-del" onclick="credDelete('${c.id}')">删除</button>
       </span>
@@ -608,6 +650,7 @@ async function credAdd() {
   const nameEl = document.getElementById("cred-name");
   const idEl = document.getElementById("cred-appid");
   const secEl = document.getElementById("cred-secret");
+  const btn = document.getElementById("cred-add-btn");
   const name = (nameEl.value || "").trim();
   const appId = (idEl.value || "").trim();
   const secret = (secEl.value || "").trim();
@@ -615,11 +658,20 @@ async function credAdd() {
   if (!appId) { toast("请填写 App ID"); idEl.focus(); return; }
   if (!secret) { toast("请填写 App Secret"); secEl.focus(); return; }
 
+  btn.disabled = true;
+  btn.textContent = "添加中…";
   let r = null;
-  try { r = await apiPost("/api/credentials", { name, appId, appSecret: secret }); } catch (e) { r = null; }
+  try {
+    r = await apiPost("/api/credentials", { name, appId, appSecret: secret });
+  } catch (e) {
+    toast("保存凭证失败：" + String((e && e.message) || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "添加";
+  }
   if (!r || !r.success) { toast((r && r.message) || "保存凭证失败"); return; }
   await credSync();
-  const id = (r.data && r.data.id) || "";
+  const savedName = (r.data && r.data.name) || name || appId;
   nameEl.value = "";
   idEl.value = "";
   secEl.value = "";
@@ -627,7 +679,7 @@ async function credAdd() {
   credNotifyChanged();
   // 添加完立刻查一次飞书侧长连接数（每个凭证一条），不等下一轮轮询
   await credWsRefresh(true);
-  toast(`已加密保存凭证「${name}」，点「连接」建立长连接`);
+  toast(`已加密保存「${savedName}」，点「连接」建立长连接`);
 }
 
 async function credDelete(id) {
@@ -780,7 +832,7 @@ async function credRevoke(id) {
   toast("已退出该凭证的用户授权");
 }
 
-/** 复制凭证：内容加密后写入剪贴板，payload 只带内部 id 与来源页 id。 */
+/** 复制凭证：使用可移植格式，不绑定浏览器、本机密钥或来源页面。 */
 async function credCopy(id) {
   const c = credAll().find((x) => x.id === id);
   if (!c) return;
@@ -793,18 +845,18 @@ async function credCopy(id) {
     credFillSecret(id);
     return;
   }
-  const enc = await credEncrypt({ name: c.name, appId: c.appId, appSecret: secret });
   const payload = {
-    [CRED_MARK]: 2,
+    [CRED_MARK]: 1,
     id: c.id,
     page: credPageId(),
     ts: Date.now(),
-    alg: enc.alg,
-    data: enc.data,
+    name: c.name,
+    appId: c.appId,
+    appSecret: secret,
   };
   try {
     await navigator.clipboard.writeText(JSON.stringify(payload));
-    toast("已加密复制该凭证，可到其他页面的「凭证管理」一键添加");
+    toast("已复制该凭证，可在任意浏览器的「凭证管理」检测并导入");
   } catch (e) {
     toast("复制失败：浏览器未授权剪贴板写入");
   }
@@ -905,8 +957,10 @@ async function credFillTokenForm() {
 
 let credPending = null;
 let credInspectSeq = 0;
+// 已导入或已忽略的剪贴板内容不再自动弹出；手动检测仍可重新导入。
+let credSuppressedClipboard = "";
 
-/** 解析剪贴板文本：v2 为加密载荷（只有 id/page/ts 与密文），v1 为早期明文。 */
+/** 解析剪贴板文本：v1 为可移植载荷，v2 仅兼容旧版浏览器本地加密载荷。 */
 function credParse(text) {
   if (!text) return null;
   const t = String(text).trim();
@@ -926,20 +980,42 @@ function credParse(text) {
   return null;
 }
 
-async function credInspect(text) {
+async function credInspect(text, manual) {
   if (view !== "credentials") return;
   const seq = ++credInspectSeq;
-  const p = credParse(text);
-  if (!p) { credHideDetect(); return; }
+  const raw = String(text || "").trim();
+  if (manual === true) {
+    credSuppressedClipboard = "";
+  } else if (raw && raw === credSuppressedClipboard) {
+    credHideDetect();
+    return;
+  }
+  const p = credParse(raw);
+  if (!p) {
+    credHideDetect();
+    if (manual === true) {
+      toast(String(text || "").trim()
+        ? "剪贴板内容不是可识别的凭证，请重新复制"
+        : "剪贴板中没有文本内容，请重新复制");
+    }
+    return;
+  }
   if (p.tokenCred || p.rawToken) {
     credPending = {
       tokenCred: true,
+      raw,
       name: p.name || "",
       appId: p.appId || "",
       kind: p.kind === "uat" ? "uat" : "tat",
       token: p.token || "",
       expireAt: p.expireAt || 0,
     };
+    if (manual !== true && credPending.appId && credAll().some((x) =>
+      x.appId === credPending.appId && (x.tokenType || "tat") === credPending.kind
+    )) {
+      credHideDetect();
+      return;
+    }
     const bar = document.getElementById("cred-detect");
     const nameEl = document.getElementById("cred-detect-name");
     const idEl = document.getElementById("cred-detect-id");
@@ -949,11 +1025,7 @@ async function credInspect(text) {
     bar.style.display = "flex";
     return;
   }
-  // 当前页面自己复制的：来源页 id 相同 → 不提示，也不能添加
-  if (p.page && p.page === credPageId()) { credHideDetect(); return; }
-  // 本机已经有了同 id 的凭证 → 不重复提示
-  if (p.id && credAll().some((c) => c.id === p.id)) { credHideDetect(); return; }
-
+  // 不限制来源页面或重复 ID：只要剪贴板内容可识别，就允许检测并导入。
   let info;
   if (p.v2) {
     try {
@@ -961,7 +1033,11 @@ async function credInspect(text) {
     } catch (e) {
       if (seq === credInspectSeq) {
         credHideDetect();
-        toast("检测到凭证，但当前环境无法解密（可能来自其他浏览器）");
+        // 旧版密文只认原浏览器 localStorage 中的密钥，跨浏览器无法还原。
+        // 自动检测保持安静，避免残留剪贴板每 3 秒重复弹错；主动点击检测时再说明处理方法。
+        if (manual === true) {
+          toast("这是旧版加密凭证，请在原页面使用当前版本重新复制后再导入", 5000);
+        }
       }
       return;
     }
@@ -974,10 +1050,17 @@ async function credInspect(text) {
     id: p.id,
     page: p.page,
     ts: p.ts,
+    raw,
     name: (info && info.name) || "",
     appId: (info && info.appId) || "",
     appSecret: (info && info.appSecret) || "",
   };
+  if (manual !== true && credPending.appId && credAll().some((x) =>
+    !x.tokenType && x.appId === credPending.appId
+  )) {
+    credHideDetect();
+    return;
+  }
   const bar = document.getElementById("cred-detect");
   const nameEl = document.getElementById("cred-detect-name");
   const idEl = document.getElementById("cred-detect-id");
@@ -987,16 +1070,45 @@ async function credInspect(text) {
   bar.style.display = "flex";
 }
 
-async function credCheckClipboard() {
+async function credCheckClipboard(manual) {
   if (view !== "credentials") return;
-  if (!navigator.clipboard || !navigator.clipboard.readText) return;
+  if (!navigator.clipboard || !navigator.clipboard.readText) {
+    if (manual === true) credOpenPasteFallback("当前浏览器不允许直接读取剪贴板");
+    return;
+  }
   let text = "";
   try {
     text = await navigator.clipboard.readText();
   } catch (e) {
-    return; // 没有剪贴板读取权限时静默，用户可点「检测剪贴板」重试
+    if (manual === true) credOpenPasteFallback("浏览器未授权读取剪贴板");
+    return;
   }
-  await credInspect(text);
+  await credInspect(text, manual === true);
+}
+
+/** 剪贴板 API 不可用或被拒绝时，仍可直接粘贴导入，不受浏览器权限限制。 */
+function credOpenPasteFallback(reason) {
+  openModal("手动粘贴凭证", `
+    <div style="font-size:13px;line-height:1.7;color:#646a73;margin-bottom:10px;">
+      ${escapeHtml(reason || "无法直接读取剪贴板")}。请将已复制的凭证粘贴到下面，再点击“识别凭证”。
+    </div>
+    <textarea id="cred-paste-input" rows="7" style="width:100%;box-sizing:border-box;resize:vertical;padding:10px;border:1px solid #dee0e3;border-radius:6px;font:12px/1.5 monospace;" placeholder="在这里按 Ctrl+V 粘贴"></textarea>
+    <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:16px;">
+      <button class="btn" onclick="closeModal()">取消</button>
+      <button class="btn btn-primary" onclick="credInspectPasted()">识别凭证</button>
+    </div>`);
+  setTimeout(() => {
+    const input = document.getElementById("cred-paste-input");
+    if (input) input.focus();
+  }, 0);
+}
+
+async function credInspectPasted() {
+  const input = document.getElementById("cred-paste-input");
+  const text = input ? input.value : "";
+  if (!String(text).trim()) { toast("请先粘贴凭证内容"); return; }
+  closeModal();
+  await credInspect(text, true);
 }
 
 function credHideDetect() {
@@ -1005,15 +1117,14 @@ function credHideDetect() {
   if (bar) bar.style.display = "none";
 }
 
+function credIgnoreDetected() {
+  if (credPending && credPending.raw) credSuppressedClipboard = credPending.raw;
+  credHideDetect();
+}
+
 async function credApplyDetected() {
   if (!credPending) return;
   const p = credPending;
-  const list = credAll();
-  if (p.id && list.some((c) => c.id === p.id)) {
-    toast("该凭证已存在");
-    credHideDetect();
-    return;
-  }
   if (p.tokenCred && !(p.appId || "").trim()) {
     // 裸 token 没有 App ID，只能先填进表单
     const nEl = document.getElementById("ctk-name");
@@ -1038,6 +1149,7 @@ async function credApplyDetected() {
   } catch (e) { r = null; }
   if (!r || !r.success) { toast((r && r.message) || "保存凭证失败"); return; }
   await credSync();
+  if (p.raw) credSuppressedClipboard = p.raw;
   credHideDetect();
   credRenderList();
   credNotifyChanged();
@@ -1059,7 +1171,7 @@ document.addEventListener("paste", (e) => {
   const t = (e.clipboardData || window.clipboardData || {}).getData
     ? (e.clipboardData || window.clipboardData).getData("text")
     : "";
-  credInspect(t).catch(() => {});
+  credInspect(t, true).catch(() => {});
 });
 
 // 兜底轮询：停留在凭证页时每 3 秒看一眼剪贴板

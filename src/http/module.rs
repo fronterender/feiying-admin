@@ -1,6 +1,6 @@
 //! 工作模块目录、开通与执行。
-use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::Json;
 use serde_json::{json, Value};
 
 use crate::error::ApiResponse;
@@ -62,7 +62,9 @@ pub async fn run(
         }
     }
 
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match module.run(input, &ctx).await {
         Ok(data) => ApiResponse::ok(data),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
@@ -110,9 +112,19 @@ pub async fn audit_cache(
     let app_id = q.get("app_id").cloned().unwrap_or_default();
     match crate::modules::audit_app::cached_output(&app_id) {
         Some(v) => {
-            let updated_at = v.get("updated_at").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let updated_by = v.get("updated_by").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            ApiResponse::ok(json!({ "hit": true, "updated_at": updated_at, "updated_by": updated_by, "data": v }))
+            let updated_at = v
+                .get("updated_at")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let updated_by = v
+                .get("updated_by")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            ApiResponse::ok(
+                json!({ "hit": true, "updated_at": updated_at, "updated_by": updated_by, "data": v }),
+            )
         }
         None => ApiResponse::ok(json!({ "hit": false })),
     }
@@ -144,8 +156,14 @@ pub async fn blessing_config_save(Json(body): Json<Value>) -> Json<ApiResponse<V
 
 /// 保存单张卡片模板到 data 目录（body：scene / target / card）。
 pub async fn blessing_template_save(Json(body): Json<Value>) -> Json<ApiResponse<Value>> {
-    let scene = body.get("scene").and_then(|v| v.as_str()).unwrap_or_default();
-    let target = body.get("target").and_then(|v| v.as_str()).unwrap_or("self");
+    let scene = body
+        .get("scene")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let target = body
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("self");
     let card = body.get("card").cloned().unwrap_or(Value::Null);
     match crate::modules::blessing::save_template(scene, target, &card) {
         Ok(v) => ApiResponse::ok(v),
@@ -164,8 +182,14 @@ pub async fn blessing_template_defaults() -> Json<ApiResponse<Value>> {
 pub async fn blessing_history(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Json<ApiResponse<Value>> {
-    let days = q.get("days").and_then(|v| v.parse::<i64>().ok()).unwrap_or(7);
-    let limit = q.get("limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(100);
+    let days = q
+        .get("days")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(7);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(100);
     ApiResponse::ok(crate::modules::blessing::history_list(days, limit))
 }
 
@@ -175,7 +199,9 @@ pub async fn blessing_chats(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Json<ApiResponse<Value>> {
     let app_id = q.get("app_id").cloned().unwrap_or_default();
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match crate::modules::blessing::list_chats(&ctx, &app_id).await {
         Ok(data) => ApiResponse::ok(data),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
@@ -189,7 +215,9 @@ pub async fn blessing_org_departments(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Json<ApiResponse<Value>> {
     let app_id = q.get("app_id").cloned().unwrap_or_default();
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match crate::modules::blessing::org_departments(&ctx, &app_id).await {
         Ok(v) => ApiResponse::ok(v),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
@@ -205,7 +233,9 @@ pub async fn blessing_org_users(
     let app_id = q.get("app_id").cloned().unwrap_or_default();
     let dept = q.get("dept").cloned().unwrap_or_default();
     let birthday = q.get("birthday").map(|v| v == "1").unwrap_or(false);
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match crate::modules::blessing::org_users(&ctx, &app_id, &dept, birthday).await {
         Ok(v) => ApiResponse::ok(v),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
@@ -224,8 +254,12 @@ pub async fn blessing_dept_members(
     if app_id.trim().is_empty() || dept_id.trim().is_empty() {
         return ApiResponse::fail("缺少 app_id 或 dept_id");
     }
-    let ctx = ModuleContext { http: state.http.clone() };
-    match crate::modules::blessing::dept_members_from_cache(&ctx, app_id.trim(), dept_id.trim()).await {
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
+    match crate::modules::blessing::dept_members_from_cache(&ctx, app_id.trim(), dept_id.trim())
+        .await
+    {
         Ok(v) => ApiResponse::ok(v),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
         Err(e) => ApiResponse::fail(e.message()),
@@ -241,7 +275,9 @@ pub async fn blessing_user_groups(
     if app_id.trim().is_empty() {
         return ApiResponse::fail("缺少 app_id");
     }
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match crate::modules::blessing::org_user_groups(&ctx, app_id.trim()).await {
         Ok(v) => ApiResponse::ok(v),
         Err(e) => ApiResponse::fail(e.message()),
@@ -258,7 +294,9 @@ pub async fn blessing_user_group_members(
     if app_id.trim().is_empty() || gid.trim().is_empty() {
         return ApiResponse::fail("缺少 app_id 或 group_id");
     }
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match crate::modules::blessing::user_group_members(&ctx, app_id.trim(), gid.trim()).await {
         Ok(v) => ApiResponse::ok(v),
         Err(e) => ApiResponse::fail(e.message()),
@@ -301,7 +339,9 @@ pub async fn blessing_recall(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match crate::modules::blessing::recall(&ctx, &message_id, &token).await {
         Ok(data) => ApiResponse::ok(data),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
@@ -329,7 +369,9 @@ pub async fn act(
         return ApiResponse::fail("缺少 action 参数");
     }
 
-    let ctx = ModuleContext { http: state.http.clone() };
+    let ctx = ModuleContext {
+        http: state.http.clone(),
+    };
     match module.act(&action, input, &ctx).await {
         Ok(data) => ApiResponse::ok(data),
         Err(ModuleError::InvalidInput(m)) => ApiResponse::fail(m),
@@ -337,11 +379,13 @@ pub async fn act(
     }
 }
 
-
 // ---------------- 飞书灯控 ----------------
 
 /// 校验并归一化一台设备，返回 (device, 错误信息)。
-fn read_device(input: &Value, base: crate::modules::light::LightDevice) -> Result<crate::modules::light::LightDevice, String> {
+fn read_device(
+    input: &Value,
+    base: crate::modules::light::LightDevice,
+) -> Result<crate::modules::light::LightDevice, String> {
     let mut dev = base;
 
     if let Some(v) = input.get("name").and_then(|x| x.as_str()) {
@@ -413,7 +457,9 @@ fn read_device(input: &Value, base: crate::modules::light::LightDevice) -> Resul
             if compact.len() != 12 || !compact.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err("MAC 格式应为 aa:bb:cc:dd:ee:ff".to_string());
             }
-            let pairs: Vec<String> = (0..6).map(|i| compact[i * 2..i * 2 + 2].to_string()).collect();
+            let pairs: Vec<String> = (0..6)
+                .map(|i| compact[i * 2..i * 2 + 2].to_string())
+                .collect();
             dev.mac = pairs.join(":");
         }
     }
@@ -421,23 +467,28 @@ fn read_device(input: &Value, base: crate::modules::light::LightDevice) -> Resul
 }
 
 /// 读取灯控配置（每台设备带连接状态）。
-pub async fn light_config() -> Json<ApiResponse<Value>> {
-    let mut cfg = crate::modules::light::load_config();
-    // 绑定的凭证被删掉了就别留在配置里：页面不该出现「xxx（已删除）」
-    let alive = crate::credentials::all_app_ids();
-    let kept: Vec<String> = cfg
-        .trigger_app_ids
-        .iter()
-        .filter(|a| alive.iter().any(|x| x == *a))
-        .cloned()
-        .collect();
-    if kept.len() != cfg.trigger_app_ids.len() {
-        cfg.trigger_app_ids = kept;
-        if cfg.trigger_app_ids.is_empty() {
-            cfg.feishu_enabled = false;
-        }
-        let _ = crate::modules::light::save_config(&cfg);
+/// 设备增/删/改名后，若已启用多维表格同步且目标齐全，后台触发一次选项对齐；不阻塞本次保存响应。
+fn spawn_base_sync(cfg: &crate::modules::light::LightConfig) {
+    let b = &cfg.base_sync;
+    if b.app_token.is_empty() || b.table_id.is_empty() {
+        return;
     }
+    if !b.device_field_id.is_empty() || !b.device_field_name.is_empty() {
+        let snapshot = cfg.clone();
+        tokio::spawn(async move {
+            let _ = crate::modules::light_base_sync::sync_device_options(&snapshot).await;
+        });
+    }
+    if !b.cmd_field_id.is_empty() || !b.cmd_field_name.is_empty() {
+        let snapshot = cfg.clone();
+        tokio::spawn(async move {
+            let _ = crate::modules::light_base_sync::sync_cmd_options(&snapshot).await;
+        });
+    }
+}
+
+pub async fn light_config() -> Json<ApiResponse<Value>> {
+    let cfg = crate::modules::light::load_config();
     let conns = crate::modules::light::connected_map().await;
     let actions: Vec<Value> = crate::modules::light::ACTIONS
         .iter()
@@ -449,11 +500,11 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
         .map(|d| {
             let mut v = json!(d);
             if let Some(obj) = v.as_object_mut() {
+                obj.insert("connected".to_string(), json!(conns.contains_key(&d.id)));
                 obj.insert(
-                    "connected".to_string(),
-                    json!(conns.contains_key(&d.id)),
+                    "since".to_string(),
+                    json!(conns.get(&d.id).copied().unwrap_or(0)),
                 );
-                obj.insert("since".to_string(), json!(conns.get(&d.id).copied().unwrap_or(0)));
             }
             v
         })
@@ -463,9 +514,9 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
     ApiResponse::ok(json!({
         "config": {
             "devices": devices,
-            "feishu_enabled": cfg.feishu_enabled,
-            "allow_chats": cfg.allow_chats,
-            "trigger_app_ids": cfg.trigger_app_ids,
+            "base_sync": cfg.base_sync,
+            "region_sync": cfg.region_sync,
+            "reconnect": cfg.reconnect,
         },
         "local_ip": local_ip,
         "local_subnet": local_ip.as_deref().and_then(crate::modules::light::subnet_of),
@@ -475,42 +526,227 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
     }))
 }
 
-/// 保存全局设置（飞书触发开关与群白名单）。
+/// 保存灯控全局设置（多维表格同步 / 区域判定 / 自动重连）。
 pub async fn light_config_save(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     let mut cfg = crate::modules::light::load_config();
-    if let Some(v) = input.get("feishu_enabled") {
-        if let Some(b) = v.as_bool() {
-            cfg.feishu_enabled = b;
+    // 多维表格选项同步配置：前端回传目标标识；最近同步时间/结果以服务端为准，不被覆盖。
+    if let Some(bs) = input.get("base_sync").and_then(|x| x.as_object()) {
+        let mut keep = cfg.base_sync.clone();
+        if let Some(b) = bs.get("enabled").and_then(|x| x.as_bool()) {
+            keep.enabled = b;
+        }
+        if let Some(v) = bs.get("credential").and_then(|x| x.as_str()) {
+            keep.credential = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("credential_type").and_then(|x| x.as_str()) {
+            keep.credential_type = if v.trim() == "user" {
+                "user".into()
+            } else {
+                "app".into()
+            };
+        }
+        if let Some(v) = bs.get("state").and_then(|x| x.as_str()) {
+            keep.state = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("app_token").and_then(|x| x.as_str()) {
+            keep.app_token = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("wiki_token").and_then(|x| x.as_str()) {
+            keep.wiki_token = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("table_id").and_then(|x| x.as_str()) {
+            keep.table_id = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("device_field_id").and_then(|x| x.as_str()) {
+            keep.device_field_id = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("device_field_name").and_then(|x| x.as_str()) {
+            keep.device_field_name = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("cmd_field_id").and_then(|x| x.as_str()) {
+            keep.cmd_field_id = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("cmd_field_name").and_then(|x| x.as_str()) {
+            keep.cmd_field_name = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("duration_field_id").and_then(|x| x.as_str()) {
+            keep.duration_field_id = v.trim().to_string();
+        }
+        if let Some(v) = bs.get("duration_field_name").and_then(|x| x.as_str()) {
+            keep.duration_field_name = v.trim().to_string();
+        }
+        if let Some(b) = bs.get("subscribe_doc").and_then(|x| x.as_bool()) {
+            keep.subscribe_doc = b;
+        }
+        // 绑定身份以请求中的真实 App ID 为准；凭证名称可任意修改，不参与关联。
+        let requested_app_id = bs
+            .get("app_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim();
+        if !requested_app_id.is_empty() {
+            let exists = crate::credentials::saved_brief()
+                .into_iter()
+                .any(|x| x.2 == requested_app_id);
+            if !exists {
+                return ApiResponse::fail(format!("App ID {} 对应的凭证不存在", requested_app_id));
+            }
+            keep.app_id = requested_app_id.to_string();
+        } else {
+            // 兼容尚未保存 App ID 的旧配置。
+            keep.app_id =
+                crate::modules::light::credential_app_id(&keep.credential).unwrap_or_default();
+        }
+        let field_ready = !keep.device_field_id.is_empty() || !keep.device_field_name.is_empty();
+        if !keep.enabled || keep.app_token.is_empty() || keep.table_id.is_empty() || !field_ready {
+            keep.last_result = String::new();
+        }
+        cfg.base_sync = keep.clone();
+        // 多文档绑定：App ID + 文档 + 数据表唯一确定一项，更新已有项或追加新项。
+        if !keep.app_id.trim().is_empty()
+            && !keep.app_token.trim().is_empty()
+            && !keep.table_id.trim().is_empty()
+        {
+            if let Some(existing) = cfg.documents.iter_mut().find(|d| {
+                let saved_app_id = if d.app_id.trim().is_empty() {
+                    crate::modules::light::credential_app_id(&d.credential).unwrap_or_default()
+                } else {
+                    d.app_id.trim().to_string()
+                };
+                saved_app_id == keep.app_id
+                    && d.app_token == keep.app_token
+                    && d.table_id == keep.table_id
+            }) {
+                *existing = keep;
+            } else {
+                cfg.documents.push(keep);
+            }
         }
     }
-    if let Some(v) = input.get("allow_chats").and_then(|x| x.as_str()) {
-        cfg.allow_chats = v.trim().to_string();
-    }
-    // 新字段：数组，勾了几个就绑几个
-    if let Some(arr) = input.get("trigger_app_ids").and_then(|x| x.as_array()) {
-        let mut seen = std::collections::HashSet::new();
-        let mut list: Vec<String> = arr
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
-            .collect();
-        list.truncate(32); // 兜底，别让配置无限长
-        cfg.trigger_app_ids = list;
-        // 一个都没勾就没法触发，顺手关掉开关，避免留下“开着但不会响”的状态
-        if cfg.trigger_app_ids.is_empty() {
-            cfg.feishu_enabled = false;
+    // 区域判定联动配置：前端回传目标标识；最近执行时间/结果以服务端为准，不被覆盖。
+    if let Some(rs) = input.get("region_sync").and_then(|x| x.as_object()) {
+        let mut keep = cfg.region_sync.clone();
+        if let Some(b) = rs.get("enabled").and_then(|x| x.as_bool()) {
+            keep.enabled = b;
         }
-    } else if let Some(v) = input.get("trigger_app_id").and_then(|x| x.as_str()) {
-        // 兼容只有一个绑定值的旧前端
-        let one = v.trim().to_string();
-        cfg.trigger_app_ids = if one.is_empty() { Vec::new() } else { vec![one] };
-        if cfg.trigger_app_ids.is_empty() {
-            cfg.feishu_enabled = false;
+        if let Some(v) = rs.get("credential").and_then(|x| x.as_str()) {
+            keep.credential = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("credential_type").and_then(|x| x.as_str()) {
+            keep.credential_type = if v.trim() == "user" {
+                "user".into()
+            } else {
+                "app".into()
+            };
+        }
+        if let Some(v) = rs.get("state").and_then(|x| x.as_str()) {
+            keep.state = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("app_token").and_then(|x| x.as_str()) {
+            keep.app_token = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("wiki_token").and_then(|x| x.as_str()) {
+            keep.wiki_token = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("source_url").and_then(|x| x.as_str()) {
+            keep.source_url = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("table_id").and_then(|x| x.as_str()) {
+            keep.table_id = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("region_field_id").and_then(|x| x.as_str()) {
+            keep.region_field_id = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("region_field_name").and_then(|x| x.as_str()) {
+            keep.region_field_name = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("point_field_id").and_then(|x| x.as_str()) {
+            keep.point_field_id = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("point_field_name").and_then(|x| x.as_str()) {
+            keep.point_field_name = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("result_field_id").and_then(|x| x.as_str()) {
+            keep.result_field_id = v.trim().to_string();
+        }
+        if let Some(v) = rs.get("result_field_name").and_then(|x| x.as_str()) {
+            keep.result_field_name = v.trim().to_string();
+        }
+        if let Some(b) = rs.get("subscribe_doc").and_then(|x| x.as_bool()) {
+            keep.subscribe_doc = b;
+        }
+        keep.app_id =
+            crate::modules::light::credential_app_id(&keep.credential).unwrap_or_default();
+        let fields_ready = (!keep.region_field_id.is_empty() || !keep.region_field_name.is_empty())
+            && (!keep.point_field_id.is_empty() || !keep.point_field_name.is_empty())
+            && (!keep.result_field_id.is_empty() || !keep.result_field_name.is_empty());
+        if !keep.enabled || keep.app_token.is_empty() || keep.table_id.is_empty() || !fields_ready {
+            keep.last_result = String::new();
+        }
+        cfg.region_sync = keep;
+    }
+    // 自动重连配置：开关 + 间隔分钟（夹取 1–30）。
+    if let Some(rc) = input.get("reconnect").and_then(|x| x.as_object()) {
+        let mut keep = cfg.reconnect.clone();
+        if let Some(b) = rc.get("enabled").and_then(|x| x.as_bool()) {
+            keep.enabled = b;
+        }
+        if let Some(v) = rc.get("interval_min").and_then(|x| x.as_u64()) {
+            keep.interval_min = v.clamp(1, 30) as u32;
+        } else if let Some(v) = rc.get("interval_min").and_then(|x| x.as_str()) {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                keep.interval_min = n.clamp(1, 30);
+            }
+        }
+        cfg.reconnect = keep;
+    }
+    // 只要勾选「订阅云文档」，每次保存都必须先检查远端状态，未订阅则立即订阅。
+    // 同步等待结果：检查或订阅失败就返回错误，不再后台静默忽略。
+    if cfg.base_sync.subscribe_doc
+        && !cfg.base_sync.credential.is_empty()
+        && !cfg.base_sync.app_token.is_empty()
+    {
+        if let Err(e) = crate::modules::light_base_sync::ensure_subscribed(&cfg).await {
+            return ApiResponse::fail(format!("云文档订阅检查或订阅失败：{e}"));
         }
     }
     match crate::modules::light::save_config(&cfg) {
-        Ok(_) => ApiResponse::ok(json!(cfg)),
+        Ok(_) => {
+            // 配置了设备名 / 指令字段时，后台把本地清单单向同步为对应单选选项，不阻塞保存。
+            if !cfg.base_sync.credential.is_empty()
+                && !cfg.base_sync.app_token.is_empty()
+                && !cfg.base_sync.table_id.is_empty()
+            {
+                if !cfg.base_sync.device_field_id.is_empty()
+                    || !cfg.base_sync.device_field_name.is_empty()
+                {
+                    let snapshot = cfg.clone();
+                    tokio::spawn(async move {
+                        let _ =
+                            crate::modules::light_base_sync::sync_device_options(&snapshot).await;
+                    });
+                }
+                if !cfg.base_sync.cmd_field_id.is_empty()
+                    || !cfg.base_sync.cmd_field_name.is_empty()
+                {
+                    let snapshot = cfg.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::modules::light_base_sync::sync_cmd_options(&snapshot).await;
+                    });
+                }
+            }
+            // 区域判定联动：同样在开启订阅且凭证、多维表格齐全时后台订阅当前文档。
+            if cfg.region_sync.subscribe_doc
+                && !cfg.region_sync.credential.is_empty()
+                && !cfg.region_sync.app_token.is_empty()
+            {
+                let snapshot = cfg.clone();
+                tokio::spawn(async move {
+                    let _ = crate::modules::region_base_sync::ensure_subscribed(&snapshot).await;
+                });
+            }
+            ApiResponse::ok(json!(cfg))
+        }
         Err(e) => ApiResponse::fail(e),
     }
 }
@@ -574,6 +810,7 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
             if let Some(saved) = cfg.devices.iter().find(|x| x.id == saved_id) {
                 crate::modules::light::remember_profile(saved, saved.volume);
             }
+            spawn_base_sync(&cfg);
             let mut body = json!(cfg);
             if let Some(o) = body.as_object_mut() {
                 if let Some(a) = adopted {
@@ -680,7 +917,10 @@ pub async fn light_device_delete(Json(input): Json<Value>) -> Json<ApiResponse<V
         return ApiResponse::fail("设备不存在，可能已被删除");
     }
     match crate::modules::light::save_config(&cfg) {
-        Ok(_) => ApiResponse::ok(json!(cfg)),
+        Ok(_) => {
+            spawn_base_sync(&cfg);
+            ApiResponse::ok(json!(cfg))
+        }
         Err(e) => ApiResponse::fail(e),
     }
 }
@@ -768,11 +1008,14 @@ pub async fn light_batch(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     ApiResponse::ok(result)
 }
 
-
 /// 探测某台设备（也可直接测表单里还没保存的地址）。
 pub async fn light_device_probe(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     let cfg = crate::modules::light::load_config();
-    let id = input.get("id").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let id = input
+        .get("id")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
     let saved = if id.is_empty() {
         None
     } else {
@@ -790,13 +1033,19 @@ pub async fn light_device_probe(Json(input): Json<Value>) -> Json<ApiResponse<Va
     };
     let port = input
         .get("port")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
         .map(|n| n.clamp(1, 65535) as u16)
         .or_else(|| saved.as_ref().map(|d| d.port))
         .unwrap_or(23);
     let timeout_ms = input
         .get("timeout_ms")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
         .unwrap_or_else(|| saved.as_ref().map(|d| d.timeout_ms).unwrap_or(3000));
 
     ApiResponse::ok(crate::modules::light::probe_target(&host, port, timeout_ms).await)
@@ -822,14 +1071,16 @@ pub async fn light_cmd(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
         return ApiResponse::fail(format!("未知指令：{action}"));
     };
     let (values, pairs) = crate::modules::light::read_values(spec, &input);
-    match crate::modules::light::send_action(device_id.as_deref(), &action, &values, &pairs, None).await {
+    match crate::modules::light::send_action(device_id.as_deref(), &action, &values, &pairs, None)
+        .await
+    {
         Ok(rec) => ApiResponse::ok(rec),
         Err(e) => ApiResponse::fail(e),
     }
 }
 
-/// 按 GDGJ 指令下发：`{device_id?, text:"GDGJ-1-3"}`。
-/// 曲目 + 遍数由 `light::parse_gdgj` 解析，1 遍走「指定曲目」，多遍展开成「组合播放」。
+/// 按 GDGJ 指令下发：`{device_id?, text:"GDGJ-设备名-曲目-1"}`。
+/// 四段式由 `light::parse_gdgj_detail` 解析，曲目固定循环播放。
 /// 下发后采样设备实况：确认在播、曲目号、音量、0x42 播放状态。
 /// 曲目号（0x70）和播放状态（0x42）任一确认在播就算数——有的机型组合播放时不报曲目号。
 /// 采样设备实况：`(确认在播, 曲目号, 音量, 播放状态, 有没有收到任何回包)`。
@@ -889,7 +1140,7 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
         .trim()
         .to_string();
     if text.is_empty() {
-        return ApiResponse::fail("缺少指令，例如 GDGJ-2-0（第 2 首循环）");
+        return ApiResponse::fail("缺少指令，例如 GDGJ-报警2-曲目-1");
     }
     let cmd = match crate::modules::light::parse_gdgj_detail(&text) {
         Ok(c) => c,
@@ -900,11 +1151,13 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
         Err(e) => return ApiResponse::fail(e),
     };
     let values: Vec<u32> = if matches!(action, "play_track" | "loop_track") {
-        vec![cmd.track]
+        vec![cmd.track().unwrap_or(0)]
     } else {
         Vec::new()
     };
-    match crate::modules::light::send_action(device_id.as_deref(), action, &values, &pairs, None).await {
+    match crate::modules::light::send_action(device_id.as_deref(), action, &values, &pairs, None)
+        .await
+    {
         Ok(rec) => {
             let mut out = rec;
             // 组合播放（0x21）没有应答字节，发出去不等于播出来，只能回头问「在播第几曲」。
@@ -913,7 +1166,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
             // 这里分三次采样（约 0.7s / 1.5s / 2.6s），任一时刻报了曲目就算确认在播。
             let cfg = crate::modules::light::load_config();
             if let Ok(dev) = crate::modules::light::pick_device(&cfg, device_id.as_deref()) {
-                let (mut confirmed, mut track, vol, mut play, heard, mut ever) = sample_playing(&dev).await;
+                let (mut confirmed, mut track, vol, mut play, heard, mut ever) =
+                    sample_playing(&dev).await;
                 let mut fallback = "";
                 // 设备明确回「未找到指定文件」：这首不在这个文件夹里。
                 // 现场两种都有——音频平铺在根目录的（文件夹 0）、放在文件夹 1 里的。
@@ -925,8 +1179,8 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     .map(|s| s.contains("未找到") || s.contains("0x40"))
                     .unwrap_or(false);
                 if !confirmed && action == "combo_play" && miss {
-                    let alt = if cmd.folder == 0 { 1 } else { 0 };
-                    let seg = format!("{:02}-{:02}", alt, cmd.track);
+                    let tr = cmd.track().unwrap_or(0);
+                    let seg = format!("{:02}-{:02}", 0, tr);
                     if crate::modules::light::send_action(
                         Some(&dev.id),
                         "combo_play",
@@ -957,7 +1211,7 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     if crate::modules::light::send_action(
                         Some(&dev.id),
                         "play_track",
-                        &[cmd.track],
+                        &[cmd.track().unwrap_or(0)],
                         "",
                         None,
                     )
@@ -980,8 +1234,9 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                 // 循环没响：`0x08` 是固件原生循环，但有的批次不认。再试组合播放单段，
                 // 最后试 `0x03 指定曲目`。三条都发过还没声，就不是指令的问题了。
                 if !confirmed && !ever && action == "loop_track" {
-                    if cmd.track <= 255 && cmd.folder <= 255 {
-                        let seg = format!("{:02}-{:02}", cmd.folder, cmd.track);
+                    let tr = cmd.track().unwrap_or(0);
+                    if tr <= 255 {
+                        let seg = format!("{:02}-{:02}", 1, tr);
                         if crate::modules::light::send_action(
                             Some(&dev.id),
                             "combo_play",
@@ -1008,7 +1263,7 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                         if crate::modules::light::send_action(
                             Some(&dev.id),
                             "play_track",
-                            &[cmd.track],
+                            &[cmd.track().unwrap_or(0)],
                             "",
                             None,
                         )
@@ -1038,15 +1293,24 @@ pub async fn light_gdgj(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
                     o.insert("missed_file".to_string(), json!(miss));
                     // true=确认在播（曲目号或 0x42 播放中）；false=问到回包但都显示没播；null=根本没问到
                     let known = track.is_some() || play.is_some();
-                    o.insert("playing".to_string(), json!(if confirmed { Some(true) } else if known { Some(false) } else { None::<bool> }));
+                    o.insert(
+                        "playing".to_string(),
+                        json!(if confirmed {
+                            Some(true)
+                        } else if known {
+                            Some(false)
+                        } else {
+                            None::<bool>
+                        }),
+                    );
                     o.insert("playing_known".to_string(), json!(known));
                     o.insert("play_state".to_string(), json!(play)); // 0 停 1 播 2 暂停
                     o.insert("playing_track".to_string(), json!(track));
                     o.insert("device_volume".to_string(), json!(vol));
-                    o.insert("want_track".to_string(), json!(cmd.track));
-                    o.insert("want_times".to_string(), json!(cmd.times));
-                    // 第 3 段 0 = 循环，1 = 播一遍，2-30 = 播几遍；前端按 loop 优先显示
-                    o.insert("want_loop".to_string(), json!(cmd.times == 0));
+                    o.insert("want_track".to_string(), json!(cmd.track().unwrap_or(0)));
+                    o.insert("want_times".to_string(), json!(0u32));
+                    // 曲目固定循环播放
+                    o.insert("want_loop".to_string(), json!(true));
                 }
             }
             ApiResponse::ok(out)
@@ -1067,13 +1331,19 @@ pub async fn light_scan(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
         .unwrap_or(default_subnet);
     let port = input
         .get("port")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
         .map(|n| n.clamp(1, 65535) as u16)
         .or_else(|| cfg.devices.first().map(|d| d.port))
         .unwrap_or(23);
     let timeout_ms = input
         .get("timeout_ms")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
         .unwrap_or(300);
 
     let started = std::time::Instant::now();
@@ -1124,7 +1394,18 @@ pub async fn light_logs(Query(q): Query<Value>) -> Json<ApiResponse<Value>> {
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let kind = q
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     ApiResponse::ok(json!({
-        "items": crate::modules::light::recent_logs(limit, device_id.as_deref())
+        "items": crate::modules::light::recent_logs(limit, device_id.as_deref(), kind.as_deref())
     }))
+}
+
+/// 清空灯控下发 / 心跳记录。
+pub async fn light_logs_clear() -> Json<ApiResponse<Value>> {
+    crate::modules::light::clear_logs();
+    ApiResponse::ok(json!({ "cleared": true }))
 }

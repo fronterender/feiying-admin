@@ -1,5 +1,5 @@
 /* =========================================================
-   模块广场视图：欢迎横幅、已开通 / 可开通模块卡片
+   模块广场视图：已开通 / 专用 / 可开通模块卡片
    ========================================================= */
 
 /** 按顶栏搜索词过滤模块。 */
@@ -15,8 +15,8 @@ function matched(m) {
 /** 广场里不展示的内置工作台页面（日志检索只从侧栏进）。 */
 const SQUARE_HIDDEN = ["log"];
 
-/** 专属模块：卡片带「专属」标与品牌色描边，与通用模块区分。 */
-const SOLE_MODULES = { liman: true };
+/** 专用模块：独立分组，卡片保留「专属」标与品牌色描边。 */
+const SOLE_MODULES = { liman: true, lmbus: true, liman_alarm: true };
 
 function renderSquare() {
   const area = document.getElementById("content");
@@ -24,7 +24,8 @@ function renderSquare() {
   area.classList.remove("log-mode");
   const visible = modules.filter((m) => !SQUARE_HIDDEN.includes(m.meta.key));
   const all = visible.filter(matched);
-  const enabled = all.filter((m) => m.enabled);
+  const enabled = all.filter((m) => m.enabled && !SOLE_MODULES[m.meta.key]);
+  const dedicated = all.filter((m) => m.enabled && SOLE_MODULES[m.meta.key]);
   const available = all.filter((m) => !m.enabled);
 
   area.innerHTML = `
@@ -33,6 +34,13 @@ function renderSquare() {
     </div>
     <div class="grid-enabled">
       ${enabled.map(enabledCard).join("") || `<div class="empty-tip">暂无可展示的已开通模块</div>`}
+    </div>
+
+    <div class="section-head" id="dedicated-modules">
+      <div class="section-title"><span class="sec-bar sole"></span>专用模块<span class="count">${dedicated.length}</span></div>
+    </div>
+    <div class="grid-enabled">
+      ${dedicated.map(enabledCard).join("") || `<div class="empty-tip">暂无专用模块</div>`}
     </div>
 
     <div class="section-head">

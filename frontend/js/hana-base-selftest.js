@@ -3,7 +3,8 @@ const API_BASE='';let HANA_DEMO=false,HANA_QUERY_BUSY=false,HANA_LAST_DATA={colu
 let HANA_COLUMNS=[{name:'BELNR',type:'NVARCHAR'},{name:'AMOUNT',type:'DECIMAL'}];let writes=0,previews=0,offsets=[],tableCalls=[],missingScope=false,authStarts=0,authScopes=[],failStart=false,lastTestPreview=null,slowTables=null,holdExecute=false,releaseExecute=null,execStarted=false,lastToast='';function toast(msg){lastToast=String(msg||'');}
 const escapeHtml=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const hanaColumnLabel=n=>({BELNR:'会计凭证编号',AMOUNT:'金额'}[n]||n);
-let HANA_TABLE='ZBSEGAI',HANA_SCHEMA='DEMO_SAP',HANA_EDIT_ID='conn-a',queryCalls=0;function hanaQueryTable(){queryCalls++;HANA_LAST_DATA={columns:['BELNR','AMOUNT','HIDDEN'],rows:[['0000000001','12.25','secret'],['0000000002','18.20','secret']]};HANA_RESULT_TABLE='ZBSEGAI';}
+let HANA_TABLE='ZBSEGAI',HANA_SCHEMA='DEMO_SAP',HANA_EDIT_ID='conn-a',queryCalls=0,lastQueryOptions=null;function hanaQueryTable(options={}){queryCalls++;lastQueryOptions=options;HANA_LAST_DATA={columns:['BELNR','AMOUNT','HIDDEN'],rows:[['0000000001','12.25','secret'],['0000000002','18.20','secret']]};HANA_RESULT_TABLE='ZBSEGAI';}
+function hanaDetectDateFieldFormat(field){const samples={POSTING_DATE:['2026-12-01','2026-12-15'],CREATED_AT:['2026-12-01 09:30:00','2026-12-01 18:45:30'],AMOUNT:['12.25','18.20'],BELNR:['0000000001']};return Promise.resolve(hanaBaseDetectDateFormat(samples[field]||[]));}
 async function credSync(){return true}function credAll(){return [{id:'fixture',appId:'cli_fixture',name:'测试应用（模拟）',kind:'app',hasSecret:true}]}
 async function apiGet(url){if(url.startsWith('/api/auth/oauth/result?')){missingScope=false;return {success:true,data:{status:'ok',state:'new-user-state',name:'模拟用户',auto_refresh:true}};}if(!url.startsWith('/api/auth/oauth/session?'))throw Error('Unexpected real request');return {success:true,data:{status:'ok',state:'mockstate',name:url.includes('cli_second')?'第二用户':'模拟用户'}}}
 async function apiPost(url,body){if(url!=='/api/auth/oauth/start')throw Error('Mock must not write real user');authStarts++;authScopes=body.scopes;if(failStart)return {success:false,message:'模拟授权窗口失败'};return {success:true,data:{state:'new-user-state',url:'https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=mock'}};}
@@ -26,11 +27,35 @@ async function runHanaBaseSelftest(){
  const settle=async pred=>{for(let i=0;i<200;i++){if(pred())return;await new Promise(r=>setTimeout(r,10));}throw Error('Test timeout')};
  try{
  check('快照包含全部字段并保留编号前导零',()=>{const s=hanaBaseSnapshot();return s.columns.length===3&&s.rows.length===2&&s.rows[0][0]==='0000000001'&&s.rows[0][2]==='secret'});
+ const dateCols=[{name:'POSTING_DATE',type:'DATE',label:'过账日期'},{name:'CREATED_AT',type:'TIMESTAMP',label:'创建时间'},{name:'AMOUNT',type:'DECIMAL',label:'金额'}];
+ check('过滤字段不限制数据库类型并列出全部映射字段',()=>{const f=hanaBaseDateFields(dateCols);return f.length===3&&f.some(c=>c.name==='AMOUNT')});
+ check('根据字段内容识别紧凑字符串日期并生成同格式SQL',()=>{const d=hanaBaseDetectDateFormat(['20261201','20261215']);const w=hanaBaseDateFilterWhere({field:'POSTING_DATE',kind:d.kind,style:d.style,minute:d.minute,start:'2026-12-01',end:'2026-12-31'},[{name:'POSTING_DATE',type:'NVARCHAR'}]);return d.kind==='date'&&d.style==='compact'&&w==='"POSTING_DATE" >= \'20261201\' AND "POSTING_DATE" <= \'20261231\'';});
+ check('根据字段内容识别斜杠日期时间并生成同精度SQL',()=>{const d=hanaBaseDetectDateFormat(['2026/12/01 08:30','2026/12/01 18:45']);const w=hanaBaseDateFilterWhere({field:'CREATED_AT',kind:d.kind,style:d.style,minute:d.minute,start:'2026-12-01T08:30',end:'2026-12-01T18:45'},[{name:'CREATED_AT',type:'NVARCHAR'}]);return d.kind==='datetime'&&d.style==='slash'&&d.minute&&w==='"CREATED_AT" >= \'2026/12/01 08:30\' AND "CREATED_AT" <= \'2026/12/01 18:45\'';});
+ check('日期过滤生成包含起止日的源表SQL条件',()=>hanaBaseDateFilterWhere({field:'POSTING_DATE',start:'2026-12-01',end:'2026-12-31'},dateCols)==='"POSTING_DATE" >= \'2026-12-01\' AND "POSTING_DATE" <= \'2026-12-31\'');
+ check('日期时间过滤转换为秒并生成起止条件',()=>hanaBaseDateFilterWhere({field:'CREATED_AT',start:'2026-12-01T08:30',end:'2026-12-01 18:45:30'},dateCols)==='"CREATED_AT" >= \'2026-12-01 08:30:00\' AND "CREATED_AT" <= \'2026-12-01 18:45:30\'');
+ check('日期过滤拒绝缺失结束值和倒置范围',()=>{try{hanaBaseNormalizeDateFilter({field:'POSTING_DATE',start:'2026-12-01',end:''},dateCols);return false;}catch(e){if(!e.message.includes('开始和结束'))return false;}try{hanaBaseNormalizeDateFilter({field:'POSTING_DATE',start:'2026-12-31',end:'2026-12-01'},dateCols);return false;}catch(e){return e.message.includes('不能晚于');}});
+ check('同步快照按日期范围过滤并排除空值',()=>{const s=hanaBaseApplyDateFilter({columns:[{name:'POSTING_DATE',label:'过账日期',hana_type:'DATE'}],rows:[['2026-12-01'],['2026-12-15'],['2026-12-31'],[null]]},{field:'POSTING_DATE',start:'2026-12-10',end:'2026-12-31'});return s.rows.length===2&&s.rows[0][0]==='2026-12-15'&&s.rows[1][0]==='2026-12-31'&&s.date_filter.kind==='date';});
+ HANA_COLUMNS.push({name:'POSTING_DATE',type:'DATE'},{name:'CREATED_AT',type:'TIMESTAMP'});
  HANA_DEMO=true;check('测试数据无需二次确认，默认同步快照保留数据及标记',()=>{const s=hanaBaseSnapshot();return s.test_data===true&&s.simulation===false&&s.rows.length===2&&s.rows[0][0]==='0000000001'});check('测试快照显式允许参数保持兼容',()=>{const s=hanaBaseSnapshot({allowTest:true});return s.test_data===true&&s.rows.length===2});HANA_DEMO=false;
  check('飞书链接解析不接受外部网站',()=>{try{hanaBaseToken('https://evil.example/base/foo');return false}catch{return hanaBaseToken('https://example.feishu.cn/base/basefixture?table=x')==='basefixture'}});
  localStorage.removeItem('platform.sap.base.target.v1:conn-a');localStorage.removeItem('platform.sap.base.target.v1:conn-b');localStorage.removeItem('platform.sap.base.target.v1:demo');
  await hanaBaseOpen();const d=document.querySelector('.hana-base-dialog'),el=s=>d.querySelector('[data-'+s+']');
  check('弹窗显示凭证下拉和连接输入框，未授权不能写入或检测',()=>el('credential').options.length===2&&!!el('base-input')&&!el('base-trigger')&&!el('base-menu')&&el('base-input').disabled&&el('base-input').placeholder.includes('多维表格链接')&&el('start').disabled&&writes===0);
+ check('日期过滤默认关闭且列出全部映射字段',()=>el('date-filter-field').options.length===5&&el('date-filter-field').value===''&&el('date-filter-start').disabled&&el('date-filter-start-wrap').hidden&&Array.from(el('date-filter-field').options).some(o=>o.value==='AMOUNT'));
+ check('弹窗没有临时测试数据且日期过滤只有一行',()=>!d.querySelector('[data-temp-date-filter-demo]')&&d.querySelectorAll('.hb-date-filter-field').length===1);
+ check('查询数量已迁移到多维表格弹窗',()=>!!el('query-limit')&&el('query-limit').value==='20000'&&el('query-limit').type==='number');
+ el('date-filter-field').value='POSTING_DATE';el('date-filter-field').dispatchEvent(new Event('change',{bubbles:true}));await settle(()=>!el('date-filter-start').disabled);
+ check('字段内容为日期时同行显示开始和结束日期选择器',()=>el('date-filter-start').type==='date'&&el('date-filter-end').type==='date'&&!el('date-filter-start-wrap').hidden);
+ check('字段下拉与起止时间保持三列同一行',()=>{const row=d.querySelector('.hb-date-filter'),items=[el('date-filter-field'),el('date-filter-start-wrap'),el('date-filter-end-wrap')],tops=items.map(node=>Math.round(node.getBoundingClientRect().top));return getComputedStyle(row).display==='grid'&&getComputedStyle(row).gridTemplateColumns.split(' ').length===3&&new Set(tops).size===1;});
+ el('date-filter-start').value='2026-12-01';el('date-filter-start').dispatchEvent(new Event('change',{bubbles:true}));
+ check('日期范围不完整时不能开始同步并给出提示',()=>el('start').disabled&&el('status').textContent.includes('开始和结束日期'));
+ el('date-filter-end').value='2026-12-31';el('date-filter-end').dispatchEvent(new Event('change',{bubbles:true}));
+ el('date-filter-field').value='CREATED_AT';el('date-filter-field').dispatchEvent(new Event('change',{bubbles:true}));await settle(()=>!el('date-filter-start').disabled);
+ check('字段内容为日期时间时切换为带日期的时间选择器',()=>el('date-filter-start').type==='datetime-local'&&el('date-filter-end').type==='datetime-local');
+ el('date-filter-field').value='AMOUNT';el('date-filter-field').dispatchEvent(new Event('change',{bubbles:true}));await settle(()=>el('status').textContent.includes('不能按日期过滤'));
+ check('非日期内容不允许按日期过滤',()=>el('date-filter-start').disabled&&el('date-filter-start-wrap').hidden&&el('start').disabled);
+ el('date-filter-field').value='';el('date-filter-field').dispatchEvent(new Event('change',{bubbles:true}));
+ check('清除日期过滤后隐藏并禁用范围控件',()=>el('date-filter-start').disabled&&el('date-filter-end').disabled&&el('date-filter-start-wrap').hidden&&el('status').textContent==='');
  el('credential').value='fixture';await el('credential').onchange();
  check('已有授权复用后启用连接输入，不自动扫描云盘',()=>tableCalls.length===0&&!el('base-input').disabled&&el('base').value===''&&el('identity').textContent.includes('模拟用户')&&el('auth').hidden&&el('identity').textContent.includes('无需重复授权')&&el('table').innerHTML.includes('先输入并检测'));
  check('连接输入为空时显示输入提示',()=>!el('base-detected').hidden&&el('base-detected').textContent.includes('自动检测名称')&&el('table').disabled);
@@ -43,7 +68,11 @@ async function runHanaBaseSelftest(){
  el('table').value='tblfixture';el('table').onchange();await el('preview-button').onclick();
  check('SAP预览仅展示统计与索引提示，不展示字段映射表且不自动写入',()=>previews===1&&writes===0&&!el('start').disabled&&el('preview').textContent.includes('缺少字段')&&!el('preview').querySelector('.hb-map-wrap')&&!el('preview').querySelector('table.hana-grid'));
  check('SAP预览不再展示转换后的前5行样例',()=>!el('preview').textContent.includes('转换后的前5行预览')&&!el('preview').textContent.includes('0000000001')&&!el('preview').textContent.includes('12.25'));
+ el('query-limit').value='0';el('query-limit').dispatchEvent(new Event('change',{bubbles:true}));
+ check('查询数量必须为正整数且无效时禁止同步',()=>el('start').disabled&&el('status').textContent.includes('查询数量必须是正整数'));
+ el('query-limit').value='123';el('query-limit').dispatchEvent(new Event('change',{bubbles:true}));
  await el('start').onclick();check('确认后串行追加并更新进度',()=>writes===2&&JSON.stringify(offsets)==='[0,1]'&&el('status').textContent.includes('同步完成')&&el('status').textContent.includes('2 / 2'));
+ check('同步按弹窗查询数量重新读取源表',()=>lastQueryOptions?.queryLimit===123);
  check('结束后禁止重复点击同一同步',()=>el('start').disabled);
  check('弹窗有同步数据和同步历史两个页签',()=>!!el('tab-history')&&el('history-panel').hidden&&!el('sync-panel').hidden);
  await el('tab-history').onclick();
@@ -97,7 +126,7 @@ async function runHanaBaseSelftest(){
  qe('table').value='tblfixture';await qe('table').onchange();
  HANA_LAST_DATA={columns:['OLD'],rows:[['旧数据']]};HANA_RESULT_TABLE='ZBSEGAI';queryCalls=0;const beforeImmediate=writes,previewsBefore=previews;
  await qe('start').onclick();
- check('立即同步始终按查询条数重新读取最新表并直接增量写入，不复用旧查询结果',()=>queryCalls===1&&previews===previewsBefore+1&&writes===beforeImmediate+2&&qe('status').textContent.includes('同步完成')&&qe('preview-button').hidden);
+ check('立即同步始终按查询数量重新读取最新表并直接增量写入，不复用旧查询结果',()=>queryCalls===1&&previews===previewsBefore+1&&writes===beforeImmediate+2&&qe('status').textContent.includes('同步完成')&&qe('preview-button').hidden);
  qd.close();qd.dispatchEvent(new Event('close'));
  HANA_EDIT_ID='conn-a';localStorage.removeItem('platform.sap.base.target.v1:conn-a');localStorage.removeItem('platform.sap.base.target.v1:conn-b');
  await hanaBaseOpen();let cd=document.querySelector('.hana-base-dialog');const ce=s=>cd.querySelector('[data-'+s+']');

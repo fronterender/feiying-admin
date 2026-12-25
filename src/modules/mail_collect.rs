@@ -32,7 +32,9 @@ pub struct CollectRequest {
     #[serde(default = "default_descendants")]
     include_descendants: bool,
 }
-fn default_descendants() -> bool { true }
+fn default_descendants() -> bool {
+    true
+}
 
 // Router has permissive CORS for legacy modules. Do not expose Excel contents through it.
 fn from_local_page(peer: SocketAddr, headers: &HeaderMap) -> bool {
@@ -100,11 +102,20 @@ async fn collect_request(
         .unwrap_or_else(|| "INBOX".to_string());
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if req.include_descendants { scan_subtree(&acc, &folder) } else { scan_folder(&acc, &folder) }
+        if req.include_descendants {
+            scan_subtree(&acc, &folder)
+        } else {
+            scan_folder(&acc, &folder)
+        }
     })
     .await
     {
-        Ok(Ok(mut result)) => {result.file_scan_version=2;result.table_scan_version=1;result.table_match_version=1;ApiResponse::ok(result)},
+        Ok(Ok(mut result)) => {
+            result.file_scan_version = 2;
+            result.table_scan_version = 1;
+            result.table_match_version = 1;
+            ApiResponse::ok(result)
+        }
         Ok(Err(error)) => ApiResponse::fail(error),
         Err(_) => ApiResponse::fail("数据收集线程异常，请重试"),
     }
@@ -128,18 +139,37 @@ pub struct Collection {
     shipping: Table,
     tables: Table,
     body_tables: Vec<BodyTable>,
-    table_scan_version:u8,
-    table_match_version:u8,
+    table_scan_version: u8,
+    table_match_version: u8,
     #[serde(skip)]
     budget: Budget,
 }
 
 #[derive(Serialize)]
-struct BodyTable{folder:String,uid:u32,subject:String,sent_at:String,html:String}
+struct BodyTable {
+    folder: String,
+    uid: u32,
+    subject: String,
+    sent_at: String,
+    html: String,
+}
 #[derive(Serialize)]
-struct FolderScan { folder: String, selectable: bool, scanned_mail: usize, status: String }
+struct FolderScan {
+    folder: String,
+    selectable: bool,
+    scanned_mail: usize,
+    status: String,
+}
 #[derive(Serialize)]
-struct AttachmentScan { folder: String, uid: u32, subject: String, file: String, inline: bool, status: String, message: String }
+struct AttachmentScan {
+    folder: String,
+    uid: u32,
+    subject: String,
+    file: String,
+    inline: bool,
+    status: String,
+    message: String,
+}
 #[derive(Serialize)]
 struct Issue {
     folder: String,
@@ -157,8 +187,8 @@ struct Source {
     sent_at: String,
     file: String,
     sheet: String,
-    delivery_table:bool,
-    fields:Vec<String>,
+    delivery_table: bool,
+    fields: Vec<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -219,31 +249,58 @@ fn scan_subtree(account: &Account, root: &str) -> Result<Collection, String> {
     let tree = super::selected_folder_tree(&mut session, &[root.into()])?;
     scan_tree_with(&mut session, &tree)
 }
-fn scan_tree_with<T: std::io::Read + std::io::Write>(session: &mut imap::Session<T>, tree: &[serde_json::Value]) -> Result<Collection, String> {
+fn scan_tree_with<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    tree: &[serde_json::Value],
+) -> Result<Collection, String> {
     let mut result = Collection::default();
     for node in tree {
         let folder = node["name"].as_str().ok_or("目录缺少路径，未收集")?;
         result.current_folder = folder.into();
         let selectable = node["selectable"] != false;
         let before = result.matching_mail;
-        let status = if !selectable { "container".to_string() }
-            else { match scan_session(session, folder, &mut result) {
+        let status = if !selectable {
+            "container".to_string()
+        } else {
+            match scan_session(session, folder, &mut result) {
                 Ok(()) => "scanned".into(),
-                Err(e) => { result.issue(0, "", "", e); "failed".into() }
-            }};
-        result.scope.push(FolderScan { folder: folder.into(), selectable, scanned_mail: result.matching_mail-before, status });
+                Err(e) => {
+                    result.issue(0, "", "", e);
+                    "failed".into()
+                }
+            }
+        };
+        result.scope.push(FolderScan {
+            folder: folder.into(),
+            selectable,
+            scanned_mail: result.matching_mail - before,
+            status,
+        });
     }
     let _ = session.logout();
     Ok(result)
 }
 fn scan_folder(account: &Account, folder: &str) -> Result<Collection, String> {
     let mut session = imap_session(account, &account.password)?;
-    let mut result = Collection { current_folder: folder.into(), ..Default::default() };
+    let mut result = Collection {
+        current_folder: folder.into(),
+        ..Default::default()
+    };
     scan_session(&mut session, folder, &mut result)?;
-    result.scope.push(FolderScan { folder: folder.into(), selectable:true, scanned_mail:result.matching_mail, status:"scanned".into() });
-    let _=session.logout();Ok(result)
+    result.scope.push(FolderScan {
+        folder: folder.into(),
+        selectable: true,
+        scanned_mail: result.matching_mail,
+        status: "scanned".into(),
+    });
+    let _ = session.logout();
+    Ok(result)
 }
-fn scan_session<T: std::io::Read + std::io::Write>(session: &mut imap::Session<T>, folder: &str, result: &mut Collection) -> Result<(), String> {
+fn scan_session<T: std::io::Read + std::io::Write>(
+    session: &mut imap::Session<T>,
+    folder: &str,
+    result: &mut Collection,
+) -> Result<(), String> {
     session
         .examine(folder)
         .map_err(|e| format!("只读打开文件夹「{folder}」失败：{}", super::imap_error(e)))?;
@@ -376,28 +433,57 @@ fn collect_message(
                 .to_string()
         })
         .unwrap_or_default();
-    for index in 0..mail.html_body().len(){if let Some(html)=mail.body_html(index){if html.to_ascii_lowercase().contains("<table"){if let Err(e)=result.budget.add(&html){result.issue(uid,subject,"正文表格",e);}else{result.body_tables.push(BodyTable{folder:result.current_folder.clone(),uid,subject:subject.into(),sent_at:sent_at.clone(),html:html.into_owned()});}}}}
+    for index in 0..mail.html_body().len() {
+        if let Some(html) = mail.body_html(index) {
+            if html.to_ascii_lowercase().contains("<table") {
+                if let Err(e) = result.budget.add(&html) {
+                    result.issue(uid, subject, "正文表格", e);
+                } else {
+                    result.body_tables.push(BodyTable {
+                        folder: result.current_folder.clone(),
+                        uid,
+                        subject: subject.into(),
+                        sent_at: sent_at.clone(),
+                        html: html.into_owned(),
+                    });
+                }
+            }
+        }
+    }
     for (index, part) in super::mail_file_parts(&mail).into_iter().enumerate() {
         let name = part.attachment_name().unwrap_or("未命名附件");
         result.attachment_count += 1;
-        result.attachments.push(AttachmentScan { folder:result.current_folder.clone(), uid, subject:subject.into(), file:name.into(), inline:part.is_inline(), status:"scanning".into(), message:String::new() });
-        let scan = result.attachments.len()-1;
+        result.attachments.push(AttachmentScan {
+            folder: result.current_folder.clone(),
+            uid,
+            subject: subject.into(),
+            file: name.into(),
+            inline: part.is_inline(),
+            status: "scanning".into(),
+            message: String::new(),
+        });
+        let scan = result.attachments.len() - 1;
         let Some(format) = Excel::detect(name.trim(), &part) else {
-            result.attachments[scan].status="unsupported".into();
-            result.attachments[scan].message=format!("已扫描第 {} 个附件，非支持的 Excel 格式，不纳入 SN/发货汇总",index+1);
+            result.attachments[scan].status = "unsupported".into();
+            result.attachments[scan].message = format!(
+                "已扫描第 {} 个附件，非支持的 Excel 格式，不纳入 SN/发货汇总",
+                index + 1
+            );
             continue;
         };
         result.excel_files += 1;
         if part.decoded_len() > MAX_FILE {
-            let message="附件超过 32 MiB，未收集";
-            result.attachments[scan].status="failed".into();result.attachments[scan].message=message.into();
+            let message = "附件超过 32 MiB，未收集";
+            result.attachments[scan].status = "failed".into();
+            result.attachments[scan].message = message.into();
             result.issue(uid, subject, name, message);
             continue;
         }
         let (bytes, problems) = part.decoded_checked();
         if !problems.is_empty() || bytes.len() > MAX_FILE {
-            let message="附件编码损坏或超过 32 MiB，未收集";
-            result.attachments[scan].status="failed".into();result.attachments[scan].message=message.into();
+            let message = "附件编码损坏或超过 32 MiB，未收集";
+            result.attachments[scan].status = "failed".into();
+            result.attachments[scan].message = message.into();
             result.issue(uid, subject, name, message);
             continue;
         }
@@ -408,8 +494,16 @@ fn collect_message(
                 result.parsed_files += 1;
                 // Classify the whole workbook; keep companion sheets in the same tab.
                 let is_sn = sheets.iter().any(Sheet::has_sn);
-                result.attachments[scan].status="parsed".into();
-                result.attachments[scan].message=format!("成功读取 {} 个工作表，归入{}",sheets.len(),if is_sn{"SN 汇总表"}else{"发货清单总表"});
+                result.attachments[scan].status = "parsed".into();
+                result.attachments[scan].message = format!(
+                    "成功读取 {} 个工作表，归入{}",
+                    sheets.len(),
+                    if is_sn {
+                        "SN 汇总表"
+                    } else {
+                        "发货清单总表"
+                    }
+                );
                 let table = if is_sn {
                     &mut result.sn
                 } else {
@@ -424,21 +518,30 @@ fn collect_message(
                         sent_at: sent_at.clone(),
                         file: name.into(),
                         sheet: sheet.name.clone(),
-                        delivery_table:sheet.delivery_header().is_some(),
-                        fields:sheet.rows.get(&sheet.delivery_header().unwrap_or(sheet.header)).map(|cells|cells.values().cloned().collect()).unwrap_or_default(),
+                        delivery_table: sheet.delivery_header().is_some(),
+                        fields: sheet
+                            .rows
+                            .get(&sheet.delivery_header().unwrap_or(sheet.header))
+                            .map(|cells| cells.values().cloned().collect())
+                            .unwrap_or_default(),
                     });
-                    let mut all=sheet.clone();if let Some(header)=all.delivery_header(){all.header=header;all.rows.retain(|row,_|*row>=header);}
-                    result.tables.append(id,all);
+                    let mut all = sheet.clone();
+                    if let Some(header) = all.delivery_header() {
+                        all.header = header;
+                        all.rows.retain(|row, _| *row >= header);
+                    }
+                    result.tables.append(id, all);
                     table.append(id, sheet);
                 }
             }
             Ok(_) => {
                 result.parsed_files += 1;
-                result.attachments[scan].status="empty".into();
-                result.attachments[scan].message="Excel 可读，但没有非空工作表数据".into();
+                result.attachments[scan].status = "empty".into();
+                result.attachments[scan].message = "Excel 可读，但没有非空工作表数据".into();
             }
             Err(e) => {
-                result.attachments[scan].status="failed".into();result.attachments[scan].message=e.clone();
+                result.attachments[scan].status = "failed".into();
+                result.attachments[scan].message = e.clone();
                 result.issue(uid, subject, name, e);
             }
         }
@@ -504,17 +607,36 @@ fn excel_error(e: impl std::fmt::Display) -> String {
 
 fn verify_archive_size(bytes: &[u8]) -> Result<(), String> {
     use std::io::Read;
-    let mut archive=zip::ZipArchive::new(Cursor::new(bytes)).map_err(excel_error)?;
-    if archive.len()>10_000 || archive.decompressed_size().is_some_and(|n|n>MAX_EXPANDED as u128){return Err("Excel 解压后的内容过大，未收集".into());}
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(excel_error)?;
+    if archive.len() > 10_000
+        || archive
+            .decompressed_size()
+            .is_some_and(|n| n > MAX_EXPANDED as u128)
+    {
+        return Err("Excel 解压后的内容过大，未收集".into());
+    }
     // Data-descriptor archives report None even when perfectly valid. Stream all
     // members through a byte budget instead of treating unknown as oversized.
-    let mut expanded=0u64;let mut buffer=[0u8;32*1024];
-    for index in 0..archive.len(){
-        let member=archive.by_index(index).map_err(excel_error)?;
-        if member.size()>MAX_EXPANDED-expanded{return Err("Excel 解压后的内容过大，未收集".into());}
-        let mut limited=member.take(MAX_EXPANDED-expanded+1);
-        loop{let n=limited.read(&mut buffer).map_err(excel_error)?;if n==0{break;}expanded+=n as u64;if expanded>MAX_EXPANDED{return Err("Excel 解压后的内容过大，未收集".into());}}
-    }Ok(())
+    let mut expanded = 0u64;
+    let mut buffer = [0u8; 32 * 1024];
+    for index in 0..archive.len() {
+        let member = archive.by_index(index).map_err(excel_error)?;
+        if member.size() > MAX_EXPANDED - expanded {
+            return Err("Excel 解压后的内容过大，未收集".into());
+        }
+        let mut limited = member.take(MAX_EXPANDED - expanded + 1);
+        loop {
+            let n = limited.read(&mut buffer).map_err(excel_error)?;
+            if n == 0 {
+                break;
+            }
+            expanded += n as u64;
+            if expanded > MAX_EXPANDED {
+                return Err("Excel 解压后的内容过大，未收集".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn parse_workbook(format: Excel, bytes: &[u8], budget: &mut Budget) -> Result<Vec<Sheet>, String> {
@@ -526,7 +648,8 @@ fn parse_workbook(format: Excel, bytes: &[u8], budget: &mut Budget) -> Result<Ve
         Excel::Xls => {
             let mut options = XlsOptions::default();
             options.max_cells = MAX_CELLS;
-            let mut book = Xls::new_with_options(Cursor::new(bytes), options).map_err(excel_error)?;
+            let mut book =
+                Xls::new_with_options(Cursor::new(bytes), options).map_err(excel_error)?;
             for name in worksheet_names(&book) {
                 let mut rows = SheetRows::new();
                 let data = book.worksheet_range(&name).map_err(excel_error)?;
@@ -649,7 +772,20 @@ fn is_sn_field(s: &str) -> bool {
 }
 
 impl Sheet {
-    fn delivery_header(&self)->Option<u32>{self.rows.iter().find(|(_,cells)|cells.values().any(|value|value.chars().filter(|c|!c.is_whitespace()).collect::<String>()=="送货单号")).map(|(r,_)|*r)}
+    fn delivery_header(&self) -> Option<u32> {
+        self.rows
+            .iter()
+            .find(|(_, cells)| {
+                cells.values().any(|value| {
+                    value
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        == "送货单号"
+                })
+            })
+            .map(|(r, _)| *r)
+    }
     fn new(name: String, rows: SheetRows) -> Option<Self> {
         // Look for a populated SN column near the top (title/notes may precede it).
         // Preserve those preceding rows; only the identified header row becomes fields.
@@ -762,86 +898,286 @@ mod tests {
     use super::*;
 
     #[test]
-    fn delivery_header_is_exact_and_original_table_unchanged(){
-        let source=sheet(&[(0,0,"说明"),(25,0,"送货单号"),(25,1,"备注"),(26,0,"000001"),(26,1,"  原值  ")]);assert_eq!(source.delivery_header(),Some(25));let mut all=source.clone();let header=all.delivery_header().unwrap();all.header=header;all.rows.retain(|r,_|*r>=header);let mut table=Table::default();table.append(0,all);assert_eq!(table.fields[0],"送货单号");assert_eq!(table.rows.len(),1);assert_eq!(table.rows[0].cells[0].1,"000001");assert!(source.rows.contains_key(&0));let other=sheet(&[(0,0,"运单号"),(1,0,"000002")]);assert_eq!(other.delivery_header(),None);
+    fn delivery_header_is_exact_and_original_table_unchanged() {
+        let source = sheet(&[
+            (0, 0, "说明"),
+            (25, 0, "送货单号"),
+            (25, 1, "备注"),
+            (26, 0, "000001"),
+            (26, 1, "  原值  "),
+        ]);
+        assert_eq!(source.delivery_header(), Some(25));
+        let mut all = source.clone();
+        let header = all.delivery_header().unwrap();
+        all.header = header;
+        all.rows.retain(|r, _| *r >= header);
+        let mut table = Table::default();
+        table.append(0, all);
+        assert_eq!(table.fields[0], "送货单号");
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.rows[0].cells[0].1, "000001");
+        assert!(source.rows.contains_key(&0));
+        let other = sheet(&[(0, 0, "运单号"), (1, 0, "000002")]);
+        assert_eq!(other.delivery_header(), None);
     }
     #[test]
-    fn body_tables_retained_without_attachment_or_seen_changes(){
+    fn body_tables_retained_without_attachment_or_seen_changes() {
         let raw=b"From: fixture@example.invalid\r\nContent-Type: text/html; charset=utf-8\r\nMIME-Version: 1.0\r\n\r\n<table><tr><th>Code</th></tr><tr><td>00001</td></tr></table>";
-        let mut result=Collection::default();result.current_folder="Root/Child".into();collect_message(&mut result,1,"table","",raw);assert_eq!(result.body_tables.len(),1);assert_eq!(result.body_tables[0].folder,"Root/Child");assert!(result.body_tables[0].html.contains("00001"));assert_eq!(result.attachment_count,0);
+        let mut result = Collection::default();
+        result.current_folder = "Root/Child".into();
+        collect_message(&mut result, 1, "table", "", raw);
+        assert_eq!(result.body_tables.len(), 1);
+        assert_eq!(result.body_tables[0].folder, "Root/Child");
+        assert!(result.body_tables[0].html.contains("00001"));
+        assert_eq!(result.attachment_count, 0);
     }
     #[test]
-    fn all_tables_preserve_both_classifications_and_extra_fields(){
-        let sheet=sheet(&[(0,0,"SN码"),(0,1,"额外字段"),(1,0,"000001"),(1,1,"  原值  ")]);let mut aggregate=Table::default();let mut original=Table::default();aggregate.append(0,sheet.clone());original.append(0,sheet);assert_eq!(aggregate.fields,original.fields);assert_eq!(aggregate.rows[0].cells,original.rows[0].cells);assert_eq!(aggregate.rows[0].cells[1].1,"  原值  ");
+    fn all_tables_preserve_both_classifications_and_extra_fields() {
+        let sheet = sheet(&[
+            (0, 0, "SN码"),
+            (0, 1, "额外字段"),
+            (1, 0, "000001"),
+            (1, 1, "  原值  "),
+        ]);
+        let mut aggregate = Table::default();
+        let mut original = Table::default();
+        aggregate.append(0, sheet.clone());
+        original.append(0, sheet);
+        assert_eq!(aggregate.fields, original.fields);
+        assert_eq!(aggregate.rows[0].cells, original.rows[0].cells);
+        assert_eq!(aggregate.rows[0].cells[1].1, "  原值  ");
     }
     #[test]
-    fn xltx_templates_are_detected_by_extension_and_mime_for_inline_and_attachment(){
-        for disposition in ["inline","attachment"]{
+    fn xltx_templates_are_detected_by_extension_and_mime_for_inline_and_attachment() {
+        for disposition in ["inline", "attachment"] {
             let raw=format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nbody\r\n--x\r\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.template; name=template.XLTX\r\nContent-Disposition: {disposition}; filename=template.XLTX\r\n\r\nbroken\r\n--x--\r\n");
-            let mut result=Collection::default();collect_message(&mut result,1,"test","",raw.as_bytes());assert_eq!(result.attachment_count,1);assert_eq!(result.excel_files,1);assert_eq!(result.issue_count,1);assert_eq!(result.attachments[0].inline,disposition=="inline");
-            let mail=mail_parser::MessageParser::new().parse(raw.as_bytes()).unwrap();let files=super::super::mail_file_parts(&mail);assert!(matches!(Excel::detect("no-extension",&files[0]),Some(Excel::Xlsx)));assert!(matches!(Excel::detect("a.xltm",&files[0]),Some(Excel::Xlsx)));
+            let mut result = Collection::default();
+            collect_message(&mut result, 1, "test", "", raw.as_bytes());
+            assert_eq!(result.attachment_count, 1);
+            assert_eq!(result.excel_files, 1);
+            assert_eq!(result.issue_count, 1);
+            assert_eq!(result.attachments[0].inline, disposition == "inline");
+            let mail = mail_parser::MessageParser::new()
+                .parse(raw.as_bytes())
+                .unwrap();
+            let files = super::super::mail_file_parts(&mail);
+            assert!(matches!(
+                Excel::detect("no-extension", &files[0]),
+                Some(Excel::Xlsx)
+            ));
+            assert!(matches!(
+                Excel::detect("a.xltm", &files[0]),
+                Some(Excel::Xlsx)
+            ));
         }
     }
 
     #[test]
     fn data_descriptor_archive_is_unknown_not_oversized() {
-        fn zip_bytes(declared:u32)->Vec<u8>{
-            let mut bytes=Vec::new();
-            fn u16le(b:&mut Vec<u8>,v:u16){b.extend_from_slice(&v.to_le_bytes());}
-            fn u32le(b:&mut Vec<u8>,v:u32){b.extend_from_slice(&v.to_le_bytes());}
-            let name=b"test.xml";let data=b"abc";let crc=0x352441c2;
-            u32le(&mut bytes,0x04034b50);for v in [20,8,0,0,0]{u16le(&mut bytes,v);}for v in [0,0,0]{u32le(&mut bytes,v);}u16le(&mut bytes,name.len()as u16);u16le(&mut bytes,0);bytes.extend_from_slice(name);bytes.extend_from_slice(data);
-            for v in [0x08074b50,crc,3,declared]{u32le(&mut bytes,v);}let start=bytes.len()as u32;
-            u32le(&mut bytes,0x02014b50);for v in [20,20,8,0,0,0]{u16le(&mut bytes,v);}for v in [crc,3,declared]{u32le(&mut bytes,v);}for v in [name.len()as u16,0,0,0,0]{u16le(&mut bytes,v);}for v in [0,0]{u32le(&mut bytes,v);}bytes.extend_from_slice(name);let size=bytes.len()as u32-start;
-            u32le(&mut bytes,0x06054b50);for v in [0,0,1,1]{u16le(&mut bytes,v);}u32le(&mut bytes,size);u32le(&mut bytes,start);u16le(&mut bytes,0);bytes
+        fn zip_bytes(declared: u32) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            fn u16le(b: &mut Vec<u8>, v: u16) {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            fn u32le(b: &mut Vec<u8>, v: u32) {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            let name = b"test.xml";
+            let data = b"abc";
+            let crc = 0x352441c2;
+            u32le(&mut bytes, 0x04034b50);
+            for v in [20, 8, 0, 0, 0] {
+                u16le(&mut bytes, v);
+            }
+            for v in [0, 0, 0] {
+                u32le(&mut bytes, v);
+            }
+            u16le(&mut bytes, name.len() as u16);
+            u16le(&mut bytes, 0);
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(data);
+            for v in [0x08074b50, crc, 3, declared] {
+                u32le(&mut bytes, v);
+            }
+            let start = bytes.len() as u32;
+            u32le(&mut bytes, 0x02014b50);
+            for v in [20, 20, 8, 0, 0, 0] {
+                u16le(&mut bytes, v);
+            }
+            for v in [crc, 3, declared] {
+                u32le(&mut bytes, v);
+            }
+            for v in [name.len() as u16, 0, 0, 0, 0] {
+                u16le(&mut bytes, v);
+            }
+            for v in [0, 0] {
+                u32le(&mut bytes, v);
+            }
+            bytes.extend_from_slice(name);
+            let size = bytes.len() as u32 - start;
+            u32le(&mut bytes, 0x06054b50);
+            for v in [0, 0, 1, 1] {
+                u16le(&mut bytes, v);
+            }
+            u32le(&mut bytes, size);
+            u32le(&mut bytes, start);
+            u16le(&mut bytes, 0);
+            bytes
         }
-        let bytes=zip_bytes(3);let zip=zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();assert!(zip.decompressed_size().is_none());verify_archive_size(&bytes).unwrap();
-        assert!(verify_archive_size(&zip_bytes(MAX_EXPANDED as u32+1)).is_err());
+        let bytes = zip_bytes(3);
+        let zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        assert!(zip.decompressed_size().is_none());
+        verify_archive_size(&bytes).unwrap();
+        assert!(verify_archive_size(&zip_bytes(MAX_EXPANDED as u32 + 1)).is_err());
     }
 
     #[tokio::test]
     #[ignore = "reads two user-authorized attachment downloads from existing local service; no file writes"]
     async fn user_attachments_parse_with_real_byte_budget() {
-        let http=reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(120)).build().unwrap();
-        let base="http://127.0.0.1:8899";
-        let accounts:serde_json::Value=http.get(format!("{base}/api/modules/mail/accounts")).send().await.unwrap().json().await.unwrap();
-        let account=accounts["data"]["active"].as_str().unwrap();
-        let tree:serde_json::Value=http.get(format!("{base}/api/modules/mail/folders")).send().await.unwrap().json().await.unwrap();
-        let folder=tree["data"]["folders"].as_array().unwrap().iter().find(|f|f["depth"].as_u64().unwrap_or(0)>0&&f["selectable"]!=false).unwrap()["name"].as_str().unwrap();
-        for index in [0,1]{
-            let r=http.get(format!("{base}/api/modules/mail/attachment")).query(&[("account",account.to_string()),("folder",folder.to_string()),("uid","109".into()),("index",index.to_string())]).send().await.unwrap();assert!(r.status().is_success());
-            let bytes=r.bytes().await.unwrap();let archive=zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
-            let unknown=archive.decompressed_size().is_none();let mut budget=Budget::default();let sheets=parse_workbook(Excel::Xlsx,&bytes,&mut budget).unwrap();
-            assert!(!sheets.is_empty());let sn=sheets.iter().any(Sheet::has_sn);let rows:usize=sheets.iter().map(|s|s.rows.len().saturating_sub(1)).sum();
-            println!("附件 {}：{} 字节，描述符大小未知={}，{} 个工作表，{} 行，SN={}",index+1,bytes.len(),unknown,sheets.len(),rows,sn);
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let base = "http://127.0.0.1:8899";
+        let accounts: serde_json::Value = http
+            .get(format!("{base}/api/modules/mail/accounts"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let account = accounts["data"]["active"].as_str().unwrap();
+        let tree: serde_json::Value = http
+            .get(format!("{base}/api/modules/mail/folders"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let folder = tree["data"]["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["depth"].as_u64().unwrap_or(0) > 0 && f["selectable"] != false)
+            .unwrap()["name"]
+            .as_str()
+            .unwrap();
+        for index in [0, 1] {
+            let r = http
+                .get(format!("{base}/api/modules/mail/attachment"))
+                .query(&[
+                    ("account", account.to_string()),
+                    ("folder", folder.to_string()),
+                    ("uid", "109".into()),
+                    ("index", index.to_string()),
+                ])
+                .send()
+                .await
+                .unwrap();
+            assert!(r.status().is_success());
+            let bytes = r.bytes().await.unwrap();
+            let archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            let unknown = archive.decompressed_size().is_none();
+            let mut budget = Budget::default();
+            let sheets = parse_workbook(Excel::Xlsx, &bytes, &mut budget).unwrap();
+            assert!(!sheets.is_empty());
+            let sn = sheets.iter().any(Sheet::has_sn);
+            let rows: usize = sheets.iter().map(|s| s.rows.len().saturating_sub(1)).sum();
+            println!(
+                "附件 {}：{} 字节，描述符大小未知={}，{} 个工作表，{} 行，SN={}",
+                index + 1,
+                bytes.len(),
+                unknown,
+                sheets.len(),
+                rows,
+                sn
+            );
         }
     }
 
     #[test]
     fn scans_same_uid_in_each_folder_and_keeps_attachment_diagnostics() {
-        use std::io::{BufRead, BufReader, Write};use std::net::{TcpListener,TcpStream};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
         let raw=b"From: fixture@example.invalid\r\nSubject: attachments\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/plain\r\n\r\nbody\r\n--test\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=one.xlsx\r\n\r\nbroken-excel\r\n--test\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=two.pdf\r\n\r\n%PDF-1.4\r\n--test--\r\n";
-        let listener=TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
-        let server=std::thread::spawn(move||{
-            let(mut stream,_)=listener.accept().unwrap();stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();let mut reader=BufReader::new(stream.try_clone().unwrap());write!(stream,"* OK fixture\r\n").unwrap();
-            loop{let mut line=String::new();assert!(reader.read_line(&mut line).unwrap()>0);let(tag,cmd)=line.trim_end().split_once(' ').unwrap();
-                if cmd.starts_with("LOGIN "){write!(stream,"{tag} OK login\r\n").unwrap();}
-                else if cmd.starts_with("EXAMINE "){assert!(!cmd.contains("Container"));write!(stream,"* 1 EXISTS\r\n{tag} OK selected\r\n").unwrap();}
-                else if cmd=="UID SEARCH ALL"{write!(stream,"* SEARCH 1\r\n{tag} OK searched\r\n").unwrap();}
-                else if cmd=="UID FETCH 1 (ENVELOPE FLAGS RFC822.SIZE)"{write!(stream,"* 1 FETCH (UID 1 FLAGS () RFC822.SIZE {})\r\n{tag} OK metadata\r\n",raw.len()).unwrap();}
-                else if cmd.starts_with("UID FETCH 1 (UID BODY.PEEK[]<0."){write!(stream,"* 1 FETCH (UID 1 BODY[] {{{}}}\r\n",raw.len()).unwrap();stream.write_all(raw).unwrap();write!(stream,")\r\n{tag} OK body\r\n").unwrap();}
-                else if cmd=="LOGOUT"{write!(stream,"* BYE done\r\n{tag} OK logout\r\n").unwrap();break;}
-                else{panic!("Unexpected command {cmd}");}
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            write!(stream, "* OK fixture\r\n").unwrap();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                if cmd.starts_with("LOGIN ") {
+                    write!(stream, "{tag} OK login\r\n").unwrap();
+                } else if cmd.starts_with("EXAMINE ") {
+                    assert!(!cmd.contains("Container"));
+                    write!(stream, "* 1 EXISTS\r\n{tag} OK selected\r\n").unwrap();
+                } else if cmd == "UID SEARCH ALL" {
+                    write!(stream, "* SEARCH 1\r\n{tag} OK searched\r\n").unwrap();
+                } else if cmd == "UID FETCH 1 (ENVELOPE FLAGS RFC822.SIZE)" {
+                    write!(
+                        stream,
+                        "* 1 FETCH (UID 1 FLAGS () RFC822.SIZE {})\r\n{tag} OK metadata\r\n",
+                        raw.len()
+                    )
+                    .unwrap();
+                } else if cmd.starts_with("UID FETCH 1 (UID BODY.PEEK[]<0.") {
+                    write!(stream, "* 1 FETCH (UID 1 BODY[] {{{}}}\r\n", raw.len()).unwrap();
+                    stream.write_all(raw).unwrap();
+                    write!(stream, ")\r\n{tag} OK body\r\n").unwrap();
+                } else if cmd == "LOGOUT" {
+                    write!(stream, "* BYE done\r\n{tag} OK logout\r\n").unwrap();
+                    break;
+                } else {
+                    panic!("Unexpected command {cmd}");
+                }
             }
         });
-        let mut client=imap::Client::new(TcpStream::connect(addr).unwrap());client.read_greeting().unwrap();let mut session=client.login("fixture","fixture").map_err(|(e,_)|e).unwrap();
-        let tree=vec![serde_json::json!({"name":"Container","selectable":false}),serde_json::json!({"name":"Root","selectable":true}),serde_json::json!({"name":"Root/Child","selectable":true})];
-        let result=scan_tree_with(&mut session,&tree).unwrap();assert_eq!(result.scope.len(),3);assert_eq!(result.matching_mail,2);assert_eq!(result.attachment_count,4);assert_eq!(result.excel_files,2);assert_eq!(result.issue_count,2);assert_eq!(result.attachments[0].uid,1);assert_eq!(result.attachments[2].uid,1);assert_eq!(result.attachments[0].folder,"Root");assert_eq!(result.attachments[2].folder,"Root/Child");assert_eq!(result.attachments[0].status,"failed");assert_eq!(result.attachments[1].status,"unsupported");server.join().unwrap();
+        let mut client = imap::Client::new(TcpStream::connect(addr).unwrap());
+        client.read_greeting().unwrap();
+        let mut session = client
+            .login("fixture", "fixture")
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let tree = vec![
+            serde_json::json!({"name":"Container","selectable":false}),
+            serde_json::json!({"name":"Root","selectable":true}),
+            serde_json::json!({"name":"Root/Child","selectable":true}),
+        ];
+        let result = scan_tree_with(&mut session, &tree).unwrap();
+        assert_eq!(result.scope.len(), 3);
+        assert_eq!(result.matching_mail, 2);
+        assert_eq!(result.attachment_count, 4);
+        assert_eq!(result.excel_files, 2);
+        assert_eq!(result.issue_count, 2);
+        assert_eq!(result.attachments[0].uid, 1);
+        assert_eq!(result.attachments[2].uid, 1);
+        assert_eq!(result.attachments[0].folder, "Root");
+        assert_eq!(result.attachments[2].folder, "Root/Child");
+        assert_eq!(result.attachments[0].status, "failed");
+        assert_eq!(result.attachments[1].status, "unsupported");
+        server.join().unwrap();
     }
     #[test]
     fn recursion_defaults_on_but_compatibility_can_scan_one_folder() {
-        let root:CollectRequest=serde_json::from_value(serde_json::json!({"account":"fixture","folder":"Root"})).unwrap();assert!(root.include_descendants);
-        let single:CollectRequest=serde_json::from_value(serde_json::json!({"account":"fixture","folder":"Root","include_descendants":false})).unwrap();assert!(!single.include_descendants);
+        let root: CollectRequest =
+            serde_json::from_value(serde_json::json!({"account":"fixture","folder":"Root"}))
+                .unwrap();
+        assert!(root.include_descendants);
+        let single: CollectRequest = serde_json::from_value(
+            serde_json::json!({"account":"fixture","folder":"Root","include_descendants":false}),
+        )
+        .unwrap();
+        assert!(!single.include_descendants);
     }
 
     fn sheet(entries: &[(u32, u32, &str)]) -> Sheet {
