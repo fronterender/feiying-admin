@@ -7,3 +7,5 @@
 # 运行时数据（模块开关、邮箱账号密码、PDF/Word 项目）——不进仓库
 /.platform_data
 /.data/liman_profile.*
+/data
+/dist
