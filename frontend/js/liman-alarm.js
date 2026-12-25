@@ -523,7 +523,7 @@ async function laLoadMatches() {
       : `最近 ${LA.matchItems.length} 条 · 本地最多保留 ${Number(data.retention || 1000)} 条 · 重启自动恢复`;
     summary.classList.toggle("la-memory-error", !!storageError);
     if (!LA.matchItems.length) {
-      list.innerHTML = `<div class="la-empty"><b>暂无匹配记录</b><p>新增记录写入点坐标，或已有记录的点坐标发生变化后，这里会显示命中区域名称、责任人、上级、区域坐标及回写结果；记录保存在本地，重启后自动恢复。</p></div>`;
+      list.innerHTML = `<div class="la-empty"><b>暂无匹配记录</b><p>新增记录写入点坐标，或已有记录的点坐标发生变化后，这里会显示命中区域名称、责任人、上级、温度等级、区域坐标及回写结果；记录保存在本地，重启后自动恢复。</p></div>`;
       return;
     }
     list.innerHTML = LA.matchItems.map((item) => {
@@ -536,6 +536,7 @@ async function laLoadMatches() {
         <div><dt>区域名称</dt><dd>${escapeHtml(item.matched_region_name || "未填写")}</dd></div>
         <div><dt>责任人</dt><dd>${escapeHtml(item.matched_responsible || "未填写")}</dd></div>
         <div><dt>上级</dt><dd>${escapeHtml(item.matched_supervisor || "未填写")}</dd></div>
+        <div><dt>温度等级</dt><dd>${escapeHtml(item.temperature_level || "暂无")}</dd></div>
       </dl>` : "";
       return `<article class="la-log-item la-match-record">
         <div class="la-log-top"><span class="la-received ${failed ? "error" : matched ? "" : "neutral"}">${badge}</span><time>${escapeHtml(time)}</time></div>

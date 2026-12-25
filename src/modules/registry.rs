@@ -15,7 +15,7 @@ use super::file_view::FileViewModule;
 use super::light::LightModule;
 #[cfg(feature = "liman")]
 use super::liman::LimanModule;
-#[cfg(feature = "light")]
+#[cfg(feature = "liman_alarm")]
 use super::liman_alarm::LimanAlarmModule;
 #[cfg(feature = "lmbus")]
 use super::lmbus::LmbusModule;
@@ -54,12 +54,13 @@ impl Registry {
         #[cfg(feature = "ai_usage")]
         modules.push(Box::new(AiUsageModule::new()));
 
-        // 真实接入：飞书灯控与理文告警灯（默认已开通）
+        // 真实接入：飞书灯控（默认已开通）
         #[cfg(feature = "light")]
-        {
-            modules.push(Box::new(LightModule::new()));
-            modules.push(Box::new(LimanAlarmModule::new()));
-        }
+        modules.push(Box::new(LightModule::new()));
+
+        // 真实接入：理文告警灯（独立 feature，可单独打包）
+        #[cfg(feature = "liman_alarm")]
+        modules.push(Box::new(LimanAlarmModule::new()));
 
         // 真实接入：理文提单（LM 账号自动登录 + MCP 服务）
         #[cfg(feature = "liman")]

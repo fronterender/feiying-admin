@@ -9,8 +9,10 @@ edition = "2021"
 # 不给参数（或用 scripts/pack.sh）默认全量。
 [features]
 default = ["all-modules"]
-all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman", "lmbus", "pdf", "mail", "qcc"]
+all-modules = ["light", "blessing", "audit_app", "file_view", "ai_usage", "logs", "stubs", "liman", "liman_alarm", "lmbus", "pdf", "mail", "qcc"]
 light = []
+# 理文告警灯：点坐标与区域坐标匹配、温度等级及本地匹配记录
+liman_alarm = []
 blessing = []
 audit_app = []
 file_view = []

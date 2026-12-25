@@ -88,7 +88,7 @@
 .la-match-point { margin-top: 10px; color: #35404b; font: 600 13px/1.6 Consolas, monospace; word-break: break-word; }
 .la-match-result { margin-top: 10px; padding: 9px 11px; border-radius: 7px; color: #286547; background: #f0f9f4; font-size: 12px; line-height: 1.65; }
 .la-match-result.error { color: #b33b37; background: #fff1f0; }
-.la-match-area-info { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 8px; margin: 10px 0 0; }
+.la-match-area-info { display: grid; grid-template-columns: 1.2fr 1fr 1fr .8fr; gap: 8px; margin: 10px 0 0; }
 .la-match-area-info > div { min-width: 0; padding: 9px 11px; border: 1px solid #ece8df; border-radius: 7px; background: #fffaf3; }
 .la-match-area-info dt { color: #9a7b58; font-size: 10.5px; }
 .la-match-area-info dd { margin: 4px 0 0; color: #4c4339; font-size: 12px; font-weight: 650; line-height: 1.55; word-break: break-word; }

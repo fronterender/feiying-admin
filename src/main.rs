@@ -267,7 +267,7 @@ async fn main() {
     // 恢复本地保存的持续时间定时任务：未到期的重新计时，已到期的立即补执行停止。
     crate::modules::light::restore_base_timers();
     // 理文告警灯：启动后自动检查双表权限与订阅，恢复区域快照和匹配任务。
-    #[cfg(feature = "light")]
+    #[cfg(feature = "liman_alarm")]
     crate::modules::liman_alarm::spawn_startup_recovery();
 
     // 长连接由用户在「凭证管理」里手动点「连接」，启动不做自动恢复

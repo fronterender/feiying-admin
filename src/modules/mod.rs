@@ -10,7 +10,7 @@ pub mod light;
 pub mod light_base_sync;
 #[cfg(feature = "liman")]
 pub mod liman;
-#[cfg(feature = "light")]
+#[cfg(feature = "liman_alarm")]
 pub mod liman_alarm;
 #[cfg(feature = "liman")]
 pub mod liman_browser;

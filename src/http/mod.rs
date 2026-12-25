@@ -188,6 +188,7 @@ pub fn router(state: AppState) -> Router {
     let api = audit_app_routes(api);
     let api = blessing_routes(api);
     let api = light_routes(api);
+    let api = liman_alarm_routes(api);
     let api = liman_routes(api);
     let api = lmbus_routes(api);
     let api = pdf_routes(api);
@@ -520,7 +521,16 @@ fn light_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/light/region-sync/subscribe-status",
         post(crate::modules::region_base_sync::subscribe_status),
     )
-    .route(
+}
+
+#[cfg(not(feature = "light"))]
+fn light_routes(r: Router<AppState>) -> Router<AppState> {
+    r
+}
+
+#[cfg(feature = "liman_alarm")]
+fn liman_alarm_routes(r: Router<AppState>) -> Router<AppState> {
+    r.route(
         "/api/modules/liman-alarm/config",
         get(crate::modules::liman_alarm::config),
     )
@@ -546,8 +556,8 @@ fn light_routes(r: Router<AppState>) -> Router<AppState> {
     )
 }
 
-#[cfg(not(feature = "light"))]
-fn light_routes(r: Router<AppState>) -> Router<AppState> {
+#[cfg(not(feature = "liman_alarm"))]
+fn liman_alarm_routes(r: Router<AppState>) -> Router<AppState> {
     r
 }
 

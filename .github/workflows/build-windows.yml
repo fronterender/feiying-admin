@@ -10,6 +10,8 @@ name: Build Windows EXE
 #    可选模块名（等于 Cargo feature 名）：
 #      light       飞书灯控
 #      liman       理文提单
+#      liman_alarm 理文告警灯
+#      lmbus       理文 LMBUS 系统
 #      blessing    祝福卡片
 #      audit_app   应用审计
 #      file_view   文件查看
@@ -69,7 +71,7 @@ jobs:
       - name: 4. 校验模块并编译（release）
         shell: pwsh
         run: |
-          $allowed = @('all','light','liman','blessing','audit_app','file_view','ai_usage','logs','stubs','pdf','mail','qcc')
+          $allowed = @('all','light','liman','liman_alarm','lmbus','blessing','audit_app','file_view','ai_usage','logs','stubs','pdf','mail','qcc')
           $mods = $env:MODULE -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
           if (-not $mods) { throw "MODULE 是空的，填一个模块名，例如 light" }
 

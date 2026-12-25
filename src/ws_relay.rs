@@ -292,7 +292,7 @@ fn append_event(app_id: &str, app_name: &str, cred_id: &str, event: &str, payloa
     if event.contains("bitable_record_changed") {
         crate::modules::light::on_base_record(app_id, &payload);
         crate::modules::light::on_region_record(app_id, &payload);
-        #[cfg(feature = "light")]
+        #[cfg(feature = "liman_alarm")]
         crate::modules::liman_alarm::on_record(app_id, &payload);
     }
 }

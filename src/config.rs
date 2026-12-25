@@ -85,7 +85,7 @@ impl AppConfig {
                 c.enable("qcc");
                 #[cfg(feature = "lmbus")]
                 c.enable("lmbus");
-                #[cfg(feature = "light")]
+                #[cfg(feature = "liman_alarm")]
                 c.enable("liman_alarm");
                 c
             }

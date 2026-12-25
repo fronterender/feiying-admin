@@ -39,6 +39,10 @@ struct WritebackFields {
     temperature_field_id: String,
     #[serde(default)]
     temperature_field_name: String,
+    #[serde(default)]
+    alarm_level_field_id: String,
+    #[serde(default)]
+    alarm_level_field_name: String,
 }
 
 impl WritebackFields {
@@ -51,6 +55,8 @@ impl WritebackFields {
             && !self.supervisor_field_name.trim().is_empty()
             && !self.temperature_field_id.is_empty()
             && !self.temperature_field_name.trim().is_empty()
+            && !self.alarm_level_field_id.is_empty()
+            && !self.alarm_level_field_name.trim().is_empty()
     }
 }
 
@@ -540,8 +546,9 @@ async fn populate_point_fields(region: &mut RegionSyncConfig) -> Result<Writebac
     let responsible = find_field(&fields, &["区域责任人"]).ok_or("第一张表缺少“区域责任人”字段")?;
     let supervisor =
         find_field(&fields, &["区域上级人员"]).ok_or("第一张表缺少“区域上级人员”字段")?;
-    let temperature = find_field(&fields, &["AI识别最高温度"])
-        .ok_or("第一张表缺少“AI识别最高温度”字段")?;
+    let temperature =
+        find_field(&fields, &["AI识别最高温度"]).ok_or("第一张表缺少“AI识别最高温度”字段")?;
+    let alarm_level = find_field(&fields, &["告警等级"]).ok_or("第一张表缺少“告警等级”字段")?;
     for (field, name) in [(responsible, "区域责任人"), (supervisor, "区域上级人员")] {
         if field["type"].as_i64() != Some(11) {
             return Err(format!("第一张表的“{name}”必须是人员字段"));
@@ -571,6 +578,11 @@ async fn populate_point_fields(region: &mut RegionSyncConfig) -> Result<Writebac
         temperature_field_name: temperature["field_name"]
             .as_str()
             .unwrap_or("AI识别最高温度")
+            .to_string(),
+        alarm_level_field_id: alarm_level["field_id"].as_str().unwrap_or("").to_string(),
+        alarm_level_field_name: alarm_level["field_name"]
+            .as_str()
+            .unwrap_or("告警等级")
             .to_string(),
     };
     if region.point_field_id.is_empty()
@@ -1381,6 +1393,7 @@ fn matched_write_fields(
     writeback: &WritebackFields,
     area: &AreaRecord,
     text: &str,
+    alarm_level: &str,
 ) -> Value {
     let mut fields = serde_json::Map::new();
     fields.insert(
@@ -1398,6 +1411,10 @@ fn matched_write_fields(
     fields.insert(
         writeback.supervisor_field_name.clone(),
         personnel_field_value(&area.supervisor_ids),
+    );
+    fields.insert(
+        writeback.alarm_level_field_name.clone(),
+        Value::String(alarm_level.to_string()),
     );
     Value::Object(fields)
 }
@@ -1438,11 +1455,12 @@ async fn write_matched_record(
     record_id: &str,
     area: &AreaRecord,
     text: &str,
+    alarm_level: &str,
 ) -> Result<(), String> {
     write_point_fields(
         region,
         record_id,
-        matched_write_fields(region, writeback, area, text),
+        matched_write_fields(region, writeback, area, text, alarm_level),
     )
     .await
 }
@@ -1575,10 +1593,8 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
             continue;
         };
         let text = area_text(&area.points);
-        let matched_temperature_level = temperature_level(
-            after.get(&writeback.temperature_field_id),
-            &area,
-        );
+        let matched_temperature_level =
+            temperature_level(after.get(&writeback.temperature_field_id), &area);
         let current = after
             .get(&region.result_field_id)
             .map(value_text)
@@ -1595,10 +1611,15 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
             .get(&writeback.supervisor_field_id)
             .map(personnel_ids)
             .unwrap_or_default();
+        let current_alarm_level = after
+            .get(&writeback.alarm_level_field_id)
+            .map(value_text)
+            .unwrap_or_default();
         if current == text
             && current_region_name == area.region_name
             && current_responsible == area.responsible_ids
             && current_supervisor == area.supervisor_ids
+            && current_alarm_level == matched_temperature_level
         {
             set_match_status(MatchStatus {
                 time: chrono::Utc::now().timestamp(),
@@ -1610,12 +1631,21 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                 matched_supervisor: area.supervisor_names.clone(),
                 matched_area: text.clone(),
                 temperature_level: matched_temperature_level.clone(),
-                result: "区域名称、人员及匹配区域均未变化，无需重复回写".into(),
+                result: "区域名称、人员、匹配区域及告警等级均未变化，无需重复回写".into(),
                 error: String::new(),
             });
             continue;
         }
-        match write_matched_record(&region, &writeback, &record_id, &area, &text).await {
+        match write_matched_record(
+            &region,
+            &writeback,
+            &record_id,
+            &area,
+            &text,
+            &matched_temperature_level,
+        )
+        .await
+        {
             Ok(()) => set_match_status(MatchStatus {
                 time: chrono::Utc::now().timestamp(),
                 record_id,
@@ -1626,7 +1656,9 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                 matched_supervisor: area.supervisor_names.clone(),
                 matched_area: text.clone(),
                 temperature_level: matched_temperature_level.clone(),
-                result: format!("已回写区域名称、责任人、上级及匹配区域：{text}"),
+                result: format!(
+                    "已回写区域名称、责任人、上级、匹配区域及告警等级（{matched_temperature_level}）：{text}"
+                ),
                 error: String::new(),
             }),
             Err(error) => set_match_status(MatchStatus {
@@ -1639,7 +1671,7 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                 matched_supervisor: area.supervisor_names.clone(),
                 matched_area: text.clone(),
                 temperature_level: matched_temperature_level.clone(),
-                result: "已匹配区域，但区域名称、人员或匹配区域回写失败".into(),
+                result: "已匹配区域，但区域名称、人员、匹配区域或告警等级回写失败".into(),
                 error,
             }),
         }
@@ -1899,7 +1931,11 @@ mod tests {
                     matched_responsible: "负责人甲".into(),
                     matched_supervisor: "上级甲".into(),
                     matched_area: "[(0,0),(10,0),(10,10)]".into(),
-                    temperature_level: if time == 2 { "L1特级".into() } else { "暂无".into() },
+                    temperature_level: if time == 2 {
+                        "L1特级".into()
+                    } else {
+                        "暂无".into()
+                    },
                     result: "已回写".into(),
                     error: String::new(),
                 },
@@ -1943,6 +1979,37 @@ mod tests {
         assert!(point_in_area((0.0, 5.0), &areas[0].points));
         assert!(!point_in_area((15.0, 5.0), &areas[0].points));
         assert_eq!(area_text(&areas[0].points), "[(0,0),(10,0),(10,10),(0,10)]");
+    }
+
+    #[test]
+    fn temperature_levels_parse_text_and_use_l1_to_l3_priority() {
+        let records = vec![json!({
+            "record_id":"rec_area_temperature",
+            "fields":{
+                "经度1":0,"维度1":0,"经度2":10,"维度2":0,"经度3":10,"维度3":10,
+                "L1特级":"80","L2高级":"60.5","L3中级":"40"
+            }
+        })];
+        let (areas, invalid) = parse_area_records(&records);
+        assert_eq!(invalid, 0);
+        let area = &areas[0];
+        assert_eq!(area.l1_temperature, Some(80.0));
+        assert_eq!(area.l2_temperature, Some(60.5));
+        assert_eq!(area.l3_temperature, Some(40.0));
+
+        for (value, expected) in [
+            (json!("80"), "L1特级"),
+            (json!("79.9"), "L2高级"),
+            (json!("60.5"), "L2高级"),
+            (json!("40"), "L3中级"),
+            (json!("39.99"), "暂无"),
+            (json!(75), "L2高级"),
+            (json!("不是数字"), "暂无"),
+            (json!(""), "暂无"),
+        ] {
+            assert_eq!(temperature_level(Some(&value), area), expected);
+        }
+        assert_eq!(temperature_level(None, area), "暂无");
     }
 
     #[test]
@@ -2009,6 +2076,8 @@ mod tests {
             supervisor_field_name: "区域上级人员".into(),
             temperature_field_id: "temperature_id".into(),
             temperature_field_name: "AI识别最高温度".into(),
+            alarm_level_field_id: "alarm_level_id".into(),
+            alarm_level_field_name: "告警等级".into(),
         };
         let area = AreaRecord {
             record_id: "rec_area_1".into(),
@@ -2018,9 +2087,14 @@ mod tests {
             responsible_names: "负责人甲、负责人乙".into(),
             supervisor_ids: vec!["ou_manager_1".into()],
             supervisor_names: "上级甲".into(),
+            l1_temperature: Some(80.0),
+            l2_temperature: Some(60.0),
+            l3_temperature: Some(40.0),
         };
-        let fields = matched_write_fields(&region, &writeback, &area, "[(0,0),(1,0),(1,1)]");
+        let fields =
+            matched_write_fields(&region, &writeback, &area, "[(0,0),(1,0),(1,1)]", "L2高级");
         assert_eq!(fields["区域名称"], "测试区域");
+        assert_eq!(fields["告警等级"], "L2高级");
         assert_eq!(
             fields["区域责任人"],
             json!([{"id":"ou_owner_1"},{"id":"ou_owner_2"}])
