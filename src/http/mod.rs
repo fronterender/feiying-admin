@@ -540,6 +540,10 @@ fn light_routes(r: Router<AppState>) -> Router<AppState> {
         "/api/modules/liman-alarm/logs",
         get(crate::modules::liman_alarm::logs),
     )
+    .route(
+        "/api/modules/liman-alarm/matches",
+        get(crate::modules::liman_alarm::match_logs),
+    )
 }
 
 #[cfg(not(feature = "light"))]

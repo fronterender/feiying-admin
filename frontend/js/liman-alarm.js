@@ -8,8 +8,10 @@ const LA = {
   areaTables: [],
   areaTarget: null,
   areaMemory: {},
+  startup: {},
   lastMatch: {},
   pushItems: [],
+  matchItems: [],
 };
 
 function laCredential() {
@@ -76,7 +78,10 @@ function laRenderCurrent() {
   const source = r.wiki_token ? "知识库多维表格" : "云盘多维表格";
   const credential = LA.credentials.find((item) => item.id === r.credential);
   const appId = r.app_id || (credential && credential.app_id) || "未关联";
-  box.innerHTML = `<span class="la-current-dot on"></span><div><b>${escapeHtml(source)} · ${escapeHtml(r.last_result || "已保存目标")}</b><p>数据表 ${escapeHtml(r.table_id || "未选择")} · App ID ${escapeHtml(appId)}</p><code>${escapeHtml(r.app_token)}</code></div>`;
+  const startup = LA.startup || {};
+  const runtimeMessage = startup.point_message || r.last_result || "已保存目标";
+  const dotClass = startup.point_state === "error" ? "" : "on";
+  box.innerHTML = `<span class="la-current-dot ${dotClass}"></span><div><b>${escapeHtml(source)} · ${escapeHtml(runtimeMessage)}</b><p>数据表 ${escapeHtml(r.table_id || "未选择")} · App ID ${escapeHtml(appId)}</p><code>${escapeHtml(r.app_token)}</code></div>`;
 }
 
 function laResetTarget() {
@@ -105,7 +110,9 @@ function laRenderAreaCurrent() {
   const updated = memory.updated_at ? new Date(memory.updated_at * 1000).toLocaleString("zh-CN", { hour12: false }) : "尚未加载";
   const invalid = Number(memory.invalid_records || 0);
   const error = memory.last_error ? `<p class="la-memory-error">${escapeHtml(memory.last_error)}</p>` : "";
-  box.innerHTML = `<span class="la-current-dot ${memory.loaded ? "on" : ""}"></span><div class="la-current-main"><b>${escapeHtml(source)} · ${memory.loaded ? "区域快照已载入内存" : "等待加载区域快照"}</b><p>有效区域 ${Number(memory.record_count || 0)} 条 · 无效记录 ${invalid} 条 · 最近刷新 ${escapeHtml(updated)}</p><p>数据表 ${escapeHtml(area.table_id || "未选择")} · App ID ${escapeHtml(appId)} · 累计刷新 ${Number(memory.refresh_count || 0)} 次</p><code>${escapeHtml(area.app_token)}</code>${error}</div><button class="la-inline-btn" id="la-area-reload-btn" type="button" onclick="laReloadArea()">刷新内存</button>`;
+  const startup = LA.startup || {};
+  const startupLine = startup.area_message ? `<p class="${startup.area_state === "error" ? "la-memory-error" : ""}">${escapeHtml(startup.area_message)}</p>` : "";
+  box.innerHTML = `<span class="la-current-dot ${memory.loaded ? "on" : ""}"></span><div class="la-current-main"><b>${escapeHtml(source)} · ${memory.loaded ? "区域快照已载入内存" : "等待加载区域快照"}</b><p>有效区域 ${Number(memory.record_count || 0)} 条 · 无效记录 ${invalid} 条 · 最近刷新 ${escapeHtml(updated)}</p><p>数据表 ${escapeHtml(area.table_id || "未选择")} · App ID ${escapeHtml(appId)} · 累计刷新 ${Number(memory.refresh_count || 0)} 次</p><code>${escapeHtml(area.app_token)}</code>${startupLine}${error}</div><button class="la-inline-btn" id="la-area-reload-btn" type="button" onclick="laReloadArea()">刷新内存</button>`;
 }
 
 function laRenderMatchStatus() {
@@ -113,7 +120,7 @@ function laRenderMatchStatus() {
   if (!box) return;
   const match = LA.lastMatch || {};
   if (!match.time) {
-    box.innerHTML = `<span class="la-feature-tag">等待点坐标变更</span><p>第一张表的点坐标变化后，这里会显示区域匹配与回写结果。</p>`;
+    box.innerHTML = `<span class="la-feature-tag">等待点坐标新增或变化</span><p>新增记录写入点坐标，或已有记录的点坐标发生变化时，都会重新匹配并写入“匹配记录”。</p>`;
     return;
   }
   const time = new Date(match.time * 1000).toLocaleString("zh-CN", { hour12: false });
@@ -144,6 +151,7 @@ async function laLoad() {
     LA.region = configData.region_sync || {};
     LA.area = configData.area_sync || {};
     LA.areaMemory = configData.area_memory || {};
+    LA.startup = configData.startup || {};
     LA.lastMatch = configData.last_match || {};
     LA.credentials = ((credentialResult.data && credentialResult.data.items) || []).map((item) => ({
       ...item,
@@ -169,6 +177,26 @@ async function laLoad() {
     laRenderAreaCurrent();
     laRenderMatchStatus();
     laStatus(LA.credentials.length ? "" : "请先在左侧“凭证管理”中添加用于订阅的飞书应用凭证。", LA.credentials.length ? "" : "warn");
+    const inspections = [];
+    if (LA.region.source_url && LA.region.table_id && laCredential()) {
+      inspections.push(laInspect(true));
+    }
+    if (LA.area.source_url && LA.area.table_id && laAreaCredential()) {
+      inspections.push(laInspectArea(true));
+    }
+    if (inspections.length) {
+      await Promise.all(inspections);
+      try {
+        const latestResult = await apiGet("/api/modules/liman-alarm/config");
+        const latest = latestResult.data || {};
+        LA.region = latest.region_sync || LA.region;
+        LA.area = latest.area_sync || LA.area;
+        LA.areaMemory = latest.area_memory || LA.areaMemory;
+        LA.startup = latest.startup || LA.startup;
+        laRenderCurrent();
+        laRenderAreaCurrent();
+      } catch (_) {}
+    }
   } catch (error) {
     laStatus(error.message || "模块配置读取失败", "error");
   }
@@ -180,23 +208,28 @@ function renderLimanAlarm() {
   LA.areaTarget = null;
   LA.areaTables = [];
   LA.pushItems = [];
+  LA.matchItems = [];
   document.getElementById("content").innerHTML = `
     <div class="la-page">
       <section class="la-hero">
         <div class="la-hero-main">
           <div class="la-beacon">${ICONS.bell}</div>
-          <div><div class="la-eyebrow">LEE &amp; MAN ALARM LIGHT</div><h2>理文告警灯</h2><p>实时接收点坐标变化，匹配内存中的区域记录，并将命中区域坐标回写到点坐标表。</p></div>
+          <div><div class="la-eyebrow">LEE &amp; MAN ALARM LIGHT</div><h2>理文告警灯</h2><p>实时接收点坐标变化，匹配内存中的区域记录，并回写区域名称、责任人、上级及区域坐标。</p></div>
         </div>
-        <button class="la-log-menu" id="la-log-menu" type="button" onclick="laOpenPushes()">${ICONS.doc}<span>查看推送记录</span><span class="la-menu-arrow">›</span></button>
+        <div class="la-hero-actions"><button class="la-log-menu" id="la-match-menu" type="button" onclick="laOpenMatches()"><span class="la-match-symbol">◎</span><span>匹配记录</span></button><button class="la-log-menu" id="la-log-menu" type="button" onclick="laOpenPushes()">${ICONS.doc}<span>查看推送记录</span><span class="la-menu-arrow">›</span></button></div>
+      </section>
+
+      <section class="la-steps" aria-label="区域判定工作流程">
+        <div><span>1</span><b>订阅两张数据表</b><p>分别指定点坐标与区域坐标</p></div><i></i><div><span>2</span><b>维护实时区域快照</b><p>全量载入并响应区域变更</p></div><i></i><div><span>3</span><b>匹配并回写</b><p>点变化后写入区域名称、人员和坐标</p></div>
       </section>
 
       <section class="la-panel">
         <div class="la-panel-head">
-          <div><span class="la-section-index">01</span><div><h3>点坐标表</h3><p>订阅点记录变更；点坐标格式为 x,y，命中后回写“匹配区域”字段。</p></div></div>
+          <div><span class="la-section-index">01</span><div><h3>点坐标表</h3><p>点坐标新增或变化时触发；命中后回写全部区域信息，未命中时将匹配区域写为“未匹配到”。</p></div></div>
           <span class="la-feature-tag">点变更订阅</span>
         </div>
         <div class="la-current" id="la-current"></div>
-        <p class="la-panel-note">必要字段：<b>点坐标</b>（x 为经度、y 为维度，格式 x,y）和 <b>匹配区域</b>。字段缺失时不会保存订阅配置。</p>
+        <p class="la-panel-note">必要字段：<b>点坐标</b>（x,y）、<b>匹配区域</b>、<b>区域名称</b>、<b>区域责任人</b>、<b>区域上级人员</b>。后两项必须为人员字段，字段缺失时不会保存订阅配置。</p>
         <div class="la-form">
           <label class="la-field"><span>访问凭证</span><select class="la-select" id="la-credential" onchange="laResetTarget()"></select><small>订阅及推送归属均按凭证对应的 App ID 识别。</small></label>
           <label class="la-field la-link-field"><span>多维表格链接</span><div class="la-link-row"><input class="la-input" id="la-link" type="url" placeholder="粘贴云盘或知识库中的多维表格完整链接" oninput="laResetTarget()" /><button class="btn la-read-btn" id="la-read-btn" type="button" onclick="laInspect()">读取数据表</button></div><small>支持 /base/、/bitable/ 和 /wiki/ 链接；知识库节点会自动转换为真实多维表格。</small></label>
@@ -208,7 +241,7 @@ function renderLimanAlarm() {
 
       <section class="la-panel">
         <div class="la-panel-head">
-          <div><span class="la-section-index">02</span><div><h3>区域坐标表</h3><p>独立订阅第二张表，全量加载区域记录，并在每次变更后刷新内存快照。</p></div></div>
+          <div><span class="la-section-index">02</span><div><h3>区域坐标表</h3><p>软件启动自动加载，数据变动后自动刷新；读取区域名称、责任人、上级和成对经纬度顶点。</p></div></div>
           <span class="la-feature-tag">实时内存快照</span>
         </div>
         <div class="la-current" id="la-area-current"></div>
@@ -222,15 +255,11 @@ function renderLimanAlarm() {
         <div class="la-actions"><span>服务重启后自动恢复快照；区域记录变更后自动全量刷新。</span><button class="btn btn-primary la-subscribe-btn" id="la-area-subscribe-btn" type="button" onclick="laSubscribeArea()">订阅并加载区域数据</button></div>
         <div class="la-match" id="la-match-status"></div>
       </section>
-
-      <section class="la-steps" aria-label="区域判定工作流程">
-        <div><span>1</span><b>订阅两张数据表</b><p>分别指定点坐标与区域坐标</p></div><i></i><div><span>2</span><b>维护实时区域快照</b><p>全量载入并响应区域变更</p></div><i></i><div><span>3</span><b>匹配并回写</b><p>点变化后写入匹配区域坐标</p></div>
-      </section>
     </div>`;
   laLoad();
 }
 
-async function laInspect() {
+async function laInspect(automatic = false) {
   const credential = laCredential();
   if (!credential || !credential.app_id) {
     laStatus("请选择带有 App ID 的飞书凭证。", "error");
@@ -271,7 +300,10 @@ async function laInspect() {
     const preferred = [parsed.table, LA.region.table_id].find((id) => id && LA.tables.some((table) => table.table_id === id));
     if (preferred) select.value = preferred;
     else if (LA.tables.length === 1) select.value = LA.tables[0].table_id;
-    laStatus(`已读取 ${LA.tables.length} 张数据表。${LA.tables.length > 1 && !select.value ? "请选择需要订阅的数据表。" : "可以保存并订阅。"}`, "success");
+    const automaticMessage = select.value
+      ? "已自动读取数据表并恢复上次选择，权限检查正常。"
+      : "已自动读取数据表，但原数据表已不存在，请重新选择。";
+    laStatus(automatic ? automaticMessage : `已读取 ${LA.tables.length} 张数据表。${LA.tables.length > 1 && !select.value ? "请选择需要订阅的数据表。" : "可以保存并订阅。"}`, automatic && !select.value ? "warn" : "success");
     return true;
   } catch (error) {
     LA.target = null;
@@ -279,7 +311,7 @@ async function laInspect() {
     const select = document.getElementById("la-table");
     select.innerHTML = `<option value="">请先读取数据表</option>`;
     select.disabled = true;
-    laStatus(error.message || "数据表读取失败", "error");
+    laStatus(`${automatic ? "自动恢复数据表失败：" : ""}${error.message || "数据表读取失败"}`, "error");
     return false;
   } finally {
     button.disabled = false;
@@ -312,6 +344,7 @@ async function laSubscribe() {
     });
     if (result.success === false) throw Error(result.message || "订阅失败");
     LA.region = (result.data && result.data.region_sync) || LA.region;
+    LA.startup = { ...LA.startup, point_state: "ready", point_message: "权限和订阅正常，点坐标匹配任务已自动运行" };
     laRenderCurrent();
     laStatus(LA.region.last_result || "订阅成功，等待记录变更推送。", "success");
     toast("多维表格记录变更订阅已确认");
@@ -323,7 +356,7 @@ async function laSubscribe() {
   }
 }
 
-async function laInspectArea() {
+async function laInspectArea(automatic = false) {
   const credential = laAreaCredential();
   if (!credential || !credential.app_id) {
     laAreaStatus("请选择带有 App ID 的飞书凭证。", "error");
@@ -364,7 +397,10 @@ async function laInspectArea() {
     const preferred = [parsed.table, LA.area.table_id].find((id) => id && LA.areaTables.some((table) => table.table_id === id));
     if (preferred) select.value = preferred;
     else if (LA.areaTables.length === 1) select.value = LA.areaTables[0].table_id;
-    laAreaStatus(`已读取 ${LA.areaTables.length} 张数据表。${LA.areaTables.length > 1 && !select.value ? "请选择区域数据表。" : "可以订阅并加载区域数据。"}`, "success");
+    const automaticMessage = select.value
+      ? "已自动读取区域数据表并恢复上次选择，权限检查正常。"
+      : "已自动读取区域数据表，但原数据表已不存在，请重新选择。";
+    laAreaStatus(automatic ? automaticMessage : `已读取 ${LA.areaTables.length} 张数据表。${LA.areaTables.length > 1 && !select.value ? "请选择区域数据表。" : "可以订阅并加载区域数据。"}`, automatic && !select.value ? "warn" : "success");
     return true;
   } catch (error) {
     LA.areaTarget = null;
@@ -372,7 +408,7 @@ async function laInspectArea() {
     const select = document.getElementById("la-area-table");
     select.innerHTML = `<option value="">请先读取数据表</option>`;
     select.disabled = true;
-    laAreaStatus(error.message || "区域数据表读取失败", "error");
+    laAreaStatus(`${automatic ? "自动恢复区域数据表失败：" : ""}${error.message || "区域数据表读取失败"}`, "error");
     return false;
   } finally {
     button.disabled = false;
@@ -407,6 +443,7 @@ async function laSubscribeArea() {
     const data = result.data || {};
     LA.area = data.area_sync || LA.area;
     LA.areaMemory = data.area_memory || {};
+    LA.startup = { ...LA.startup, area_state: "ready", area_message: "权限和订阅正常，区域数据已加载，任务已自动运行" };
     laRenderAreaCurrent();
     laAreaStatus(LA.area.last_result || "区域表已订阅，全部记录已载入内存。", "success");
     toast(`区域快照已加载 ${Number(LA.areaMemory.record_count || 0)} 条有效区域`);
@@ -438,6 +475,81 @@ async function laReloadArea() {
       button.disabled = false;
       button.textContent = "刷新内存";
     }
+  }
+}
+
+function laFormatJson(value) {
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return "";
+    try {
+      return JSON.stringify(JSON.parse(text), null, 2);
+    } catch (_) {
+      return value;
+    }
+  }
+  try {
+    return JSON.stringify(value == null ? {} : value, null, 2);
+  } catch (_) {
+    return String(value);
+  }
+}
+
+function laOpenMatches() {
+  openModal("区域判定 · 匹配记录", `
+    <div class="la-logs">
+      <div class="la-logs-toolbar"><span id="la-match-summary">点坐标新增或变化后的区域匹配与回写结果</span><button class="btn" type="button" id="la-refresh-matches" onclick="laLoadMatches()">刷新</button></div>
+      <div class="la-log-list" id="la-match-list"><div class="la-empty">正在读取匹配记录…</div></div>
+    </div>`);
+  const modal = document.querySelector("#modal-root .modal");
+  if (modal) modal.classList.add("la-modal-wide");
+  laLoadMatches();
+}
+
+async function laLoadMatches() {
+  const list = document.getElementById("la-match-list");
+  const refresh = document.getElementById("la-refresh-matches");
+  if (!list) return;
+  if (refresh) refresh.disabled = true;
+  try {
+    const result = await apiGet("/api/modules/liman-alarm/matches?limit=100");
+    if (result.success === false) throw Error(result.message || "匹配记录读取失败");
+    const data = result.data || {};
+    LA.matchItems = data.items || [];
+    const summary = document.getElementById("la-match-summary");
+    const storageError = data.storage_error || "";
+    summary.textContent = storageError
+      ? `最近 ${LA.matchItems.length} 条 · ${storageError}`
+      : `最近 ${LA.matchItems.length} 条 · 本地最多保留 ${Number(data.retention || 1000)} 条 · 重启自动恢复`;
+    summary.classList.toggle("la-memory-error", !!storageError);
+    if (!LA.matchItems.length) {
+      list.innerHTML = `<div class="la-empty"><b>暂无匹配记录</b><p>新增记录写入点坐标，或已有记录的点坐标发生变化后，这里会显示命中区域名称、责任人、上级、区域坐标及回写结果；记录保存在本地，重启后自动恢复。</p></div>`;
+      return;
+    }
+    list.innerHTML = LA.matchItems.map((item) => {
+      const matched = !!item.matched_record_id;
+      const failed = !!item.error;
+      const badge = failed ? "处理失败" : matched ? "已匹配" : "未匹配";
+      const time = item.time ? new Date(Number(item.time) * 1000).toLocaleString("zh-CN", { hour12: false }) : "时间未知";
+      const area = item.matched_area ? `<div class="la-match-coordinates"><span>${matched ? "匹配区域坐标" : "匹配区域"}</span><code>${escapeHtml(item.matched_area)}</code></div>` : "";
+      const areaInfo = matched ? `<dl class="la-match-area-info">
+        <div><dt>区域名称</dt><dd>${escapeHtml(item.matched_region_name || "未填写")}</dd></div>
+        <div><dt>责任人</dt><dd>${escapeHtml(item.matched_responsible || "未填写")}</dd></div>
+        <div><dt>上级</dt><dd>${escapeHtml(item.matched_supervisor || "未填写")}</dd></div>
+      </dl>` : "";
+      return `<article class="la-log-item la-match-record">
+        <div class="la-log-top"><span class="la-received ${failed ? "error" : matched ? "" : "neutral"}">${badge}</span><time>${escapeHtml(time)}</time></div>
+        <div class="la-match-point">点坐标 ${escapeHtml(item.point || "未提供")}</div>
+        <div class="la-log-meta"><span>点表记录 ${escapeHtml(item.record_id || "未提供")}</span>${matched ? `<span>区域记录 ${escapeHtml(item.matched_record_id)}</span>` : ""}</div>
+        ${areaInfo}
+        <div class="la-match-result ${failed ? "error" : ""}">${escapeHtml(item.error || item.result || "已处理")}</div>
+        ${area}
+      </article>`;
+    }).join("");
+  } catch (error) {
+    list.innerHTML = `<div class="la-empty la-empty-error">${escapeHtml(error.message || "匹配记录读取失败")}</div>`;
+  } finally {
+    if (refresh) refresh.disabled = false;
   }
 }
 
@@ -474,7 +586,7 @@ async function laLoadPushes() {
         <div class="la-log-top"><span class="la-received">已接收</span><time>${escapeHtml(item.time || "时间未知")}</time><button class="la-raw-btn" id="la-raw-btn-${index}" type="button" onclick="laTogglePush(${index})">查看原始报文</button></div>
         <div class="la-log-event">${escapeHtml(item.event_type || "bitable_record_changed")}</div>
         <div class="la-log-meta"><span>${escapeHtml(item.target_type || "多维表格")}</span><span>${escapeHtml(item.app_name || item.app_id || "未知应用")}</span><span>数据表 ${escapeHtml(item.table_id || "未提供")}</span></div>
-        <pre class="la-raw" id="la-raw-${index}" hidden>${escapeHtml(typeof item.raw_payload === "string" ? item.raw_payload : JSON.stringify(item.raw_payload || item.payload || {}, null, 2))}</pre>
+        <pre class="la-raw" id="la-raw-${index}" hidden>${escapeHtml(laFormatJson(item.raw_payload ?? item.payload ?? {}))}</pre>
       </article>`).join("");
   } catch (error) {
     list.innerHTML = `<div class="la-empty la-empty-error">${escapeHtml(error.message || "推送记录读取失败")}</div>`;

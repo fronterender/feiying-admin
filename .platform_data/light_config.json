@@ -29,74 +29,92 @@
     "duration_field_id": "",
     "duration_field_name": "",
     "field_options": {
-      "fld2g7tkxc": {
-        "optke3boBl": ""
-      },
-      "fldDoBXCQX": {
-        "optIHBqKxv": "第4曲",
-        "optRCn0QPr": "第6曲",
-        "optUx9KGql": "第1曲",
-        "optbp0LYAg": "第3曲",
-        "optmm8r9Pu": "常亮",
-        "optvoyVNed": "继续播放",
-        "optH6bgqtn": "熄灭",
-        "optfJYHkie": "第5曲",
-        "optH6ykVEs": "爆闪",
-        "opt9feCbfx": "暂停",
-        "opt9z7q84U": "第7曲",
-        "optmWu9VaK": "慢闪",
-        "optTG43e3w": "停止",
-        "optXnbg0FB": "第2曲"
-      },
-      "fldIcenfCz": {
-        "optToIjV8G": "报警灯 5楼",
-        "optmw9ujJz": "报警灯 1楼"
+      "fldcaE9ZpX": {
+        "optFU8gOEQ": "start",
+        "optjLi1WGE": "✅已结束",
+        "optIwr4kyL": "other"
       },
       "fldOuprE7E": {
         "optPOkwAgD": "五楼",
         "optx6E8lw0": "1楼"
       },
-      "fldo2xzMUS": {
-        "optR2YS82p": "",
-        "optZtUgPTA": "第6曲",
-        "optlmZreTq": "第4曲",
-        "optkZYei4c": "第7曲",
-        "optY5r0Klv": "熄灭",
-        "opthscoG8m": "第2曲",
-        "optnhkd0PP": "常亮",
-        "optfdm5m8a": "第1曲",
-        "optBtjQG2u": "爆闪",
-        "optCl4cTkB": "",
-        "optnNVCpbq": "继续播放",
-        "optjqAkdp4": "第5曲",
-        "optDMZSOSl": "暂停",
-        "opt3jQF3j2": "停止",
-        "opt9Xtxv38": "第3曲",
-        "optOH9apyz": "慢闪"
+      "fldIcenfCz": {
+        "optToIjV8G": "报警灯 5楼",
+        "optmw9ujJz": "报警灯 1楼"
       },
-      "fldkFz0qE1": {
-        "optFhUCL4T": "五楼",
-        "optwk5UW7d": "1楼"
+      "fldd6jSt3I": {
+        "optuew6eLU": "Y",
+        "optldTKmbV": "N"
       },
       "fldwZSsv3W": {
-        "optm8pG7mR": "第5曲",
-        "optvgKDq4J": "停止",
-        "opt7bcirUK": "常亮",
-        "optPLVoDan": "慢闪",
-        "optm1c5zHm": "暂停",
         "optD20gm7p": "第6曲",
-        "optBxDqUT5": "第2曲",
-        "optXdx1Bop": "爆闪",
-        "optDYu4gEU": "第1曲",
-        "optWKZUgdb": "继续播放",
         "optxqArOkL": "熄灭",
         "optrExY8hH": "第4曲",
+        "optBxDqUT5": "第2曲",
+        "optPLVoDan": "慢闪",
+        "optRnvQg35": "第3曲",
+        "optWKZUgdb": "继续播放",
+        "optDYu4gEU": "第1曲",
+        "optm1c5zHm": "暂停",
+        "opt7bcirUK": "常亮",
         "optNeeq6hx": "第7曲",
-        "optRnvQg35": "第3曲"
+        "optm8pG7mR": "第5曲",
+        "optXdx1Bop": "爆闪",
+        "optvgKDq4J": "停止"
+      },
+      "fldDoBXCQX": {
+        "opt9z7q84U": "第7曲",
+        "optH6bgqtn": "熄灭",
+        "optRCn0QPr": "第6曲",
+        "optTG43e3w": "停止",
+        "optXnbg0FB": "第2曲",
+        "optIHBqKxv": "第4曲",
+        "optmm8r9Pu": "常亮",
+        "optbp0LYAg": "第3曲",
+        "optH6ykVEs": "爆闪",
+        "optvoyVNed": "继续播放",
+        "optUx9KGql": "第1曲",
+        "optmWu9VaK": "慢闪",
+        "optfJYHkie": "第5曲",
+        "opt9feCbfx": "暂停"
+      },
+      "fldkFz0qE1": {
+        "optwk5UW7d": "1楼",
+        "optFhUCL4T": "五楼"
       },
       "fldBr6NA7c": {
         "optZnGmkBF": "灯光",
         "optDrJAX0w": "曲目"
+      },
+      "fldHFF1pSu": {
+        "optgtOXfFC": "review_complete",
+        "optY3Gy2UB": "✅已结束",
+        "optA8HRbfa": "END",
+        "opt19Ioui4": "resample_apply",
+        "opt7CrHR1P": "Proceeding",
+        "optLhVEbXs": "complete_done",
+        "optIRXC9pI": "extra_apply"
+      },
+      "fld2g7tkxc": {
+        "optke3boBl": ""
+      },
+      "fldo2xzMUS": {
+        "optnNVCpbq": "继续播放",
+        "optR2YS82p": "",
+        "optCl4cTkB": "",
+        "opthscoG8m": "第2曲",
+        "optBtjQG2u": "爆闪",
+        "optDMZSOSl": "暂停",
+        "optjqAkdp4": "第5曲",
+        "optY5r0Klv": "熄灭",
+        "opt3jQF3j2": "停止",
+        "optnhkd0PP": "常亮",
+        "optkZYei4c": "第7曲",
+        "optlmZreTq": "第4曲",
+        "optZtUgPTA": "第6曲",
+        "optfdm5m8a": "第1曲",
+        "opt9Xtxv38": "第3曲",
+        "optOH9apyz": "慢闪"
       }
     },
     "subscribe_doc": true,
@@ -120,27 +138,27 @@
       "duration_field_id": "fldJmgOtQL",
       "duration_field_name": "持续时间",
       "field_options": {
+        "fldo2xzMUS": {
+          "optY5r0Klv": "熄灭",
+          "optnNVCpbq": "继续播放",
+          "optnhkd0PP": "常亮",
+          "optBtjQG2u": "爆闪",
+          "optZtUgPTA": "第6曲",
+          "optkZYei4c": "第7曲",
+          "optOH9apyz": "慢闪",
+          "optDMZSOSl": "暂停",
+          "optR2YS82p": "",
+          "opthscoG8m": "第2曲",
+          "opt3jQF3j2": "停止",
+          "opt9Xtxv38": "第3曲",
+          "optjqAkdp4": "第5曲",
+          "optlmZreTq": "第4曲",
+          "optCl4cTkB": "",
+          "optfdm5m8a": "第1曲"
+        },
         "fldIcenfCz": {
           "optxi8XAtb": "1楼",
           "optHMFQ8Gz": "五楼"
-        },
-        "fldo2xzMUS": {
-          "optfdm5m8a": "第1曲",
-          "optnhkd0PP": "常亮",
-          "optBtjQG2u": "爆闪",
-          "opt9Xtxv38": "第3曲",
-          "optZtUgPTA": "第6曲",
-          "optlmZreTq": "第4曲",
-          "optDMZSOSl": "暂停",
-          "opthscoG8m": "第2曲",
-          "optY5r0Klv": "熄灭",
-          "optjqAkdp4": "第5曲",
-          "optR2YS82p": "",
-          "optnNVCpbq": "继续播放",
-          "optOH9apyz": "慢闪",
-          "optCl4cTkB": "",
-          "optkZYei4c": "第7曲",
-          "opt3jQF3j2": "停止"
         },
         "fldJmgOtQL": {}
       },
@@ -164,74 +182,74 @@
       "duration_field_id": "fldcz5w91t",
       "duration_field_name": "持续时间",
       "field_options": {
-        "fldBr6NA7c": {
-          "optZnGmkBF": "灯光",
-          "optDrJAX0w": "曲目"
-        },
-        "fld2g7tkxc": {
-          "optke3boBl": ""
-        },
-        "fldDoBXCQX": {
-          "opt9feCbfx": "暂停",
-          "optIHBqKxv": "第4曲",
-          "optTG43e3w": "停止",
-          "optUx9KGql": "第1曲",
-          "opt9z7q84U": "第7曲",
-          "optH6bgqtn": "熄灭",
-          "optRCn0QPr": "第6曲",
-          "optXnbg0FB": "第2曲",
-          "optfJYHkie": "第5曲",
-          "optbp0LYAg": "第3曲",
-          "optH6ykVEs": "爆闪",
-          "optmWu9VaK": "慢闪",
-          "optvoyVNed": "继续播放",
-          "optmm8r9Pu": "常亮"
-        },
-        "fldOuprE7E": {
-          "optx6E8lw0": "1楼",
-          "optPOkwAgD": "五楼"
-        },
-        "fldIcenfCz": {
-          "optHMFQ8Gz": "五楼",
-          "optxi8XAtb": "1楼"
-        },
-        "fldo2xzMUS": {
-          "optfdm5m8a": "第1曲",
-          "optjqAkdp4": "第5曲",
-          "optkZYei4c": "第7曲",
-          "opthscoG8m": "第2曲",
-          "optnNVCpbq": "继续播放",
-          "optZtUgPTA": "第6曲",
-          "optnhkd0PP": "常亮",
-          "opt9Xtxv38": "第3曲",
-          "optCl4cTkB": "",
-          "optR2YS82p": "",
-          "optY5r0Klv": "熄灭",
-          "optBtjQG2u": "爆闪",
-          "optOH9apyz": "慢闪",
-          "opt3jQF3j2": "停止",
-          "optlmZreTq": "第4曲",
-          "optDMZSOSl": "暂停"
-        },
         "fldkFz0qE1": {
           "optFhUCL4T": "五楼",
           "optwk5UW7d": "1楼"
         },
         "fldwZSsv3W": {
-          "optPLVoDan": "慢闪",
-          "optm8pG7mR": "第5曲",
-          "optvgKDq4J": "停止",
           "optWKZUgdb": "继续播放",
+          "optBxDqUT5": "第2曲",
+          "optRnvQg35": "第3曲",
+          "optvgKDq4J": "停止",
+          "optXdx1Bop": "爆闪",
+          "opt7bcirUK": "常亮",
+          "optm1c5zHm": "暂停",
+          "optrExY8hH": "第4曲",
           "optxqArOkL": "熄灭",
+          "optD20gm7p": "第6曲",
           "optDYu4gEU": "第1曲",
           "optNeeq6hx": "第7曲",
-          "opt7bcirUK": "常亮",
-          "optRnvQg35": "第3曲",
-          "optBxDqUT5": "第2曲",
-          "optD20gm7p": "第6曲",
-          "optXdx1Bop": "爆闪",
-          "optm1c5zHm": "暂停",
-          "optrExY8hH": "第4曲"
+          "optm8pG7mR": "第5曲",
+          "optPLVoDan": "慢闪"
+        },
+        "fldIcenfCz": {
+          "optHMFQ8Gz": "五楼",
+          "optxi8XAtb": "1楼"
+        },
+        "fldOuprE7E": {
+          "optPOkwAgD": "五楼",
+          "optx6E8lw0": "1楼"
+        },
+        "fldo2xzMUS": {
+          "optnhkd0PP": "常亮",
+          "optBtjQG2u": "爆闪",
+          "opt3jQF3j2": "停止",
+          "optlmZreTq": "第4曲",
+          "optZtUgPTA": "第6曲",
+          "optDMZSOSl": "暂停",
+          "optY5r0Klv": "熄灭",
+          "opthscoG8m": "第2曲",
+          "optOH9apyz": "慢闪",
+          "optfdm5m8a": "第1曲",
+          "optnNVCpbq": "继续播放",
+          "optR2YS82p": "",
+          "optkZYei4c": "第7曲",
+          "opt9Xtxv38": "第3曲",
+          "optCl4cTkB": "",
+          "optjqAkdp4": "第5曲"
+        },
+        "fldBr6NA7c": {
+          "optDrJAX0w": "曲目",
+          "optZnGmkBF": "灯光"
+        },
+        "fld2g7tkxc": {
+          "optke3boBl": ""
+        },
+        "fldDoBXCQX": {
+          "optbp0LYAg": "第3曲",
+          "optvoyVNed": "继续播放",
+          "optXnbg0FB": "第2曲",
+          "optTG43e3w": "停止",
+          "opt9z7q84U": "第7曲",
+          "optH6bgqtn": "熄灭",
+          "optIHBqKxv": "第4曲",
+          "optfJYHkie": "第5曲",
+          "optmWu9VaK": "慢闪",
+          "opt9feCbfx": "暂停",
+          "optH6ykVEs": "爆闪",
+          "optRCn0QPr": "第6曲",
+          "optUx9KGql": "第1曲",
+          "optmm8r9Pu": "常亮"
         }
       },
       "subscribe_doc": true,
@@ -254,74 +272,74 @@
       "duration_field_id": "",
       "duration_field_name": "",
       "field_options": {
-        "fldBr6NA7c": {
-          "optZnGmkBF": "灯光",
-          "optDrJAX0w": "曲目"
+        "fldDoBXCQX": {
+          "optH6ykVEs": "爆闪",
+          "optXnbg0FB": "第2曲",
+          "optH6bgqtn": "熄灭",
+          "optIHBqKxv": "第4曲",
+          "optUx9KGql": "第1曲",
+          "optmWu9VaK": "慢闪",
+          "optmm8r9Pu": "常亮",
+          "optRCn0QPr": "第6曲",
+          "optvoyVNed": "继续播放",
+          "optbp0LYAg": "第3曲",
+          "optfJYHkie": "第5曲",
+          "optTG43e3w": "停止",
+          "opt9feCbfx": "暂停",
+          "opt9z7q84U": "第7曲"
+        },
+        "fldkFz0qE1": {
+          "optwk5UW7d": "1楼",
+          "optFhUCL4T": "五楼"
         },
         "fldIcenfCz": {
           "optToIjV8G": "报警灯 5楼",
           "optmw9ujJz": "报警灯 1楼"
         },
-        "fldOuprE7E": {
-          "optPOkwAgD": "五楼",
-          "optx6E8lw0": "1楼"
-        },
-        "fldwZSsv3W": {
-          "optm8pG7mR": "第5曲",
-          "optDYu4gEU": "第1曲",
-          "optBxDqUT5": "第2曲",
-          "optm1c5zHm": "暂停",
-          "optrExY8hH": "第4曲",
-          "optxqArOkL": "熄灭",
-          "opt7bcirUK": "常亮",
-          "optXdx1Bop": "爆闪",
-          "optvgKDq4J": "停止",
-          "optD20gm7p": "第6曲",
-          "optPLVoDan": "慢闪",
-          "optNeeq6hx": "第7曲",
-          "optRnvQg35": "第3曲",
-          "optWKZUgdb": "继续播放"
-        },
-        "fldkFz0qE1": {
-          "optFhUCL4T": "五楼",
-          "optwk5UW7d": "1楼"
-        },
-        "fldo2xzMUS": {
-          "optfdm5m8a": "第1曲",
-          "optjqAkdp4": "第5曲",
-          "optBtjQG2u": "爆闪",
-          "optZtUgPTA": "第6曲",
-          "optY5r0Klv": "熄灭",
-          "optkZYei4c": "第7曲",
-          "opthscoG8m": "第2曲",
-          "optlmZreTq": "第4曲",
-          "optnNVCpbq": "继续播放",
-          "optOH9apyz": "慢闪",
-          "optDMZSOSl": "暂停",
-          "optR2YS82p": "",
-          "opt9Xtxv38": "第3曲",
-          "opt3jQF3j2": "停止",
-          "optCl4cTkB": "",
-          "optnhkd0PP": "常亮"
-        },
         "fld2g7tkxc": {
           "optke3boBl": ""
         },
-        "fldDoBXCQX": {
-          "optfJYHkie": "第5曲",
-          "optbp0LYAg": "第3曲",
-          "optUx9KGql": "第1曲",
-          "optvoyVNed": "继续播放",
-          "optRCn0QPr": "第6曲",
-          "optmm8r9Pu": "常亮",
-          "optH6ykVEs": "爆闪",
-          "optIHBqKxv": "第4曲",
-          "opt9z7q84U": "第7曲",
-          "optTG43e3w": "停止",
-          "optXnbg0FB": "第2曲",
-          "optmWu9VaK": "慢闪",
-          "opt9feCbfx": "暂停",
-          "optH6bgqtn": "熄灭"
+        "fldOuprE7E": {
+          "optx6E8lw0": "1楼",
+          "optPOkwAgD": "五楼"
+        },
+        "fldo2xzMUS": {
+          "opthscoG8m": "第2曲",
+          "optR2YS82p": "",
+          "optjqAkdp4": "第5曲",
+          "optnNVCpbq": "继续播放",
+          "opt3jQF3j2": "停止",
+          "optBtjQG2u": "爆闪",
+          "opt9Xtxv38": "第3曲",
+          "optCl4cTkB": "",
+          "optnhkd0PP": "常亮",
+          "optY5r0Klv": "熄灭",
+          "optfdm5m8a": "第1曲",
+          "optlmZreTq": "第4曲",
+          "optDMZSOSl": "暂停",
+          "optOH9apyz": "慢闪",
+          "optkZYei4c": "第7曲",
+          "optZtUgPTA": "第6曲"
+        },
+        "fldBr6NA7c": {
+          "optZnGmkBF": "灯光",
+          "optDrJAX0w": "曲目"
+        },
+        "fldwZSsv3W": {
+          "optNeeq6hx": "第7曲",
+          "optrExY8hH": "第4曲",
+          "optPLVoDan": "慢闪",
+          "optBxDqUT5": "第2曲",
+          "optRnvQg35": "第3曲",
+          "opt7bcirUK": "常亮",
+          "optWKZUgdb": "继续播放",
+          "optvgKDq4J": "停止",
+          "optxqArOkL": "熄灭",
+          "optm1c5zHm": "暂停",
+          "optDYu4gEU": "第1曲",
+          "optD20gm7p": "第6曲",
+          "optXdx1Bop": "爆闪",
+          "optm8pG7mR": "第5曲"
         }
       },
       "subscribe_doc": true,

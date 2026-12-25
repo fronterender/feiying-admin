@@ -335,6 +335,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'connectPlatform') {
+    // 页面加载只触发连接检测；已连接或正在连接时直接复用，避免重复连接。
+    connectPlatform();
+    sendResponse({ ok: true, state: wsState, url: PLATFORM_WS_URL });
+    return true;
+  }
+
   if (msg.type === 'reconnectPlatform') {
     if (platformWs) platformWs.close();
     connectPlatform();

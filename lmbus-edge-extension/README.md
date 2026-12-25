@@ -12,7 +12,9 @@ Edge / Chrome Manifest V3 扩展，独立运行，不参与 platform.exe 编译�
 ws://127.0.0.1:8899/api/modules/lmbus/ws
 ```
 
-注册客户端名称为 `LMBUS Edge 扩展`。收到 platform 发来的 Supplier `update_request` 后，以查询名称 **Supplier_PurchaseInvoiceQuery** 调用：
+注册客户端名称为 `LMBUS Edge 扩展`。LMBUS 页面加载后会通知后台检测该 WebSocket；`onopen` 表示服务存在并自动完成连接、客户端注册和心跳。如果已经连接或正在连接则直接复用，服务暂不可用时按既有机制每 5 秒重试。此过程不会发起采购费用查询。
+
+收到 platform 发来的 Supplier `update_request` 后，以查询名称 **Supplier_PurchaseInvoiceQuery** 调用：
 
 ```text
 POST https://lmbusuat.leemanpaper.com/lmbusapi/purchase-service/rest/commonQueryRest/query
@@ -39,14 +41,14 @@ approveTime <= 2026-09-29T23:00:00.000Z
 
 ### 原采购费用查询
 
-保留 `PurchaseApplyCostQuery` 单页自动查询、重新查询、结果预览、复制以及 JSON / CSV 导出功能。
+保留 `PurchaseApplyCostQuery` 单页手动查询、结果预览、复制以及 JSON / CSV 导出功能。LMBUS 页面加载和扩展默认加载均不会自动发起该查询，只有点击扩展弹窗中的“手动查询”按钮才执行。
 
 ## 安装或更新
 
 1. 打开 `edge://extensions/`。
 2. 开启“开发人员模式”。
 3. 首次安装选择“加载解压缩的扩展”，选中本目录。
-4. 已安装旧版时点击该扩展卡片上的“重新加载”，确保版本为 **2.1.1**。
+4. 已安装旧版时点击该扩展卡片上的“重新加载”，确保版本为 **2.2.0**。
 5. 登录 `https://lmbusuat.leemanpaper.com`，保持登录状态；查询请求使用页面登录 Cookie。
 6. 启动本机 platform，打开扩展弹窗可查看 WebSocket 状态、查询名称和最近一次结果。
 7. 在 platform 的 LMBUS / Supplier 页签点击“更新数据”。
@@ -55,5 +57,5 @@ approveTime <= 2026-09-29T23:00:00.000Z
 
 - `manifest.json`：扩展配置。
 - `background.js`：WebSocket、Supplier 分页查询、结果合并及回推。
-- `content.js`：LMBUS 页面内的原采购费用自动查询。
+- `content.js`：LMBUS 页面加载后通知后台检测并连接 platform WebSocket，不发送业务查询。
 - `popup.html` / `popup.js` / `popup.css`：连接状态与查询结果界面。

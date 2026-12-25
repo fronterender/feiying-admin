@@ -46,7 +46,7 @@ function setStatus(t) { statusEl.textContent = t || ''; }
 // 打开时读取本地保存的结果
 chrome.runtime.sendMessage({ type: 'getResult' }, (res) => {
   chrome.runtime.sendMessage({ type: 'clearBadge' });
-  if (res) { render(res); setStatus('已载入自动查询结果'); }
+  if (res) { render(res); setStatus('已载入最近查询结果'); }
   else { renderEmpty(); }
 });
 
@@ -75,7 +75,7 @@ function render(res) {
 function renderEmpty() {
   current = null;
   outEl.classList.add('empty');
-  outEl.textContent = '尚未查询。打开 lmbusuat 页面会自动查询，或点上方按钮手动查询。';
+  outEl.textContent = '尚未查询。页面加载不会自动请求，点上方“手动查询”按钮执行。';
   actionsEl.hidden = true;
 }
 

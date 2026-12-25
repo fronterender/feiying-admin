@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use axum::{extract::Query, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -22,11 +22,46 @@ fn valid_token(value: &str) -> bool {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+struct WritebackFields {
+    #[serde(default)]
+    region_name_field_id: String,
+    #[serde(default)]
+    region_name_field_name: String,
+    #[serde(default)]
+    responsible_field_id: String,
+    #[serde(default)]
+    responsible_field_name: String,
+    #[serde(default)]
+    supervisor_field_id: String,
+    #[serde(default)]
+    supervisor_field_name: String,
+    #[serde(default)]
+    temperature_field_id: String,
+    #[serde(default)]
+    temperature_field_name: String,
+}
+
+impl WritebackFields {
+    fn complete(&self) -> bool {
+        !self.region_name_field_id.is_empty()
+            && !self.region_name_field_name.trim().is_empty()
+            && !self.responsible_field_id.is_empty()
+            && !self.responsible_field_name.trim().is_empty()
+            && !self.supervisor_field_id.is_empty()
+            && !self.supervisor_field_name.trim().is_empty()
+            && !self.temperature_field_id.is_empty()
+            && !self.temperature_field_name.trim().is_empty()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
 struct AlarmConfig {
     #[serde(default)]
     region_sync: RegionSyncConfig,
     #[serde(default)]
     area_sync: RegionSyncConfig,
+    #[serde(default)]
+    writeback: WritebackFields,
 }
 
 /// 告警灯目标独立保存，绝不回退读取飞书灯控的 region_sync 旧配置。
@@ -48,6 +83,7 @@ fn decode_config(value: Option<Value>) -> AlarmConfig {
         legacy => AlarmConfig {
             region_sync: decode_region(legacy),
             area_sync: RegionSyncConfig::default(),
+            writeback: WritebackFields::default(),
         },
     }
 }
@@ -74,10 +110,11 @@ fn load_region() -> RegionSyncConfig {
     load_alarm().region_sync
 }
 
-fn save_region(region: &RegionSyncConfig) -> Result<(), String> {
+fn save_region(region: &RegionSyncConfig, writeback: &WritebackFields) -> Result<(), String> {
     let _guard = config_lock().lock().map_err(|_| "配置锁不可用")?;
     let mut config = load_alarm();
     config.region_sync = region.clone();
+    config.writeback = writeback.clone();
     save_alarm(&config)
 }
 
@@ -104,6 +141,14 @@ struct GeoPoint {
 struct AreaRecord {
     record_id: String,
     points: Vec<GeoPoint>,
+    region_name: String,
+    responsible_ids: Vec<String>,
+    responsible_names: String,
+    supervisor_ids: Vec<String>,
+    supervisor_names: String,
+    l1_temperature: Option<f64>,
+    l2_temperature: Option<f64>,
+    l3_temperature: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -139,13 +184,111 @@ fn area_memory_json() -> Value {
 }
 
 #[derive(Clone, Default)]
+struct StartupStatus {
+    point_state: String,
+    point_message: String,
+    area_state: String,
+    area_message: String,
+    checked_at: i64,
+}
+
+fn startup_status() -> &'static RwLock<StartupStatus> {
+    static STATUS: OnceLock<RwLock<StartupStatus>> = OnceLock::new();
+    STATUS.get_or_init(|| RwLock::new(StartupStatus::default()))
+}
+
+fn startup_status_json() -> Value {
+    let status = startup_status().read().unwrap().clone();
+    json!({
+        "point_state": status.point_state,
+        "point_message": status.point_message,
+        "area_state": status.area_state,
+        "area_message": status.area_message,
+        "checked_at": status.checked_at,
+    })
+}
+
+fn set_startup_point(state: &str, message: String) {
+    let mut status = startup_status().write().unwrap();
+    status.point_state = state.into();
+    status.point_message = message;
+    status.checked_at = chrono::Utc::now().timestamp();
+}
+
+fn set_startup_area(state: &str, message: String) {
+    let mut status = startup_status().write().unwrap();
+    status.area_state = state.into();
+    status.area_message = message;
+    status.checked_at = chrono::Utc::now().timestamp();
+}
+
+const MATCH_HISTORY_LIMIT: usize = 1000;
+const UNMATCHED_TEXT: &str = "未匹配到";
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
 struct MatchStatus {
     time: i64,
     record_id: String,
     point: String,
     matched_record_id: String,
+    matched_region_name: String,
+    matched_responsible: String,
+    matched_supervisor: String,
+    matched_area: String,
+    temperature_level: String,
     result: String,
     error: String,
+}
+
+#[derive(Clone, Default)]
+struct MatchStorageStatus {
+    restored: usize,
+    load_error: String,
+    save_error: String,
+    last_saved_at: i64,
+}
+
+fn match_storage() -> &'static RwLock<MatchStorageStatus> {
+    static STORAGE: OnceLock<RwLock<MatchStorageStatus>> = OnceLock::new();
+    STORAGE.get_or_init(|| RwLock::new(MatchStorageStatus::default()))
+}
+
+#[cfg(not(test))]
+fn match_history_path() -> std::path::PathBuf {
+    crate::modules::light::data_dir().join("liman_alarm_matches.json")
+}
+
+#[cfg(test)]
+fn match_history_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "platform_liman_alarm_matches_{}.json",
+        std::process::id()
+    ))
+}
+
+fn read_match_history() -> Result<VecDeque<MatchStatus>, String> {
+    let path = match_history_path();
+    if !path.exists() {
+        return Ok(VecDeque::new());
+    }
+    let value =
+        crate::secure_store::read_json(&path).ok_or("本地匹配记录无法读取或解密，未覆盖原文件")?;
+    let mut history = serde_json::from_value::<VecDeque<MatchStatus>>(value)
+        .map_err(|_| "本地匹配记录格式错误，未覆盖原文件".to_string())?;
+    while history.len() > MATCH_HISTORY_LIMIT {
+        history.pop_back();
+    }
+    Ok(history)
+}
+
+fn write_match_history(history: &VecDeque<MatchStatus>) -> Result<(), String> {
+    let value = serde_json::to_value(history).map_err(|_| "匹配记录序列化失败".to_string())?;
+    if crate::secure_store::write_json(&match_history_path(), &value) {
+        Ok(())
+    } else {
+        Err("本地匹配记录写入失败".into())
+    }
 }
 
 fn match_status() -> &'static RwLock<MatchStatus> {
@@ -153,20 +296,79 @@ fn match_status() -> &'static RwLock<MatchStatus> {
     STATUS.get_or_init(|| RwLock::new(MatchStatus::default()))
 }
 
-fn set_match_status(status: MatchStatus) {
-    *match_status().write().unwrap() = status;
+fn match_history() -> &'static RwLock<VecDeque<MatchStatus>> {
+    static HISTORY: OnceLock<RwLock<VecDeque<MatchStatus>>> = OnceLock::new();
+    HISTORY.get_or_init(|| {
+        let history = match read_match_history() {
+            Ok(history) => {
+                match_storage().write().unwrap().restored = history.len();
+                history
+            }
+            Err(error) => {
+                match_storage().write().unwrap().load_error = error;
+                VecDeque::new()
+            }
+        };
+        RwLock::new(history)
+    })
 }
 
-fn match_status_json() -> Value {
-    let status = match_status().read().unwrap().clone();
+fn append_match_status(history: &mut VecDeque<MatchStatus>, status: MatchStatus) {
+    history.push_front(status);
+    while history.len() > MATCH_HISTORY_LIMIT {
+        history.pop_back();
+    }
+}
+
+fn restore_match_history() {
+    let latest = match_history().read().unwrap().front().cloned();
+    if let Some(latest) = latest {
+        let mut current = match_status().write().unwrap();
+        if current.time == 0 {
+            *current = latest;
+        }
+    }
+}
+
+fn set_match_status(status: MatchStatus) {
+    let mut history = match_history().write().unwrap();
+    append_match_status(&mut history, status.clone());
+    *match_status().write().unwrap() = status;
+    let load_error = match_storage().read().unwrap().load_error.clone();
+    let saved = if load_error.is_empty() {
+        write_match_history(&history)
+    } else {
+        Err(load_error)
+    };
+    drop(history);
+    let mut storage = match_storage().write().unwrap();
+    match saved {
+        Ok(()) => {
+            storage.save_error.clear();
+            storage.last_saved_at = chrono::Utc::now().timestamp();
+        }
+        Err(error) => storage.save_error = error,
+    }
+}
+
+fn match_status_value(status: &MatchStatus) -> Value {
     json!({
         "time": status.time,
         "record_id": status.record_id,
         "point": status.point,
         "matched_record_id": status.matched_record_id,
+        "matched_region_name": status.matched_region_name,
+        "matched_responsible": status.matched_responsible,
+        "matched_supervisor": status.matched_supervisor,
+        "matched_area": status.matched_area,
+        "temperature_level": status.temperature_level,
         "result": status.result,
         "error": status.error,
     })
+}
+
+fn match_status_json() -> Value {
+    match_status_value(&match_status().read().unwrap().clone())
 }
 
 const BASE: &str = "https://open.feishu.cn";
@@ -299,24 +501,99 @@ async fn ensure_subscription(region: &RegionSyncConfig) -> Result<Value, String>
     }
 }
 
+fn normalized_field_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>()
+        .replace("(人员)", "")
+        .replace("（人员）", "")
+}
+
 fn find_field<'a>(fields: &'a [Value], names: &[&str]) -> Option<&'a Value> {
     fields.iter().find(|field| {
-        let name = field["field_name"].as_str().unwrap_or("").trim();
-        names.contains(&name)
+        let name = normalized_field_name(field["field_name"].as_str().unwrap_or(""));
+        names
+            .iter()
+            .any(|candidate| normalized_field_name(candidate) == name)
     })
 }
 
-async fn populate_point_fields(region: &mut RegionSyncConfig) -> Result<(), String> {
+fn record_field<'a>(
+    fields: &'a serde_json::Map<String, Value>,
+    names: &[&str],
+) -> Option<&'a Value> {
+    fields.iter().find_map(|(name, value)| {
+        let name = normalized_field_name(name);
+        names
+            .iter()
+            .any(|candidate| normalized_field_name(candidate) == name)
+            .then_some(value)
+    })
+}
+
+async fn populate_point_fields(region: &mut RegionSyncConfig) -> Result<WritebackFields, String> {
     let fields = list_fields(region).await?;
     let point =
         find_field(&fields, &["点坐标", "点"]).ok_or("第一张表缺少“点坐标”字段（格式 x,y）")?;
     let result = find_field(&fields, &["匹配区域"]).ok_or("第一张表缺少“匹配区域”字段")?;
+    let region_name = find_field(&fields, &["区域名称"]).ok_or("第一张表缺少“区域名称”字段")?;
+    let responsible = find_field(&fields, &["区域责任人"]).ok_or("第一张表缺少“区域责任人”字段")?;
+    let supervisor =
+        find_field(&fields, &["区域上级人员"]).ok_or("第一张表缺少“区域上级人员”字段")?;
+    let temperature = find_field(&fields, &["AI识别最高温度"])
+        .ok_or("第一张表缺少“AI识别最高温度”字段")?;
+    for (field, name) in [(responsible, "区域责任人"), (supervisor, "区域上级人员")] {
+        if field["type"].as_i64() != Some(11) {
+            return Err(format!("第一张表的“{name}”必须是人员字段"));
+        }
+    }
     region.point_field_id = point["field_id"].as_str().unwrap_or("").to_string();
     region.point_field_name = point["field_name"].as_str().unwrap_or("").to_string();
     region.result_field_id = result["field_id"].as_str().unwrap_or("").to_string();
     region.result_field_name = result["field_name"].as_str().unwrap_or("").to_string();
-    if region.point_field_id.is_empty() || region.result_field_id.is_empty() {
-        return Err("点坐标或匹配区域字段缺少 field_id".into());
+    let writeback = WritebackFields {
+        region_name_field_id: region_name["field_id"].as_str().unwrap_or("").to_string(),
+        region_name_field_name: region_name["field_name"]
+            .as_str()
+            .unwrap_or("区域名称")
+            .to_string(),
+        responsible_field_id: responsible["field_id"].as_str().unwrap_or("").to_string(),
+        responsible_field_name: responsible["field_name"]
+            .as_str()
+            .unwrap_or("区域责任人")
+            .to_string(),
+        supervisor_field_id: supervisor["field_id"].as_str().unwrap_or("").to_string(),
+        supervisor_field_name: supervisor["field_name"]
+            .as_str()
+            .unwrap_or("区域上级人员")
+            .to_string(),
+        temperature_field_id: temperature["field_id"].as_str().unwrap_or("").to_string(),
+        temperature_field_name: temperature["field_name"]
+            .as_str()
+            .unwrap_or("AI识别最高温度")
+            .to_string(),
+    };
+    if region.point_field_id.is_empty()
+        || region.result_field_id.is_empty()
+        || !writeback.complete()
+    {
+        return Err("点坐标或回写目标字段缺少 field_id".into());
+    }
+    Ok(writeback)
+}
+
+async fn validate_area_fields(region: &RegionSyncConfig) -> Result<(), String> {
+    let fields = list_fields(region).await?;
+    find_field(&fields, &["区域名称"]).ok_or("第二张表缺少“区域名称”字段")?;
+    let responsible = find_field(&fields, &["责任人"]).ok_or("第二张表缺少“责任人”人员字段")?;
+    let supervisor = find_field(&fields, &["上级"]).ok_or("第二张表缺少“上级”人员字段")?;
+    for name in ["L1特级", "L2高级", "L3中级"] {
+        find_field(&fields, &[name]).ok_or_else(|| format!("第二张表缺少“{name}”字段"))?;
+    }
+    for (field, name) in [(responsible, "责任人"), (supervisor, "上级")] {
+        if field["type"].as_i64() != Some(11) {
+            return Err(format!("第二张表的“{name}”必须是人员字段"));
+        }
     }
     Ok(())
 }
@@ -358,6 +635,116 @@ fn value_text(value: &Value) -> String {
             String::new()
         }
     }
+}
+
+fn temperature_number(value: &Value) -> Option<f64> {
+    value_text(value)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+}
+
+fn temperature_level(point_temperature: Option<&Value>, area: &AreaRecord) -> String {
+    let Some(temperature) = point_temperature.and_then(temperature_number) else {
+        return "暂无".into();
+    };
+    for (threshold, level) in [
+        (area.l1_temperature, "L1特级"),
+        (area.l2_temperature, "L2高级"),
+        (area.l3_temperature, "L3中级"),
+    ] {
+        if threshold.is_some_and(|threshold| temperature >= threshold) {
+            return level.into();
+        }
+    }
+    "暂无".into()
+}
+
+fn personnel_ids(value: &Value) -> Vec<String> {
+    fn collect(value: &Value, output: &mut Vec<String>) {
+        match value {
+            Value::String(text) => {
+                let text = text.trim();
+                if (text.starts_with('[') && text.ends_with(']'))
+                    || (text.starts_with('{') && text.ends_with('}'))
+                {
+                    if let Ok(decoded) = serde_json::from_str::<Value>(text) {
+                        collect(&decoded, output);
+                        return;
+                    }
+                }
+                if !text.is_empty() {
+                    output.push(text.to_string());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, output);
+                }
+            }
+            Value::Object(object) => {
+                for key in ["id", "open_id", "user_id", "union_id"] {
+                    if let Some(id) = object.get(key).and_then(Value::as_str) {
+                        if !id.trim().is_empty() {
+                            output.push(id.trim().to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut output = Vec::new();
+    collect(value, &mut output);
+    let mut seen = HashSet::new();
+    output.retain(|id| seen.insert(id.clone()));
+    output
+}
+
+fn personnel_names(value: &Value) -> String {
+    fn collect(value: &Value, output: &mut Vec<String>) {
+        match value {
+            Value::String(text) => {
+                let text = text.trim();
+                if (text.starts_with('[') && text.ends_with(']'))
+                    || (text.starts_with('{') && text.ends_with('}'))
+                {
+                    if let Ok(decoded) = serde_json::from_str::<Value>(text) {
+                        collect(&decoded, output);
+                        return;
+                    }
+                }
+                if !text.is_empty() {
+                    output.push(text.to_string());
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, output);
+                }
+            }
+            Value::Object(object) => {
+                for key in ["name", "en_name", "id", "open_id", "user_id", "union_id"] {
+                    if let Some(name) = object.get(key).and_then(Value::as_str) {
+                        if !name.trim().is_empty() {
+                            output.push(name.trim().to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut output = Vec::new();
+    collect(value, &mut output);
+    let mut seen = HashSet::new();
+    output.retain(|name| seen.insert(name.clone()));
+    output.join("、")
 }
 
 fn parse_xy(text: &str) -> Result<(f64, f64), String> {
@@ -425,6 +812,24 @@ fn parse_area_records(records: &[Value]) -> (Vec<AreaRecord>, usize) {
         output.push(AreaRecord {
             record_id: record["record_id"].as_str().unwrap_or("").to_string(),
             points,
+            region_name: record_field(fields, &["区域名称"])
+                .map(value_text)
+                .unwrap_or_default(),
+            responsible_ids: record_field(fields, &["责任人"])
+                .map(personnel_ids)
+                .unwrap_or_default(),
+            responsible_names: record_field(fields, &["责任人"])
+                .map(personnel_names)
+                .unwrap_or_default(),
+            supervisor_ids: record_field(fields, &["上级"])
+                .map(personnel_ids)
+                .unwrap_or_default(),
+            supervisor_names: record_field(fields, &["上级"])
+                .map(personnel_names)
+                .unwrap_or_default(),
+            l1_temperature: record_field(fields, &["L1特级"]).and_then(temperature_number),
+            l2_temperature: record_field(fields, &["L2高级"]).and_then(temperature_number),
+            l3_temperature: record_field(fields, &["L3中级"]).and_then(temperature_number),
         });
     }
     (output, invalid)
@@ -463,12 +868,54 @@ fn point_in_area(point: (f64, f64), polygon: &[GeoPoint]) -> bool {
     inside
 }
 
+fn area_match_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .saturating_add(1)
+}
+
+/// 按区域索引分片并行计算；汇合后选择最小索引，保持区域表首个命中的优先级。
+fn match_area_parallel(
+    records: &[AreaRecord],
+    point: (f64, f64),
+) -> Result<Option<AreaRecord>, String> {
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let workers = area_match_thread_count();
+    let first_index = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            handles.push(scope.spawn(move || {
+                (worker..records.len())
+                    .step_by(workers)
+                    .find(|&index| point_in_area(point, &records[index].points))
+            }));
+        }
+        let mut first = None;
+        for handle in handles {
+            let found = handle
+                .join()
+                .map_err(|_| "区域匹配线程异常终止".to_string())?;
+            if let Some(index) = found {
+                if first.is_none_or(|current| index < current) {
+                    first = Some(index);
+                }
+            }
+        }
+        Ok::<Option<usize>, String>(first)
+    })?;
+    Ok(first_index.map(|index| records[index].clone()))
+}
+
 fn area_text(points: &[GeoPoint]) -> String {
-    points
+    let coordinates = points
         .iter()
         .map(|point| format!("({},{})", point.lon_text, point.lat_text))
         .collect::<Vec<_>>()
-        .join(",")
+        .join(",");
+    format!("[{coordinates}]")
 }
 
 fn area_refresh_lock() -> &'static tokio::sync::Mutex<()> {
@@ -522,14 +969,81 @@ async fn refresh_saved_area() -> Result<Value, String> {
     refresh_area_memory_locked(&area).await
 }
 
-pub fn spawn_restore_area() {
+async fn recover_point_on_startup() -> Result<String, String> {
+    let mut region = load_region();
+    // 先读取字段，确认凭证仍有数据表权限并恢复五个回写相关字段的映射。
+    let writeback = populate_point_fields(&mut region)
+        .await
+        .map_err(|error| format!("点坐标表权限或字段检查失败：{error}"))?;
+    // ensure_subscription 先查询；仅订阅已失效或不存在时自动补订阅。
+    let subscription = ensure_subscription(&region)
+        .await
+        .map_err(|error| format!("点坐标表订阅检查失败：{error}"))?;
+    let message = if subscription["changed"].as_bool().unwrap_or(false) {
+        "启动检查完成，已自动补订阅，点坐标匹配任务已运行".to_string()
+    } else {
+        "权限和订阅正常，点坐标匹配任务已自动运行".to_string()
+    };
+    region.last_sync = chrono::Utc::now().timestamp();
+    region.last_result = message.clone();
+    save_region(&region, &writeback)?;
+    Ok(message)
+}
+
+async fn recover_area_on_startup() -> Result<String, String> {
     let area = load_area();
-    if area.app_token.trim().is_empty() || area.table_id.trim().is_empty() {
+    validate_area_fields(&area)
+        .await
+        .map_err(|error| format!("区域坐标表权限或字段检查失败：{error}"))?;
+    let subscription = ensure_subscription(&area)
+        .await
+        .map_err(|error| format!("区域坐标表订阅检查失败：{error}"))?;
+    let memory = refresh_area_memory(&area).await?;
+    let count = memory["record_count"].as_u64().unwrap_or(0);
+    Ok(if subscription["changed"].as_bool().unwrap_or(false) {
+        format!("启动检查完成，已自动补订阅并加载 {count} 条有效区域，任务已运行")
+    } else {
+        format!("权限和订阅正常，已自动加载 {count} 条有效区域，任务已运行")
+    })
+}
+
+/// 启动时自动恢复双表任务，无需重新打开页面或手工点击订阅。
+pub fn spawn_startup_recovery() {
+    // 无论双表是否已配置，都先恢复本地匹配历史供页面查询。
+    restore_match_history();
+    let config = load_alarm();
+    let point_configured = !config.region_sync.app_token.trim().is_empty()
+        && !config.region_sync.table_id.trim().is_empty();
+    let area_configured = !config.area_sync.app_token.trim().is_empty()
+        && !config.area_sync.table_id.trim().is_empty();
+    if !point_configured && !area_configured {
         return;
     }
-    tokio::spawn(async {
-        if let Err(error) = refresh_saved_area().await {
-            eprintln!("理文告警灯区域快照恢复失败：{error}");
+    tokio::spawn(async move {
+        if point_configured {
+            set_startup_point("checking", "正在检查点坐标表权限和订阅状态…".into());
+            match recover_point_on_startup().await {
+                Ok(message) => set_startup_point("ready", message),
+                Err(error) => {
+                    eprintln!("理文告警灯点坐标表启动恢复失败：{error}");
+                    set_startup_point("error", error);
+                }
+            }
+        } else {
+            set_startup_point("not_configured", "尚未设置点坐标表".into());
+        }
+
+        if area_configured {
+            set_startup_area("checking", "正在检查区域坐标表权限、订阅及记录…".into());
+            match recover_area_on_startup().await {
+                Ok(message) => set_startup_area("ready", message),
+                Err(error) => {
+                    eprintln!("理文告警灯区域坐标表启动恢复失败：{error}");
+                    set_startup_area("error", error);
+                }
+            }
+        } else {
+            set_startup_area("not_configured", "尚未设置区域坐标表".into());
         }
     });
 }
@@ -589,6 +1103,7 @@ pub async fn config() -> Json<ApiResponse<Value>> {
         "region_sync": config.region_sync,
         "area_sync": config.area_sync,
         "area_memory": area_memory_json(),
+        "startup": startup_status_json(),
         "last_match": match_status_json(),
     }))
 }
@@ -666,9 +1181,10 @@ pub async fn subscribe(Json(input): Json<SubscribeRequest>) -> Json<ApiResponse<
         Ok(value) => value,
         Err(error) => return ApiResponse::fail(format!("记录变更订阅失败：{error}")),
     };
-    if let Err(error) = populate_point_fields(&mut region).await {
-        return ApiResponse::fail(format!("第一张表字段检查失败：{error}"));
-    }
+    let writeback = match populate_point_fields(&mut region).await {
+        Ok(fields) => fields,
+        Err(error) => return ApiResponse::fail(format!("第一张表字段检查失败：{error}")),
+    };
 
     // 只有远端确认订阅后才保存展示目标；查询或订阅失败不会留下新配置。
     region.last_sync = chrono::Utc::now().timestamp();
@@ -677,7 +1193,7 @@ pub async fn subscribe(Json(input): Json<SubscribeRequest>) -> Json<ApiResponse<
     } else {
         "当前多维表格已订阅，等待记录变更推送".into()
     };
-    if let Err(error) = save_region(&region) {
+    if let Err(error) = save_region(&region, &writeback) {
         return ApiResponse::fail(format!("订阅已完成，但配置保存失败：{error}"));
     }
     ApiResponse::ok(json!({
@@ -700,6 +1216,9 @@ pub async fn subscribe_area(Json(input): Json<SubscribeRequest>) -> Json<ApiResp
         Ok(value) => value,
         Err(error) => return ApiResponse::fail(format!("区域坐标表订阅失败：{error}")),
     };
+    if let Err(error) = validate_area_fields(&area).await {
+        return ApiResponse::fail(format!("区域坐标表字段检查失败：{error}"));
+    }
     let memory = match refresh_area_memory(&area).await {
         Ok(memory) => memory,
         Err(error) => return ApiResponse::fail(format!("区域坐标表全量加载失败：{error}")),
@@ -811,12 +1330,31 @@ fn field_values_by_id(value: &Value) -> HashMap<String, Value> {
         .unwrap_or_default()
 }
 
+fn point_value_if_changed<'a>(
+    before: &HashMap<String, Value>,
+    after: &'a HashMap<String, Value>,
+    point_field_id: &str,
+) -> Option<&'a Value> {
+    let value = after.get(point_field_id)?;
+    // 新增记录时 before 不含该字段；已有记录则只有新旧值不同才触发。
+    if before.get(point_field_id) == Some(value) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 fn record_match_error(region: &RegionSyncConfig, record_id: String, point: String, error: String) {
     set_match_status(MatchStatus {
         time: chrono::Utc::now().timestamp(),
         record_id,
         point,
         matched_record_id: String::new(),
+        matched_region_name: String::new(),
+        matched_responsible: String::new(),
+        matched_supervisor: String::new(),
+        matched_area: String::new(),
+        temperature_level: String::new(),
         result: String::new(),
         error: if error.contains("记录 ID") {
             error
@@ -826,34 +1364,101 @@ fn record_match_error(region: &RegionSyncConfig, record_id: String, point: Strin
     });
 }
 
-async fn write_matched_area(
-    region: &RegionSyncConfig,
-    record_id: &str,
-    text: &str,
-) -> Result<(), String> {
-    let token = access_token(region).await?;
-    let field_name = if region.result_field_name.trim().is_empty() {
+fn personnel_field_value(ids: &[String]) -> Value {
+    Value::Array(ids.iter().map(|id| json!({ "id": id })).collect())
+}
+
+fn point_result_field_name(region: &RegionSyncConfig) -> &str {
+    if region.result_field_name.trim().is_empty() {
         "匹配区域"
     } else {
         region.result_field_name.trim()
-    };
+    }
+}
+
+fn matched_write_fields(
+    region: &RegionSyncConfig,
+    writeback: &WritebackFields,
+    area: &AreaRecord,
+    text: &str,
+) -> Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        point_result_field_name(region).to_string(),
+        Value::String(text.to_string()),
+    );
+    fields.insert(
+        writeback.region_name_field_name.clone(),
+        Value::String(area.region_name.clone()),
+    );
+    fields.insert(
+        writeback.responsible_field_name.clone(),
+        personnel_field_value(&area.responsible_ids),
+    );
+    fields.insert(
+        writeback.supervisor_field_name.clone(),
+        personnel_field_value(&area.supervisor_ids),
+    );
+    Value::Object(fields)
+}
+
+fn unmatched_write_fields(region: &RegionSyncConfig) -> Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert(
+        point_result_field_name(region).to_string(),
+        Value::String(UNMATCHED_TEXT.to_string()),
+    );
+    Value::Object(fields)
+}
+
+async fn write_point_fields(
+    region: &RegionSyncConfig,
+    record_id: &str,
+    fields: Value,
+) -> Result<(), String> {
+    let token = access_token(region).await?;
     let url = format!(
         "{BASE}/open-apis/bitable/v1/apps/{}/tables/{}/records/{record_id}",
         region.app_token.trim(),
         region.table_id.trim()
     );
-    call(client()?.put(url).bearer_auth(token).json(&json!({
-        "fields": { field_name: text }
-    })))
+    call(
+        client()?
+            .put(url)
+            .bearer_auth(token)
+            .json(&json!({ "fields": fields })),
+    )
     .await?;
     Ok(())
 }
 
+async fn write_matched_record(
+    region: &RegionSyncConfig,
+    writeback: &WritebackFields,
+    record_id: &str,
+    area: &AreaRecord,
+    text: &str,
+) -> Result<(), String> {
+    write_point_fields(
+        region,
+        record_id,
+        matched_write_fields(region, writeback, area, text),
+    )
+    .await
+}
+
 async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
-    if region.point_field_id.trim().is_empty() || region.result_field_id.trim().is_empty() {
-        if let Err(error) = populate_point_fields(&mut region).await {
-            record_match_error(&region, String::new(), String::new(), error);
-            return;
+    let mut writeback = load_alarm().writeback;
+    if region.point_field_id.trim().is_empty()
+        || region.result_field_id.trim().is_empty()
+        || !writeback.complete()
+    {
+        match populate_point_fields(&mut region).await {
+            Ok(fields) => writeback = fields,
+            Err(error) => {
+                record_match_error(&region, String::new(), String::new(), error);
+                return;
+            }
         }
     }
     let Some(actions) = payload
@@ -865,13 +1470,11 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
     for action in actions {
         let after = field_values_by_id(&action["after_value"]);
         let before = field_values_by_id(&action["before_value"]);
-        let Some(after_point) = after.get(&region.point_field_id) else {
+        // 新增记录或已有记录的点坐标发生变化时触发；其他字段变化及回写事件直接跳过。
+        let Some(after_point) = point_value_if_changed(&before, &after, &region.point_field_id)
+        else {
             continue;
         };
-        // 回写“匹配区域”产生的事件不会再次进入匹配，因为点字段新旧值一致。
-        if before.get(&region.point_field_id) == Some(after_point) {
-            continue;
-        }
         let record_id = event_record_id(action);
         if record_id.is_empty() {
             record_match_error(
@@ -900,50 +1503,182 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                 continue;
             }
         }
-        let memory = area_memory().read().unwrap().clone();
-        let matched = memory
-            .records
-            .iter()
-            .find(|area| point_in_area(point, &area.points));
+        let records = area_memory().read().unwrap().records.clone();
+        let matched =
+            match tokio::task::spawn_blocking(move || match_area_parallel(&records, point)).await {
+                Ok(Ok(matched)) => matched,
+                Ok(Err(error)) => {
+                    record_match_error(&region, record_id, point_text, error);
+                    continue;
+                }
+                Err(error) => {
+                    record_match_error(
+                        &region,
+                        record_id,
+                        point_text,
+                        format!("区域匹配任务执行失败：{error}"),
+                    );
+                    continue;
+                }
+            };
         let Some(area) = matched else {
-            set_match_status(MatchStatus {
-                time: chrono::Utc::now().timestamp(),
-                record_id,
-                point: point_text,
-                matched_record_id: String::new(),
-                result: "未匹配到区域，未修改第一张表".into(),
-                error: String::new(),
-            });
+            let current = after
+                .get(&region.result_field_id)
+                .map(value_text)
+                .unwrap_or_default();
+            if current == UNMATCHED_TEXT {
+                set_match_status(MatchStatus {
+                    time: chrono::Utc::now().timestamp(),
+                    record_id,
+                    point: point_text,
+                    matched_record_id: String::new(),
+                    matched_region_name: String::new(),
+                    matched_responsible: String::new(),
+                    matched_supervisor: String::new(),
+                    matched_area: UNMATCHED_TEXT.into(),
+                    temperature_level: String::new(),
+                    result: "未匹配到区域，匹配区域已为“未匹配到”，无需重复回写".into(),
+                    error: String::new(),
+                });
+                continue;
+            }
+            let result =
+                write_point_fields(&region, &record_id, unmatched_write_fields(&region)).await;
+            match result {
+                Ok(()) => set_match_status(MatchStatus {
+                    time: chrono::Utc::now().timestamp(),
+                    record_id,
+                    point: point_text,
+                    matched_record_id: String::new(),
+                    matched_region_name: String::new(),
+                    matched_responsible: String::new(),
+                    matched_supervisor: String::new(),
+                    matched_area: UNMATCHED_TEXT.into(),
+                    temperature_level: String::new(),
+                    result: "未匹配到区域，已将第一张表的匹配区域写为“未匹配到”".into(),
+                    error: String::new(),
+                }),
+                Err(error) => set_match_status(MatchStatus {
+                    time: chrono::Utc::now().timestamp(),
+                    record_id,
+                    point: point_text,
+                    matched_record_id: String::new(),
+                    matched_region_name: String::new(),
+                    matched_responsible: String::new(),
+                    matched_supervisor: String::new(),
+                    matched_area: UNMATCHED_TEXT.into(),
+                    temperature_level: String::new(),
+                    result: "未匹配到区域，但匹配区域回写失败".into(),
+                    error,
+                }),
+            }
             continue;
         };
         let text = area_text(&area.points);
+        let matched_temperature_level = temperature_level(
+            after.get(&writeback.temperature_field_id),
+            &area,
+        );
         let current = after
             .get(&region.result_field_id)
             .map(value_text)
             .unwrap_or_default();
-        if current == text {
+        let current_region_name = after
+            .get(&writeback.region_name_field_id)
+            .map(value_text)
+            .unwrap_or_default();
+        let current_responsible = after
+            .get(&writeback.responsible_field_id)
+            .map(personnel_ids)
+            .unwrap_or_default();
+        let current_supervisor = after
+            .get(&writeback.supervisor_field_id)
+            .map(personnel_ids)
+            .unwrap_or_default();
+        if current == text
+            && current_region_name == area.region_name
+            && current_responsible == area.responsible_ids
+            && current_supervisor == area.supervisor_ids
+        {
             set_match_status(MatchStatus {
                 time: chrono::Utc::now().timestamp(),
                 record_id,
                 point: point_text,
                 matched_record_id: area.record_id.clone(),
-                result: "匹配区域未变化，无需重复回写".into(),
+                matched_region_name: area.region_name.clone(),
+                matched_responsible: area.responsible_names.clone(),
+                matched_supervisor: area.supervisor_names.clone(),
+                matched_area: text.clone(),
+                temperature_level: matched_temperature_level.clone(),
+                result: "区域名称、人员及匹配区域均未变化，无需重复回写".into(),
                 error: String::new(),
             });
             continue;
         }
-        match write_matched_area(&region, &record_id, &text).await {
+        match write_matched_record(&region, &writeback, &record_id, &area, &text).await {
             Ok(()) => set_match_status(MatchStatus {
                 time: chrono::Utc::now().timestamp(),
                 record_id,
                 point: point_text,
                 matched_record_id: area.record_id.clone(),
-                result: format!("已回写匹配区域：{text}"),
+                matched_region_name: area.region_name.clone(),
+                matched_responsible: area.responsible_names.clone(),
+                matched_supervisor: area.supervisor_names.clone(),
+                matched_area: text.clone(),
+                temperature_level: matched_temperature_level.clone(),
+                result: format!("已回写区域名称、责任人、上级及匹配区域：{text}"),
                 error: String::new(),
             }),
-            Err(error) => record_match_error(&region, record_id, point_text, error),
+            Err(error) => set_match_status(MatchStatus {
+                time: chrono::Utc::now().timestamp(),
+                record_id,
+                point: point_text,
+                matched_record_id: area.record_id.clone(),
+                matched_region_name: area.region_name.clone(),
+                matched_responsible: area.responsible_names.clone(),
+                matched_supervisor: area.supervisor_names.clone(),
+                matched_area: text.clone(),
+                temperature_level: matched_temperature_level.clone(),
+                result: "已匹配区域，但区域名称、人员或匹配区域回写失败".into(),
+                error,
+            }),
         }
     }
+}
+
+/// 最近匹配结果，最新的在前。本地最多保留 1000 条，页面默认读取最近 100 条。
+pub async fn match_logs(Query(query): Query<Value>) -> Json<ApiResponse<Value>> {
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .clamp(1, 200) as usize;
+    let (items, total) = {
+        let history = match_history().read().unwrap();
+        (
+            history
+                .iter()
+                .take(limit)
+                .map(match_status_value)
+                .collect::<Vec<_>>(),
+            history.len(),
+        )
+    };
+    let storage = match_storage().read().unwrap().clone();
+    let storage_error = if storage.load_error.is_empty() {
+        storage.save_error.clone()
+    } else {
+        storage.load_error.clone()
+    };
+    ApiResponse::ok(json!({
+        "items": items,
+        "total": total,
+        "retention": MATCH_HISTORY_LIMIT,
+        "persisted": storage_error.is_empty(),
+        "storage_error": storage_error,
+        "restored": storage.restored,
+        "last_saved_at": storage.last_saved_at,
+    }))
 }
 
 /// 查看当前区域判定目标的推送。原始推送由 ws_relay 统一逐次记录，这里按
@@ -1040,7 +1775,7 @@ mod tests {
             .unwrap();
         let ensure = code.find("ensure_subscription(&region)").unwrap();
         let fields = code.find("populate_point_fields(&mut region)").unwrap();
-        let save = code.find("save_region(&region)").unwrap();
+        let save = code.find("save_region(&region, &writeback)").unwrap();
         assert!(ensure < fields && fields < save);
     }
 
@@ -1060,10 +1795,136 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovers_permissions_subscriptions_and_tasks() {
+        let code = include_str!("liman_alarm.rs");
+        let point = code
+            .split("async fn recover_point_on_startup()")
+            .nth(1)
+            .unwrap()
+            .split("async fn recover_area_on_startup()")
+            .next()
+            .unwrap();
+        let permission = point.find("populate_point_fields(&mut region)").unwrap();
+        let subscription = point.find("ensure_subscription(&region)").unwrap();
+        assert!(permission < subscription);
+        assert!(point.contains("save_region(&region, &writeback)"));
+
+        let area = code
+            .split("async fn recover_area_on_startup()")
+            .nth(1)
+            .unwrap()
+            .split("pub fn spawn_startup_recovery()")
+            .next()
+            .unwrap();
+        let permission = area.find("validate_area_fields(&area)").unwrap();
+        let subscription = area.find("ensure_subscription(&area)").unwrap();
+        let refresh = area.find("refresh_area_memory(&area)").unwrap();
+        assert!(permission < subscription && subscription < refresh);
+
+        let startup = code
+            .split("pub fn spawn_startup_recovery()")
+            .nth(1)
+            .unwrap();
+        assert!(startup.contains("restore_match_history()"));
+        assert!(startup.contains("tokio::spawn"));
+        assert!(startup.contains("recover_point_on_startup().await"));
+        assert!(startup.contains("recover_area_on_startup().await"));
+        assert!(include_str!("../main.rs").contains("spawn_startup_recovery()"));
+    }
+
+    #[test]
+    fn point_field_triggers_only_when_added_or_changed() {
+        let after = field_values_by_id(&json!([
+            {"field_id":"point","field_value":"12,221"}
+        ]));
+        let empty = HashMap::new();
+        assert!(point_value_if_changed(&empty, &after, "point").is_some());
+
+        let old = field_values_by_id(&json!([
+            {"field_id":"point","field_value":"12,22"}
+        ]));
+        assert!(point_value_if_changed(&old, &after, "point").is_some());
+        assert!(point_value_if_changed(&after, &after, "point").is_none());
+        assert!(point_value_if_changed(&empty, &empty, "point").is_none());
+    }
+
+    #[test]
+    fn match_history_keeps_newest_results_with_area_coordinates() {
+        let mut history = VecDeque::new();
+        for index in 0..1005 {
+            append_match_status(
+                &mut history,
+                MatchStatus {
+                    time: index,
+                    record_id: format!("rec_point_{index}"),
+                    point: "5,5".into(),
+                    matched_record_id: "rec_area_1".into(),
+                    matched_region_name: "测试区域".into(),
+                    matched_responsible: "负责人甲、负责人乙".into(),
+                    matched_supervisor: "上级甲".into(),
+                    matched_area: "[(0,0),(10,0),(10,10),(0,10)]".into(),
+                    temperature_level: "L2高级".into(),
+                    result: "已回写匹配区域".into(),
+                    error: String::new(),
+                },
+            );
+        }
+        assert_eq!(history.len(), MATCH_HISTORY_LIMIT);
+        assert_eq!(history.front().unwrap().time, 1004);
+        assert_eq!(history.back().unwrap().time, 5);
+        let value = match_status_value(history.front().unwrap());
+        assert_eq!(value["point"], "5,5");
+        assert_eq!(value["matched_record_id"], "rec_area_1");
+        assert_eq!(value["matched_region_name"], "测试区域");
+        assert_eq!(value["matched_responsible"], "负责人甲、负责人乙");
+        assert_eq!(value["matched_supervisor"], "上级甲");
+        assert_eq!(value["matched_area"], "[(0,0),(10,0),(10,10),(0,10)]");
+        assert_eq!(value["temperature_level"], "L2高级");
+    }
+
+    #[test]
+    fn match_history_persists_and_restores_latest_first() {
+        let path = match_history_path();
+        let _ = std::fs::remove_file(&path);
+        let mut history = VecDeque::new();
+        for time in [1, 2] {
+            append_match_status(
+                &mut history,
+                MatchStatus {
+                    time,
+                    record_id: format!("rec_point_{time}"),
+                    point: "5,5".into(),
+                    matched_record_id: "rec_area_1".into(),
+                    matched_region_name: "测试区域".into(),
+                    matched_responsible: "负责人甲".into(),
+                    matched_supervisor: "上级甲".into(),
+                    matched_area: "[(0,0),(10,0),(10,10)]".into(),
+                    temperature_level: if time == 2 { "L1特级".into() } else { "暂无".into() },
+                    result: "已回写".into(),
+                    error: String::new(),
+                },
+            );
+        }
+        write_match_history(&history).unwrap();
+        assert!(path.exists());
+        let restored = read_match_history().unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.front().unwrap().time, 2);
+        assert_eq!(restored.front().unwrap().matched_region_name, "测试区域");
+        assert_eq!(restored.front().unwrap().temperature_level, "L1特级");
+        assert_eq!(restored.back().unwrap().temperature_level, "暂无");
+        assert_eq!(restored.back().unwrap().time, 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn geometry_matches_inside_outside_and_boundary() {
         let records = vec![json!({
             "record_id": "rec_area_1",
             "fields": {
+                "区域名称": "测试区域",
+                "责任人 (人员 )": [{"id":"ou_owner_1","name":"负责人甲"},{"id":"ou_owner_2","name":"负责人乙"}],
+                "上级 (人员 )": [{"open_id":"ou_manager_1","name":"上级甲"}],
                 "经度1": "0", "维度1": "0",
                 "经度2": "10", "维度2": "0",
                 "经度3": "10", "维度3": "10",
@@ -1073,10 +1934,45 @@ mod tests {
         let (areas, invalid) = parse_area_records(&records);
         assert_eq!(invalid, 0);
         assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].region_name, "测试区域");
+        assert_eq!(areas[0].responsible_ids, vec!["ou_owner_1", "ou_owner_2"]);
+        assert_eq!(areas[0].responsible_names, "负责人甲、负责人乙");
+        assert_eq!(areas[0].supervisor_ids, vec!["ou_manager_1"]);
+        assert_eq!(areas[0].supervisor_names, "上级甲");
         assert!(point_in_area((5.0, 5.0), &areas[0].points));
         assert!(point_in_area((0.0, 5.0), &areas[0].points));
         assert!(!point_in_area((15.0, 5.0), &areas[0].points));
-        assert_eq!(area_text(&areas[0].points), "(0,0),(10,0),(10,10),(0,10)");
+        assert_eq!(area_text(&areas[0].points), "[(0,0),(10,0),(10,10),(0,10)]");
+    }
+
+    #[test]
+    fn parallel_matching_uses_core_plus_one_and_preserves_first_hit() {
+        let expected_threads = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            + 1;
+        assert_eq!(area_match_thread_count(), expected_threads);
+
+        let source = vec![
+            json!({"record_id":"rec_first","fields":{
+                "区域名称":"第一命中区域",
+                "经度1":0,"维度1":0,"经度2":10,"维度2":0,
+                "经度3":10,"维度3":10,"经度4":0,"维度4":10
+            }}),
+            json!({"record_id":"rec_second","fields":{
+                "区域名称":"第二命中区域",
+                "经度1":0,"维度1":0,"经度2":10,"维度2":0,
+                "经度3":10,"维度3":10,"经度4":0,"维度4":10
+            }}),
+        ];
+        let (areas, invalid) = parse_area_records(&source);
+        assert_eq!(invalid, 0);
+        let matched = match_area_parallel(&areas, (5.0, 5.0))
+            .unwrap()
+            .expect("两个重叠区域都应命中第一条");
+        assert_eq!(matched.record_id, "rec_first");
+        assert!(match_area_parallel(&areas, (15.0, 5.0)).unwrap().is_none());
+        assert!(match_area_parallel(&[], (5.0, 5.0)).unwrap().is_none());
     }
 
     #[test]
@@ -1094,7 +1990,65 @@ mod tests {
         assert_eq!(invalid, 1);
         assert_eq!(
             area_text(&areas[0].points),
-            "(113.0,23.0),(114.0,23.0),(114.0,24.0)"
+            "[(113.0,23.0),(114.0,23.0),(114.0,24.0)]"
+        );
+    }
+
+    #[test]
+    fn matched_writeback_contains_name_people_and_bracketed_area() {
+        let region = RegionSyncConfig {
+            result_field_name: "匹配区域".into(),
+            ..Default::default()
+        };
+        let writeback = WritebackFields {
+            region_name_field_id: "name_id".into(),
+            region_name_field_name: "区域名称".into(),
+            responsible_field_id: "responsible_id".into(),
+            responsible_field_name: "区域责任人".into(),
+            supervisor_field_id: "supervisor_id".into(),
+            supervisor_field_name: "区域上级人员".into(),
+            temperature_field_id: "temperature_id".into(),
+            temperature_field_name: "AI识别最高温度".into(),
+        };
+        let area = AreaRecord {
+            record_id: "rec_area_1".into(),
+            points: Vec::new(),
+            region_name: "测试区域".into(),
+            responsible_ids: vec!["ou_owner_1".into(), "ou_owner_2".into()],
+            responsible_names: "负责人甲、负责人乙".into(),
+            supervisor_ids: vec!["ou_manager_1".into()],
+            supervisor_names: "上级甲".into(),
+        };
+        let fields = matched_write_fields(&region, &writeback, &area, "[(0,0),(1,0),(1,1)]");
+        assert_eq!(fields["区域名称"], "测试区域");
+        assert_eq!(
+            fields["区域责任人"],
+            json!([{"id":"ou_owner_1"},{"id":"ou_owner_2"}])
+        );
+        assert_eq!(fields["区域上级人员"], json!([{"id":"ou_manager_1"}]));
+        assert_eq!(fields["匹配区域"], "[(0,0),(1,0),(1,1)]");
+        assert_eq!(
+            personnel_ids(&json!(
+                "[{\"id\":\"ou_1\"},{\"open_id\":\"ou_2\"},{\"id\":\"ou_1\"}]"
+            )),
+            vec!["ou_1", "ou_2"]
+        );
+    }
+
+    #[test]
+    fn unmatched_writeback_marks_only_the_result_field() {
+        let region = RegionSyncConfig::default();
+        let fields = unmatched_write_fields(&region);
+        assert_eq!(fields, json!({"匹配区域":"未匹配到"}));
+        assert_eq!(fields.as_object().unwrap().len(), 1);
+
+        let custom = RegionSyncConfig {
+            result_field_name: "自定义匹配结果".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            unmatched_write_fields(&custom),
+            json!({"自定义匹配结果":"未匹配到"})
         );
     }
 
