@@ -321,6 +321,21 @@ fn relative_chain(base: &std::path::Path, dir: &std::path::Path) -> Option<Vec<S
     Some(chain)
 }
 
+/// 清洗云盘文件夹名的非法字符（`\ / : * ? " < > |` 替换为下划线），并去掉首尾空格与点。
+fn clean_folder_segment(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    s.trim().trim_matches('.').to_string()
+}
+
 fn fs_scan_dir(
     dir: &std::path::Path,
     root_name: &str,
@@ -401,7 +416,8 @@ pub async fn fs_scan(
     }
     let mut entries: Vec<Entry> = Vec::new();
     let result = async {
-        // 基准目录（选择器当前定位的那层）：云端以它为根，保留其下选中链的层级。
+        // 基准目录（选择器当前定位的那层）：把基准名与其下选中链各段用下划线拼成单个文件夹，
+        // 文件统一放进该文件夹；不同本地路径对应不同下划线文件夹名，不再逐级建多级目录。
         let base_dir = if q.base.trim().is_empty() { None } else { fs_resolve(&q.base).ok() };
         for raw in &q.paths {
             let dir = fs_resolve(raw)?;
@@ -409,15 +425,17 @@ pub async fn fs_scan(
                 Some(b) => match relative_chain(b, &dir) {
                     Some(chain) => {
                         let mut parts: Vec<String> = Vec::new();
-                        let bname = fs_upload_root_name(b);
+                        // 始终以弹窗树形根节点为起点：基准名（普通目录名、盘符根的「X 盘」或系统根「根目录」）一并保留，不跳过盘符段。
+                        let bname = clean_folder_segment(&fs_upload_root_name(b));
                         if !bname.is_empty() { parts.push(bname); }
-                        parts.extend(chain);
-                        if parts.is_empty() { fs_upload_root_name(&dir) } else { parts.join("/") }
+                        for seg in chain { parts.push(clean_folder_segment(&seg)); }
+                        let parts: Vec<String> = parts.into_iter().filter(|p| !p.is_empty()).collect();
+                        if parts.is_empty() { clean_folder_segment(&fs_upload_root_name(&dir)) } else { parts.join("_") }
                     }
                     // 选中目录不在基准之下（跨盘/跨目录）：回退为只保留选中目录名。
-                    None => fs_upload_root_name(&dir),
+                    None => clean_folder_segment(&fs_upload_root_name(&dir)),
                 },
-                None => fs_upload_root_name(&dir),
+                None => clean_folder_segment(&fs_upload_root_name(&dir)),
             };
             entries.push(Entry {
                 path: root_prefix.clone(),
@@ -1234,6 +1252,32 @@ mod tests {
         );
         assert_eq!(relative_chain(base, base), Some(Vec::<String>::new()));
         assert_eq!(relative_chain(base, std::path::Path::new("/other/x")), None);
+    }
+
+    #[test]
+    fn folder_chain_joined_by_underscore_and_cleaned() {
+        let base = std::path::Path::new("/base/电子专用发票");
+        let child = std::path::Path::new("/base/电子专用发票/2000元客视界/2026年电子发票/2月电子发票");
+        let chain = relative_chain(base, child).unwrap();
+        let mut parts = vec![clean_folder_segment(&fs_upload_root_name(base))];
+        for seg in chain {
+            parts.push(clean_folder_segment(&seg));
+        }
+        assert_eq!(
+            parts.join("_"),
+            "电子专用发票_2000元客视界_2026年电子发票_2月电子发票"
+        );
+        assert_eq!(clean_folder_segment("a/b:c*d?"), "a_b_c_d_");
+    }
+
+    #[test]
+    fn root_base_keeps_virtual_root_name() {
+        let base = std::path::Path::new("/");
+        let child = std::path::Path::new("/ShareCache/02 财经管理部/2月电子发票");
+        let chain = relative_chain(base, child).unwrap();
+        let mut parts = vec![clean_folder_segment(&fs_upload_root_name(base))];
+        for seg in chain { parts.push(clean_folder_segment(&seg)); }
+        assert_eq!(parts.join("_"), "根目录_ShareCache_02 财经管理部_2月电子发票");
     }
 
     #[cfg(windows)]
