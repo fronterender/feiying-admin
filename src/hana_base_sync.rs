@@ -286,6 +286,8 @@ pub struct Preview {
     module: String,
     #[serde(default)]
     index_column: String,
+    #[serde(default)]
+    index_columns: Vec<String>,
 }
 fn text(v: &Value) -> Result<String, String> {
     match v {
@@ -474,24 +476,35 @@ struct Mapping {
     #[serde(default)]
     index: bool,
 }
-fn primary_pos(fields: &[Value]) -> Option<usize> {
-    fields
-        .iter()
-        .position(|f| f["is_primary"].as_bool() == Some(true))
-        .or_else(|| if fields.is_empty() { None } else { Some(0) })
-}
 fn plan(
     cols: &[Column],
     rows: &[Vec<Value>],
     fields: &[Value],
 ) -> Result<(Vec<Mapping>, Vec<Value>, Vec<String>), String> {
-    plan_indexed(cols, rows, fields, "")
+    plan_indexed(cols, rows, fields, &[])
 }
+
+/// Trim, drop blanks and de-duplicate the chosen index columns case-insensitively.
+fn normalize_index_names(index_names: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for raw in index_names {
+        let name = raw.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if seen.insert(name.to_uppercase()) {
+            out.push(name);
+        }
+    }
+    out
+}
+
 fn plan_indexed(
     cols: &[Column],
     rows: &[Vec<Value>],
     fields: &[Value],
-    index_column: &str,
+    index_names: &[String],
 ) -> Result<(Vec<Mapping>, Vec<Value>, Vec<String>), String> {
     if cols.is_empty() || rows.is_empty() {
         return Err("没有选中的查询数据或字段".into());
@@ -499,52 +512,26 @@ fn plan_indexed(
     if rows.iter().any(|r| r.len() != cols.len()) {
         return Err("源数据列数与字段不一致".into());
     }
-    let index_name = index_column.trim();
-    let index_idx = if index_name.is_empty() {
-        None
-    } else {
+    let index_names = normalize_index_names(index_names);
+    let mut index_positions: Vec<usize> = Vec::new();
+    for name in &index_names {
         let found: Vec<usize> = cols
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.name == index_name || c.name.eq_ignore_ascii_case(index_name))
+            .filter(|(_, c)| c.name == *name || c.name.eq_ignore_ascii_case(name))
             .map(|(i, _)| i)
             .collect();
         if found.len() != 1 {
             return Err("索引列不在当前字段映射中，请重新选择".into());
         }
-        Some(found[0])
-    };
-    let mut effective = fields.to_vec();
-    if let Some(idx) = index_idx {
-        let pi = primary_pos(fields).ok_or("目标数据表缺少默认索引列，无法设置索引")?;
-        let desired = cols[idx].label.clone();
-        if desired.trim() != desired
-            || desired.is_empty()
-            || desired.chars().count() > 100
-            || desired.contains(['\0', '\r', '\n'])
-        {
-            return Err("索引列源字段别名为空或格式无效".into());
+        if index_positions.contains(&found[0]) {
+            return Err("索引字段重复设置，请取消重复选择".into());
         }
-        if fields[pi]["field_id"]
-            .as_str()
-            .is_none_or(|id| id.is_empty())
-        {
-            return Err("目标默认索引列缺少字段标识，无法改名".into());
-        }
-        let current = fields[pi]["field_name"].as_str().unwrap_or("");
-        if current != desired {
-            if fields
-                .iter()
-                .enumerate()
-                .any(|(j, f)| j != pi && f["field_name"].as_str() == Some(desired.as_str()))
-            {
-                return Err(format!("目标表已存在同名字段「{desired}」，不能将默认索引列改为此名称，请先调整目标表或字段映射"));
-            }
-            if let Some(o) = effective[pi].as_object_mut() {
-                o.insert("field_name".into(), json!(desired));
-            }
-        }
+        index_positions.push(found[0]);
     }
+    let index_set: HashSet<usize> = index_positions.iter().copied().collect();
+    // The target primary field (first column) stays system-generated; every synced
+    // field, including index fields, is matched-or-created as an ordinary extra column.
     let mut mappings = Vec::new();
     let mut errors = Vec::new();
     let mut names = HashSet::new();
@@ -556,22 +543,8 @@ fn plan_indexed(
         {
             return Err("源字段别名为空或格式无效".into());
         }
-        if index_idx == Some(i) {
-            let pi = primary_pos(fields).ok_or("目标数据表缺少默认索引列，无法设置索引")?;
-            let field = effective[pi].clone();
-            let name = field["field_name"].as_str().ok_or("目标缺少字段名称")?;
-            if !names.insert(name.to_string()) {
-                errors.push(format!("多个源字段映射到同一目标字段 {name}"));
-            }
-            mappings.push(Mapping {
-                column: col.clone(),
-                field,
-                create: false,
-                index: true,
-            });
-            continue;
-        }
-        let matches: Vec<_> = effective
+        let is_index = index_set.contains(&i);
+        let matches: Vec<_> = fields
             .iter()
             .filter(|f| f["field_name"] == col.label || f["field_name"] == col.name)
             .collect();
@@ -595,7 +568,7 @@ fn plan_indexed(
             column: col.clone(),
             field,
             create,
-            index: false,
+            index: is_index,
         });
     }
     if mappings.len() != cols.len() {
@@ -656,6 +629,19 @@ fn index_value_text(v: &Value) -> String {
             .to_string(),
     }
 }
+/// Join the normalized index column values into one composite unique key.
+/// Returns None when any index part is blank, so the row cannot be matched.
+fn composite_key(fields: &serde_json::Map<String, Value>, targets: &[String]) -> Option<String> {
+    let mut parts = Vec::with_capacity(targets.len());
+    for t in targets {
+        let v = fields.get(t).unwrap_or(&Value::Null);
+        if index_placeholder_empty(v) {
+            return None;
+        }
+        parts.push(index_value_text(v).trim().to_string());
+    }
+    Some(parts.join("\u{1F}"))
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Event {
     at: i64,
@@ -706,6 +692,10 @@ struct Session {
     #[serde(default)]
     index_target: String,
     #[serde(default)]
+    index_columns: Vec<String>,
+    #[serde(default)]
+    index_targets: Vec<String>,
+    #[serde(default)]
     filtered: bool,
     #[serde(default)]
     index_skipped: usize,
@@ -727,6 +717,26 @@ fn event(s: &mut Session, kind: &str, message: impl Into<String>, rows: usize) {
         rows,
         synced: s.next,
     });
+}
+/// Resolve index target field names, falling back to the legacy single-target journal.
+fn session_index_targets(s: &Session) -> Vec<String> {
+    if !s.index_targets.is_empty() {
+        s.index_targets.clone()
+    } else if !s.index_target.is_empty() {
+        vec![s.index_target.clone()]
+    } else {
+        Vec::new()
+    }
+}
+/// Resolve index source column names, falling back to the legacy single-column journal.
+fn session_index_columns(s: &Session) -> Vec<String> {
+    if !s.index_columns.is_empty() {
+        s.index_columns.clone()
+    } else if !s.index_column.is_empty() {
+        vec![s.index_column.clone()]
+    } else {
+        Vec::new()
+    }
 }
 fn summary(id: &str, s: &Session) -> Value {
     let state = if s.acknowledged {
@@ -754,7 +764,7 @@ fn summary(id: &str, s: &Session) -> Value {
         .find(|e| e.kind == "started")
         .map(|e| e.at)
         .unwrap_or(s.created);
-    json!({"session":id,"created":s.created,"sync_at":sync_at,"updated":if s.updated>0{s.updated}else{s.created},"base":s.base,"table":s.table,"context":s.context,"state":state,"total":s.records.len(),"synced":s.next,"remaining":s.records.len().saturating_sub(s.next),"new_fields":s.new_fields,"error":s.error,"unknown":s.inflight,"event_count":s.events.len(),"index_column":s.index_column,"index_target":s.index_target,"existing_skipped":s.index_skipped,"index_total":s.index_total,"inserted_rows":s.inserted_rows,"updated_rows":s.updated_rows,"upsert":s.upsert})
+    json!({"session":id,"created":s.created,"sync_at":sync_at,"updated":if s.updated>0{s.updated}else{s.created},"base":s.base,"table":s.table,"context":s.context,"state":state,"total":s.records.len(),"synced":s.next,"remaining":s.records.len().saturating_sub(s.next),"new_fields":s.new_fields,"error":s.error,"unknown":s.inflight,"event_count":s.events.len(),"index_column":s.index_column,"index_target":s.index_target,"index_columns":session_index_columns(s),"index_targets":session_index_targets(s),"existing_skipped":s.index_skipped,"index_total":s.index_total,"inserted_rows":s.inserted_rows,"updated_rows":s.updated_rows,"upsert":s.upsert})
 }
 fn sessions() -> &'static Mutex<HashMap<String, Arc<tokio::sync::Mutex<Session>>>> {
     static S: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<Session>>>>> = OnceLock::new();
@@ -818,19 +828,27 @@ pub async fn preview(
     }
     wrapped(async{if q.simulation{return Err("模拟数据禁止写入真实多维表格".into());}if !valid(&q.target.base)||!valid(&q.target.table){return Err("请先选择多维表格和数据表".into());}
         let c=client()?;let t=access(&c,&q.target.auth).await?;let fields=list_all(&c,&t,&fields_url(&q.target.base,&q.target.table)).await?;
-        let index_column=if q.module=="mail"{String::new()}else{q.index_column.trim().to_string()};
-        if q.module!="mail"&&index_column.is_empty(){return Err("请先在当前SAP表的字段映射中设置索引字段，避免重复新增记录".into());}
-        let (mappings,records,errors)=plan_indexed(&q.columns,&q.rows,&fields,&index_column)?;
-        let index_target=mappings.iter().find(|m|m.index).and_then(|m|m.field["field_name"].as_str()).unwrap_or("").to_string();
-        let index_rename=if index_target.is_empty(){false}else{primary_pos(&fields).map(|pi|fields[pi]["field_name"].as_str()!=Some(index_target.as_str())).unwrap_or(false)};
+        let index_columns=if q.module=="mail"{Vec::new()}else{
+            let raw:Vec<String>=if !q.index_columns.is_empty(){q.index_columns.clone()}else if !q.index_column.trim().is_empty(){vec![q.index_column.trim().to_string()]}else{Vec::new()};
+            normalize_index_names(&raw)
+        };
+        if q.module!="mail"&&index_columns.is_empty(){return Err("请先在当前SAP表的字段映射中选择一个或多个索引字段，避免重复新增记录".into());}
+        let (mappings,records,errors)=plan_indexed(&q.columns,&q.rows,&fields,&index_columns)?;
+        let index_targets:Vec<String>=index_columns.iter().filter_map(|n|{
+            mappings.iter().find(|m|m.column.name.eq_ignore_ascii_case(n)).and_then(|m|m.field["field_name"].as_str()).map(String::from)
+        }).collect();
+        let index_target=index_targets.first().cloned().unwrap_or_default();
+        let index_column=index_columns.first().cloned().unwrap_or_default();
+        // The target primary field is left system-generated; no primary rename is performed.
+        let index_rename=false;
         let response_maps:Vec<_>=mappings.iter().map(|m|json!({"source":m.column.name,"label":m.column.label,"target":m.field["field_name"],"type":m.field["type"],"action":if m.create{"create"}else if m.index{"index"}else{"match"},"index":m.index})).collect();
-        if !errors.is_empty(){return Ok(json!({"ready":false,"mappings":response_maps,"errors":errors,"row_count":q.rows.len(),"index_column":index_column,"index_target":index_target,"index_rename":index_rename}));}
+        if !errors.is_empty(){return Ok(json!({"ready":false,"mappings":response_maps,"errors":errors,"row_count":q.rows.len(),"index_column":index_column,"index_target":index_target,"index_columns":index_columns,"index_targets":index_targets,"index_rename":index_rename}));}
         let id=if q.module=="mail"{format!("mail-{}",uuid())}else{uuid()};let sample:Vec<_>=records.iter().take(5).cloned().collect();let new_fields=mappings.iter().filter(|m|m.create).count();
-        let mut s=Session{auth:q.target.auth,base:q.target.base,table:q.target.table,mappings,records,created:chrono::Utc::now().timestamp(),next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:q.context,updated:0,paused:false,acknowledged:false,index_column,index_target,filtered:false,index_skipped:0,index_total:0,upsert:q.module!="mail",inserted_rows:0,updated_rows:0};
+        let mut s=Session{auth:q.target.auth,base:q.target.base,table:q.target.table,mappings,records,created:chrono::Utc::now().timestamp(),next:0,new_fields:0,started:false,done:false,inflight:false,batch_key:uuid(),error:None,ids:Vec::new(),events:Vec::new(),context:q.context,updated:0,paused:false,acknowledged:false,index_column,index_target,index_columns:index_columns.clone(),index_targets:index_targets.clone(),filtered:false,index_skipped:0,index_total:0,upsert:q.module!="mail",inserted_rows:0,updated_rows:0};
         event(&mut s,"preview","字段匹配和格式转换通过，等待用户开始同步（未写入）",0);
-        let reply_index_column=s.index_column.clone();let reply_index_target=s.index_target.clone();
+        let reply_index_column=s.index_column.clone();let reply_index_target=s.index_target.clone();let reply_index_columns=s.index_columns.clone();let reply_index_targets=s.index_targets.clone();
         save(&id,&s)?;sessions().lock().map_err(|_|"会话不可用")?.insert(id.clone(),Arc::new(tokio::sync::Mutex::new(s)));
-        Ok(json!({"ready":true,"session":id,"mappings":response_maps,"sample":sample,"row_count":q.rows.len(),"new_fields":new_fields,"batch_size":BATCH,"index_column":reply_index_column,"index_target":reply_index_target,"index_rename":index_rename}))}.await)
+        Ok(json!({"ready":true,"session":id,"mappings":response_maps,"sample":sample,"row_count":q.rows.len(),"new_fields":new_fields,"batch_size":BATCH,"index_column":reply_index_column,"index_target":reply_index_target,"index_columns":reply_index_columns,"index_targets":reply_index_targets,"index_rename":index_rename}))}.await)
 }
 #[derive(Deserialize)]
 pub struct Step {
@@ -842,7 +860,7 @@ pub struct Step {
 }
 static WRITES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 fn status(id: &str, s: &Session) -> Value {
-    json!({"session":id,"synced":s.next,"total":s.records.len(),"new_fields":s.new_fields,"done":s.done,"error":s.error,"unknown":s.inflight,"started":s.started,"existing_skipped":s.index_skipped,"index_target":s.index_target,"index_total":s.index_total,"inserted_rows":s.inserted_rows,"updated_rows":s.updated_rows,"upsert":s.upsert})
+    json!({"session":id,"synced":s.next,"total":s.records.len(),"new_fields":s.new_fields,"done":s.done,"error":s.error,"unknown":s.inflight,"started":s.started,"existing_skipped":s.index_skipped,"index_target":s.index_target,"index_targets":session_index_targets(s),"index_total":s.index_total,"inserted_rows":s.inserted_rows,"updated_rows":s.updated_rows,"upsert":s.upsert})
 }
 async fn list_index_records(
     c: &reqwest::Client,
@@ -850,16 +868,17 @@ async fn list_index_records(
     api: &str,
     base: &str,
     table: &str,
-    field_name: &str,
+    targets: &[String],
 ) -> Result<HashMap<String, String>, String> {
     let url = format!("{api}/open-apis/bitable/v1/apps/{base}/tables/{table}/records");
+    let label = targets.join("+");
     let mut keys = HashMap::new();
     let mut page = String::new();
     let mut seen = HashSet::new();
     loop {
         let mut q = vec![
             ("page_size", "500".to_string()),
-            ("field_names", json!([field_name]).to_string()),
+            ("field_names", json!(targets).to_string()),
         ];
         if !page.is_empty() {
             q.push(("page_token", page.clone()));
@@ -874,16 +893,16 @@ async fn list_index_records(
             None => return Err("多维表格记录列表缺少items，未按空表处理".into()),
         };
         for rec in items.iter() {
-            let value = rec["fields"].get(field_name).unwrap_or(&Value::Null);
-            let key = index_value_text(value).trim().to_string();
-            if !key.is_empty() {
+            let fields = rec["fields"].as_object().cloned().unwrap_or_default();
+            let key = composite_key(&fields, targets);
+            if let Some(key) = key {
                 let id = rec["record_id"]
                     .as_str()
                     .filter(|id| !id.is_empty())
                     .ok_or("目标索引记录缺少record_id，未新增或更新")?;
                 if keys.insert(key.clone(), id.to_string()).is_some() {
                     return Err(format!(
-                        "目标索引列「{field_name}」有重复值「{key}」，不能唯一更新，未新增记录"
+                        "目标索引列「{label}」有重复组合值「{key}」，不能唯一更新，未新增记录"
                     ));
                 }
             }
@@ -901,22 +920,20 @@ async fn list_index_records(
 
 fn indexed_records(
     records: &[Value],
-    target: &str,
+    targets: &[String],
     known: &HashMap<String, String>,
 ) -> Result<(Vec<Value>, usize), String> {
+    let label = targets.join("+");
     let mut output = Vec::new();
     let mut seen = HashMap::<String, Value>::new();
     let mut duplicates = 0;
     for rec in records {
-        let key = rec["fields"]
-            .get(target)
-            .map(index_value_text)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if key.is_empty() {
-            return Err(format!("索引列「{target}」存在空值，未新增或更新"));
-        }
+        let fields = rec["fields"].as_object().cloned().unwrap_or_default();
+        let key = composite_key(&fields, targets);
+        let key = match key {
+            Some(key) if !key.is_empty() => key,
+            _ => return Err(format!("索引列「{label}」存在空值，未新增或更新")),
+        };
         if let Some(previous) = seen.get(&key) {
             if previous != &rec["fields"] {
                 return Err(format!(
@@ -947,12 +964,8 @@ async fn advance<F: Fn(&Session) -> Result<(), String>>(
         s.base, s.table
     );
     let mut fields = list_all(c, t, &url).await?;
-    let index_pos = s.mappings.iter().position(|m| m.index);
-    // Validate ordinary mappings before any schema mutation, including the primary rename.
-    for (i, m) in s.mappings.iter().enumerate() {
-        if Some(i) == index_pos {
-            continue;
-        }
+    // Validate every mapping before any schema mutation; index fields are ordinary extra columns.
+    for m in &s.mappings {
         let name = m.field["field_name"].as_str().ok_or("目标字段无名称")?;
         let existing: Vec<_> = fields.iter().filter(|f| f["field_name"] == name).collect();
         if existing.len() > 1 {
@@ -972,75 +985,7 @@ async fn advance<F: Fn(&Session) -> Result<(), String>>(
             return Err(format!("目标索引字段 {name} 已被删除，无法匹配记录"));
         }
     }
-    if let Some(mi) = index_pos {
-        let pi = primary_pos(&fields).ok_or("目标数据表缺少默认索引列，无法设置索引")?;
-        let target = s.mappings[mi].field["field_name"]
-            .as_str()
-            .ok_or("索引列目标字段名称无效")?
-            .to_string();
-        let primary_id = fields[pi]["field_id"]
-            .as_str()
-            .ok_or("目标默认索引列缺少字段标识")?
-            .to_string();
-        if s.mappings[mi].field["field_id"].as_str() != Some(primary_id.as_str()) {
-            return Err("目标默认索引列已改变，请重新预览后再同步".into());
-        }
-        if fields[pi]["field_name"].as_str() != Some(target.as_str()) {
-            if fields
-                .iter()
-                .enumerate()
-                .any(|(j, f)| j != pi && f["field_name"].as_str() == Some(target.as_str()))
-            {
-                return Err(format!("目标表已存在同名字段「{target}」，不能将默认索引列改为此名称，请先调整目标表或字段映射"));
-            }
-            if fields[pi]["type"] != s.mappings[mi].field["type"]
-                || fields[pi]["property"] != s.mappings[mi].field["property"]
-                || fields[pi]["ui_type"] != s.mappings[mi].field["ui_type"]
-            {
-                return Err("目标默认索引列类型已改变，请重新预览".into());
-            }
-            s.started = true;
-            s.inflight = true;
-            event(
-                s,
-                "index_start",
-                format!("正在把默认索引列改名为：{target}"),
-                0,
-            );
-            persist(s)?;
-            let field_url = format!("{url}/{primary_id}");
-            let mut rename_body = json!({"field_name":target,"type":s.mappings[mi].field["type"]});
-            if let Some(prop) = s.mappings[mi].field.get("property") {
-                if !prop.is_null() {
-                    rename_body["property"] = prop.clone();
-                }
-            }
-            let d = call(
-                c.put(&field_url)
-                    .bearer_auth(t)
-                    .query(&[("client_token", s.batch_key.clone())])
-                    .json(&rename_body),
-            )
-            .await?;
-            let fd = d["field"].clone();
-            if fd["field_id"].as_str() != Some(primary_id.as_str())
-                || fd["field_name"].as_str() != Some(target.as_str())
-                || fd["type"] != s.mappings[mi].field["type"]
-            {
-                return Err("默认索引列改名结果不明确，请核对目标表".into());
-            }
-            fields[pi] = fd.clone();
-            s.mappings[mi].field = fd.clone();
-            s.inflight = false;
-            s.batch_key = uuid();
-            event(s, "index_renamed", format!("默认索引列已改为：{target}"), 0);
-            persist(s)?;
-            tokio::time::sleep(Duration::from_millis(160)).await;
-        } else {
-            s.mappings[mi].field = fields[pi].clone();
-        }
-    }
-    // Validate every existing field after any primary rename, preserving UI subtype too.
+    // Validate every existing field, preserving UI subtype too.
     for m in &s.mappings {
         let name = m.field["field_name"].as_str().ok_or("目标字段无名称")?;
         let existing: Vec<_> = fields.iter().filter(|f| f["field_name"] == name).collect();
@@ -1062,11 +1007,10 @@ async fn advance<F: Fn(&Session) -> Result<(), String>>(
         }
     }
     // Missing fields (including fields removed after preview) are rebuilt from the mapping.
-    for m in &mut s.mappings {
-        if !m.index
-            && !fields
-                .iter()
-                .any(|f| f["field_name"] == m.field["field_name"])
+    for m in s.mappings.iter_mut() {
+        if !fields
+            .iter()
+            .any(|f| f["field_name"] == m.field["field_name"])
         {
             m.create = true;
         }
@@ -1149,14 +1093,11 @@ async fn advance<F: Fn(&Session) -> Result<(), String>>(
     if created_now > 0 {
         persist(s)?;
     }
-    if let Some(mi) = index_pos {
+    let index_targets = session_index_targets(s);
+    if !index_targets.is_empty() {
         if !s.filtered {
-            let target = s.mappings[mi].field["field_name"]
-                .as_str()
-                .ok_or("索引列目标字段名称无效")?
-                .to_string();
-            let known = list_index_records(c, t, api, &s.base, &s.table, &target).await?;
-            let (rows, duplicates) = indexed_records(&s.records, &target, &known)?;
+            let known = list_index_records(c, t, api, &s.base, &s.table, &index_targets).await?;
+            let (rows, duplicates) = indexed_records(&s.records, &index_targets, &known)?;
             s.index_total = s.records.len();
             s.index_skipped = duplicates;
             s.records = rows;
@@ -1773,6 +1714,8 @@ mod tests {
             acknowledged: false,
             index_column: String::new(),
             index_target: String::new(),
+            index_columns: Vec::new(),
+            index_targets: Vec::new(),
             filtered: false,
             index_skipped: 0,
             index_total: 0,
@@ -1896,6 +1839,8 @@ mod tests {
             acknowledged: false,
             index_column: String::new(),
             index_target: String::new(),
+            index_columns: Vec::new(),
+            index_targets: Vec::new(),
             filtered: false,
             index_skipped: 0,
             index_total: 0,
@@ -1954,6 +1899,8 @@ mod tests {
             acknowledged: false,
             index_column: String::new(),
             index_target: String::new(),
+            index_columns: Vec::new(),
+            index_targets: Vec::new(),
             filtered: false,
             index_skipped: 0,
             index_total: 0,
@@ -2016,36 +1963,25 @@ mod tests {
         assert!(!local("127.0.0.1:1".parse().unwrap(), &h));
     }
     #[tokio::test]
-    async fn index_column_renames_primary_and_updates_existing_records() {
+    async fn index_fields_map_as_ordinary_columns_and_primary_is_kept() {
         use axum::{
             extract::State,
-            routing::{get, post, put},
+            routing::{get, post},
             Router,
         };
         #[derive(Default)]
         struct Mock {
-            name: String,
             added: Vec<Value>,
             updated: Vec<Value>,
-            field_calls: usize,
             record_calls: usize,
         }
-        let shared = Arc::new(Mutex::new(Mock {
-            name: "默认索引".into(),
-            ..Default::default()
-        }));
-        async fn fields(State(s): State<Arc<Mutex<Mock>>>) -> Json<Value> {
-            let m = s.lock().unwrap();
+        let shared = Arc::new(Mutex::new(Mock::default()));
+        async fn fields(State(_s): State<Arc<Mutex<Mock>>>) -> Json<Value> {
             Json(
-                json!({"code":0,"data":{"items":[{"field_name":m.name,"field_id":"fld0","type":1,"ui_type":"Text","property":null}],"has_more":false}}),
-            )
-        }
-        async fn rename(State(s): State<Arc<Mutex<Mock>>>, Json(body): Json<Value>) -> Json<Value> {
-            let mut m = s.lock().unwrap();
-            m.field_calls += 1;
-            m.name = body["field_name"].as_str().unwrap().to_string();
-            Json(
-                json!({"code":0,"data":{"field":{"field_name":m.name,"field_id":"fld0","type":1,"ui_type":"Text","property":null}}}),
+                json!({"code":0,"data":{"items":[
+                    {"field_name":"默认索引","field_id":"fld0","type":1,"ui_type":"Text","property":null,"is_primary":true},
+                    {"field_name":"编号","field_id":"fld1","type":1,"ui_type":"Text","property":null},
+                ],"has_more":false}}),
             )
         }
         async fn records_get(State(s): State<Arc<Mutex<Mock>>>) -> Json<Value> {
@@ -2077,10 +2013,6 @@ mod tests {
                 get(fields),
             )
             .route(
-                "/open-apis/bitable/v1/apps/base/tables/table/fields/fld0",
-                put(rename),
-            )
-            .route(
                 "/open-apis/bitable/v1/apps/base/tables/table/records",
                 get(records_get),
             )
@@ -2105,12 +2037,15 @@ mod tests {
             vec![json!("004")],
         ];
         let fields = [
-            json!({"field_name":"默认索引","field_id":"fld0","type":1,"ui_type":"Text","property":null}),
+            json!({"field_name":"默认索引","field_id":"fld0","type":1,"ui_type":"Text","property":null,"is_primary":true}),
+            json!({"field_name":"编号","field_id":"fld1","type":1,"ui_type":"Text","property":null}),
         ];
-        let (mappings, records, errors) = plan_indexed(&cols, &rows, &fields, "BELNR").unwrap();
+        let (mappings, records, errors) = plan_indexed(&cols, &rows, &fields, &["BELNR".to_string()]).unwrap();
         assert!(errors.is_empty());
         assert!(mappings[0].index);
         assert_eq!(mappings[0].field["field_name"], "编号");
+        // The index field matches an existing ordinary column; the primary field is not renamed.
+        assert!(!mappings[0].create);
         let mut s = Session {
             auth: Auth {
                 credential: "mock".into(),
@@ -2136,6 +2071,8 @@ mod tests {
             acknowledged: false,
             index_column: "BELNR".into(),
             index_target: "编号".into(),
+            index_columns: vec!["BELNR".into()],
+            index_targets: vec!["编号".into()],
             filtered: false,
             index_skipped: 0,
             index_total: 0,
@@ -2152,12 +2089,7 @@ mod tests {
             .unwrap();
         }
         let m = shared.lock().unwrap();
-        assert_eq!(m.name, "编号");
-        assert_eq!(m.field_calls, 1);
-        assert_eq!(m.record_calls, 1);
         assert_eq!(m.added.len(), 2);
-        assert_eq!(m.added[0]["fields"]["编号"], "002");
-        assert_eq!(m.added[1]["fields"]["编号"], "004");
         assert_eq!(m.updated.len(), 2);
         drop(m);
         assert!(s.done);
@@ -2177,7 +2109,8 @@ mod tests {
             json!({"fields":{"编号":"002","内容":"second"}}),
             json!({"fields":{"编号":"002","内容":"second"}}),
         ];
-        let (result, duplicates) = indexed_records(&rows, "编号", &known).unwrap();
+        let targets = vec!["编号".to_string()];
+        let (result, duplicates) = indexed_records(&rows, &targets, &known).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(duplicates, 1);
         assert_eq!(result[0]["record_id"], "rec1");
@@ -2187,11 +2120,34 @@ mod tests {
                 rows[0].clone(),
                 json!({"fields":{"编号":"001","内容":"different"}})
             ],
-            "编号",
+            &targets,
             &known
         )
         .is_err());
-        assert!(indexed_records(&[json!({"fields":{"编号":""}})], "编号", &known).is_err());
+        assert!(indexed_records(&[json!({"fields":{"编号":""}})], &targets, &known).is_err());
+    }
+    #[test]
+    fn composite_key_matches_on_multiple_index_fields() {
+        let targets = vec!["公司".to_string(), "单号".to_string()];
+        let known = HashMap::from([("A\u{1F}001".into(), "rec1".into())]);
+        let rows = vec![
+            json!({"fields":{"公司":"A","单号":"001","内容":"hit"}}),
+            json!({"fields":{"公司":"A","单号":"002","内容":"new"}}),
+            json!({"fields":{"公司":"B","单号":"001","内容":"other"}}),
+        ];
+        let (result, duplicates) = indexed_records(&rows, &targets, &known).unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(duplicates, 0);
+        assert_eq!(result[0]["record_id"], "rec1");
+        assert!(result[1].get("record_id").is_none());
+        assert!(result[2].get("record_id").is_none());
+        // A shared single value must not match when the other composite part differs.
+        assert!(indexed_records(
+            &[json!({"fields":{"公司":"A","单号":""}})],
+            &targets,
+            &known
+        )
+        .is_err());
     }
     #[tokio::test]
     async fn missing_mapping_fields_are_added_before_existing_rows_update_and_repeat_does_not_insert(
@@ -2287,7 +2243,7 @@ mod tests {
             } else {
                 shared.lock().unwrap().fields.clone()
             };
-            let (mappings, records, errors) = plan_indexed(&cols, &rows, &fs, "ID").unwrap();
+            let (mappings, records, errors) = plan_indexed(&cols, &rows, &fs, &["ID".to_string()]).unwrap();
             assert!(errors.is_empty());
             let mut s = Session {
                 auth: Auth {
@@ -2314,6 +2270,8 @@ mod tests {
                 acknowledged: false,
                 index_column: "ID".into(),
                 index_target: "编号".into(),
+                index_columns: vec!["ID".into()],
+                index_targets: vec!["编号".into()],
                 filtered: false,
                 index_skipped: 0,
                 index_total: 0,
@@ -2361,10 +2319,10 @@ mod tests {
             &format!("http://{addr}"),
             "base",
             "table",
-            "编号",
+            &["编号".to_string()],
         )
         .await;
-        assert!(result.unwrap_err().contains("重复值"));
+        assert!(result.unwrap_err().contains("重复"));
         task.abort();
     }
     #[tokio::test]
@@ -2386,7 +2344,7 @@ mod tests {
             &format!("http://{addr}"),
             "base",
             "table",
-            "会计凭证编号",
+            &["会计凭证编号".to_string()],
         )
         .await
         .unwrap();

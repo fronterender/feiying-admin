@@ -909,8 +909,17 @@ function hanaColumnLabel(name,table=HANA_TABLE) { return hanaAliases(table)[Stri
 function hanaIndexKey(table=HANA_TABLE) {
   const c=hanaCred();return JSON.stringify(['hana-index-v1',HANA_DEMO?'simulation':(c.id||[c.host,c.port,c.user]),HANA_SCHEMA,table]);
 }
+function hanaIndexColumns(table=HANA_TABLE) {
+  let raw;try{raw=localStorage.getItem(hanaIndexKey(table));}catch{return [];}
+  if(!raw)return [];
+  let v;try{v=JSON.parse(raw);}catch{return [];}
+  const arr=Array.isArray(v)?v:(typeof v==='string'&&v?[v]:[]);
+  const seen=new Set();const out=[];
+  for(const item of arr){const s=String(item||'').trim().toUpperCase();if(s&&!seen.has(s)){seen.add(s);out.push(s);}}
+  return out;
+}
 function hanaIndexColumn(table=HANA_TABLE) {
-  try {const raw=localStorage.getItem(hanaIndexKey(table));const v=raw?JSON.parse(raw):'';return typeof v==='string'?v.toUpperCase():'';}catch {return '';}
+  return hanaIndexColumns(table)[0]||'';
 }
 function hanaQueryLimit(value=HANA_QUERY_LIMIT) {
   const raw=String(value).trim();const n=Number(raw);
@@ -956,16 +965,17 @@ function hanaPaintTableResult() {
 function hanaFieldMapping() {
   if (!HANA_TABLE) return toast('请先选择表');
   if(document.querySelector('.hana-alias-dialog'))return;
-  const key=hanaAliasKey(), indexKey=hanaIndexKey(), table=HANA_TABLE, schema=HANA_SCHEMA, currentIndex=hanaIndexColumn();
+  const key=hanaAliasKey(), indexKey=hanaIndexKey(), table=HANA_TABLE, schema=HANA_SCHEMA, currentIndexes=hanaIndexColumns();
   const conn=HANA_DEMO?null:hanaCred();
   const connLabel=HANA_DEMO?'模拟模式':((HANA_CONNS.find(c=>c.id===HANA_EDIT_ID)||{}).name||conn.host||HANA_EDIT_ID||'当前连接');
   const names=[...new Set([...HANA_COLUMNS.map(c=>String(c.name)),...(HANA_LAST_DATA?.columns||[]).map(String),...(table.toUpperCase()==='ZBSEGAI'?Object.keys(HANA_ZBSEGAI_ALIASES):[])])];
   if(!names.length)return toast('尚未读取到字段，请先查询或重选表');
   const aliases=hanaAliases();const dialog=document.createElement('dialog');dialog.className='hana-alias-dialog';
   let initialRaw=null,initialIndexRaw=null;try{initialRaw=localStorage.getItem(key);initialIndexRaw=localStorage.getItem(indexKey);}catch{}
-  dialog.innerHTML=`<form><h3>字段映射 · ${escapeHtml(table)}</h3><p>只设置显示别名，不修改数据库字段或 SQL；留空使用原字段名。可直接导出当前填写的映射（含未保存修改），导出不会自动保存。修改后自动保存到当前连接「${escapeHtml(connLabel)}」· 模式 ${escapeHtml(schema)} · 表 ${escapeHtml(table)}，仅作用于当前表，不会应用到其他表。</p><div class="hana-alias-fields">${names.map((name,i)=>`<label><span>${escapeHtml(name)}</span><input data-name="${escapeHtml(name.toUpperCase())}" maxlength="100" value="${escapeHtml(aliases[name.toUpperCase()]||'')}" aria-label="${escapeHtml(name)}别名"></label>`).join('')}</div><div class="hana-index-row"><div><span class="hana-index-title">索引设置</span><small>选择用于判定记录是否已存在的源字段；同步时会把多维表格默认索引列改为此字段对应的目标名称，并将该字段值填入索引列。每次同步会核对并补齐字段映射；索引值已存在则更新原记录，不存在才新增。同步前必须设置索引字段。</small></div><select id="hana-index-column" data-index aria-label="索引设置"><option value="">不设置索引列</option>${names.map(name=>{const v=String(name).toUpperCase(),label=aliases[v]?`${name}（${aliases[v]}）`:String(name);return `<option value="${escapeHtml(v)}"${currentIndex===v?' selected':''}>${escapeHtml(label)}</option>`;}).join('')}</select></div><div class="hana-alias-actions"><button type="button" class="btn btn-light" data-export>导出映射</button><button type="button" class="btn btn-light" data-reset>恢复默认映射</button><button type="button" class="btn btn-light" data-cancel>取消</button><button type="submit" class="btn btn-primary">保存</button></div><p data-error role="status"></p><p class="hana-alias-saved" data-saved role="status"></p></form>`;
+  dialog.innerHTML=`<form><h3>字段映射 · ${escapeHtml(table)}</h3><p>只设置显示别名，不修改数据库字段或 SQL；留空使用原字段名。可直接导出当前填写的映射（含未保存修改），导出不会自动保存。修改后自动保存到当前连接「${escapeHtml(connLabel)}」· 模式 ${escapeHtml(schema)} · 表 ${escapeHtml(table)}，仅作用于当前表，不会应用到其他表。</p><div class="hana-alias-fields">${names.map((name,i)=>`<label><span>${escapeHtml(name)}</span><input data-name="${escapeHtml(name.toUpperCase())}" maxlength="100" value="${escapeHtml(aliases[name.toUpperCase()]||'')}" aria-label="${escapeHtml(name)}别名"></label>`).join('')}</div><div class="hana-index-row"><div><span class="hana-index-title">联合唯一索引</span><small>勾选一个或多个源字段作为唯一键；同步时先把目标表这些字段的组合值加载到内存逐条比对，组合值已存在则更新原记录，不存在才新增。索引字段都作为额外普通列写入，目标表首列保持系统自动生成，不改名也不对齐；同步前至少设置一个索引字段。</small></div><div class="hana-index-list">${names.map(name=>{const v=String(name).toUpperCase(),label=aliases[v]?`${name}（${aliases[v]}）`:String(name);const checked=currentIndexes.includes(v)?' checked':'';return `<label class="hana-index-option"><input type="checkbox" data-index="${escapeHtml(v)}"${checked}><span>${escapeHtml(label)}</span></label>`;}).join('')}</div></div><div class="hana-alias-actions"><button type="button" class="btn btn-light" data-export>导出映射</button><button type="button" class="btn btn-light" data-reset>恢复默认映射</button><button type="button" class="btn btn-light" data-cancel>取消</button><button type="submit" class="btn btn-primary">保存</button></div><p data-error role="status"></p><p class="hana-alias-saved" data-saved role="status"></p></form>`;
   document.getElementById('tool-panel-hana').append(dialog);let canceled=false,cleaned=false;
   const inputs=()=>[...dialog.querySelectorAll('input[data-name]')];
+  const indexChecked=()=>[...dialog.querySelectorAll('input[data-index]:checked')].map(c=>String(c.dataset.index||'').toUpperCase()).filter(Boolean);
   const currentMap=()=>Object.fromEntries(inputs().map(input=>[input.dataset.name,input.value.trim()]));
   const sameScope=()=>key===hanaAliasKey()&&table===HANA_TABLE&&schema===HANA_SCHEMA;
   const persist=(repaint=true)=>{
@@ -973,10 +983,10 @@ function hanaFieldMapping() {
     if(!sameScope()){error.textContent='当前连接或表已改变，本次映射未保存，请重新打开';return false;}
     try{
       localStorage.setItem(key,JSON.stringify(currentMap()));
-      const indexSelect=dialog.querySelector('[data-index]');
-      if(indexSelect){if(indexSelect.value)localStorage.setItem(indexKey,JSON.stringify(indexSelect.value.toUpperCase()));else localStorage.removeItem(indexKey);}
+      const indexes=indexChecked();
+      if(indexes.length)localStorage.setItem(indexKey,JSON.stringify(indexes));else localStorage.removeItem(indexKey);
       if(repaint)hanaPaintTableResult();
-      saved.textContent='已自动保存到当前连接当前表（'+schema+'.'+table+'）'+((indexSelect&&indexSelect.value)?' · 已设置索引列 '+indexSelect.value:'');
+      saved.textContent='已自动保存到当前连接当前表（'+schema+'.'+table+'）'+(indexes.length?' · 已设置索引字段 '+indexes.join('、'):'');
       return true;
     }catch(e){error.textContent='无法保存浏览器设置，请检查存储权限';return false;}
   };
@@ -999,9 +1009,9 @@ function hanaFieldMapping() {
     try {hanaDownloadMapping(table,rows,HANA_DEMO);toast('字段映射已导出，修改内容已自动保存在当前表');}
     catch(e){error.textContent='导出失败：'+e.message;}
   };
-  dialog.querySelector('[data-reset]').onclick=()=>{for(const input of inputs())input.value=table.toUpperCase()==='ZBSEGAI'?(HANA_ZBSEGAI_ALIASES[input.dataset.name]||''):'';const idxSel=dialog.querySelector('[data-index]');if(idxSel)idxSel.value='';persist(true);};
+  dialog.querySelector('[data-reset]').onclick=()=>{for(const input of inputs())input.value=table.toUpperCase()==='ZBSEGAI'?(HANA_ZBSEGAI_ALIASES[input.dataset.name]||''):'';dialog.querySelectorAll('input[data-index]:checked').forEach(c=>{c.checked=false;});persist(true);};
   dialog.addEventListener('input',e=>{if(e.target instanceof HTMLInputElement&&e.target.matches('input[data-name]'))persist(false);});
-  dialog.addEventListener('change',e=>{if(e.target instanceof HTMLSelectElement&&e.target.matches('[data-index]')){persist(false);const saved=dialog.querySelector('[data-saved]');if(saved)saved.textContent=(e.target.value?'已设置索引列 '+e.target.value:'已取消索引设置')+'，点击保存完成设置';}});
+  dialog.addEventListener('change',e=>{if(e.target instanceof HTMLInputElement&&e.target.matches('input[data-index]')){persist(false);const saved=dialog.querySelector('[data-saved]');const indexes=indexChecked();if(saved)saved.textContent=(indexes.length?'已设置索引字段 '+indexes.join('、'):'已取消索引设置')+'，点击保存完成设置';}});
   dialog.querySelector('form').onsubmit=e=>{e.preventDefault();if(persist(true)){dialog.close();cleanup(false);toast('字段映射与索引设置已保存到当前连接当前表');}};
   dialog.showModal();
 }

@@ -11,7 +11,7 @@ function hanaBaseSnapshot(options={}){
   const cols=HANA_LAST_DATA.columns||[];
   const indices=cols.map((n,i)=>[String(n),i]);
   if(!indices.length)throw Error('没有可同步字段');
-  return {columns:indices.map(([name])=>({name,label:table?hanaColumnLabel(name,table):name,hana_type:table?(HANA_COLUMNS.find(c=>String(c.name)===name)?.type||''):''})),rows:HANA_LAST_DATA.rows.map(row=>indices.map(([,i])=>row[i]??null)),simulation:false,...(typeof hanaIndexColumn==='function'?{index_column:hanaIndexColumn(table)}:{}),...(test?{test_data:true}:{})};
+  return {columns:indices.map(([name])=>({name,label:table?hanaColumnLabel(name,table):name,hana_type:table?(HANA_COLUMNS.find(c=>String(c.name)===name)?.type||''):''})),rows:HANA_LAST_DATA.rows.map(row=>indices.map(([,i])=>row[i]??null)),simulation:false,...(typeof hanaIndexColumns==='function'?{index_columns:hanaIndexColumns(table),index_column:hanaIndexColumn(table)}:typeof hanaIndexColumn==='function'?{index_column:hanaIndexColumn(table)}:{}),...(test?{test_data:true}:{})};
 }
 // All mapped fields are candidates; the filter kind is detected from actual field values.
 function hanaBaseDateKind(type){
@@ -236,7 +236,7 @@ async function hanaBaseOpen(options={}){
   const pendingKey=isMail?'mail-base-pending-'+cacheKey:HANA_BASE_SESSION_KEY;
   const request=(path,body)=>{if(configOnly&&['preview','execute','note'].includes(path))throw Error('配置模式不能启动或修改同步任务');return hanaBaseRequest(path,{...body,...(isMail?{module:'mail',...(path==='preview'?{index_column:'',sync_mode:'append'}:{})}:{})});};
   const d=document.createElement('dialog');d.className='hana-alias-dialog hana-base-dialog';
-  d.innerHTML=`<h3>同步多维表格</h3><div class="hb-tabs" role="tablist" aria-label="同步功能"><button role="tab" aria-selected="true" data-tab-sync class="active">同步数据</button><button role="tab" aria-selected="false" data-tab-history>同步历史</button></div><section data-sync-panel role="tabpanel"><p>立即同步会按设置的查询条数自动读取当前表最新数据，并分批增量同步全部字段。按显示的索引列查询目标表已有记录，索引相同则更新原记录、索引不存在才新增；每次核对并补齐映射字段，不删除旧记录或无关字段。</p>
+  d.innerHTML=`<h3>同步多维表格</h3><div class="hb-tabs" role="tablist" aria-label="同步功能"><button role="tab" aria-selected="true" data-tab-sync class="active">同步数据</button><button role="tab" aria-selected="false" data-tab-history>同步历史</button></div><section data-sync-panel role="tabpanel"><p>立即同步会按设置的查询条数自动读取当前表最新数据，并分批增量同步全部字段。按字段映射里勾选的联合索引字段，一次性把目标表组合值加载到内存比对，组合值相同则更新原记录、组合值不存在才新增；每次核对并补齐映射字段，不删除旧记录或无关字段。</p>
     <label class="hb-field">应用凭证<select data-credential aria-label="同步应用凭证"><option value="">正在读取凭证…</option></select></label>
     <div class="hb-buttons"><button class="btn btn-light" data-auth hidden>设置用户授权</button></div>
     <p data-identity>选择凭证后自动复用凭证管理的用户授权，后台续期，无需重复授权。</p>
@@ -470,10 +470,12 @@ async function hanaBaseOpen(options={}){
   el('table').onchange=async()=>{++seq;clear();try{await persistChoice();if(isMail&&!configOnly&&el('table').value)await el('preview-button').onclick();}catch(e){text('status',e.message);}};
   const body=()=>({...authBody(),base:el('base').value,table:el('table').value,context:{credential_name:credAll().find(c=>c.id===el('credential').value)?.name||'',base_name:bases.get(el('base').value)?.name||'',table_name:el('table').selectedOptions[0]?.textContent||'',source:isMail?sourceName:(HANA_DEMO||HANA_LAST_DATA?.simulation?'[测试数据] ':'')+(HANA_RESULT_TABLE||'SQL查询')}});
   const paintPlan=p=>{const type={1:'文本',2:'数字',3:'单选',4:'多选',5:'日期',7:'复选框',13:'电话',15:'超链接'};
-    const indexInfo=p.index_column?`<p class="hb-index-plan">索引设置：源字段 ${escapeHtml(p.index_column)} → 目标索引列「${escapeHtml(p.index_target||'')}」${p.index_rename?'（同步时会将默认索引列改为此名称）':'（已匹配目标默认索引列）'}；更新前先查询目标索引列已有值，已存在则更新原记录，不存在才新增。</p>`:'';
+    const indexSources=Array.isArray(p.index_columns)&&p.index_columns.length?p.index_columns:(p.index_column?[p.index_column]:[]);
+    const indexTargets=Array.isArray(p.index_targets)&&p.index_targets.length?p.index_targets:(p.index_target?[p.index_target]:[]);
+    const indexInfo=indexSources.length?`<p class="hb-index-plan">联合索引：${indexSources.map((s,i)=>`${escapeHtml(s)} → ${escapeHtml(indexTargets[i]||'')}`).join('、')}；同步前一次性加载目标表组合值到内存比对，组合值已存在则更新原记录，不存在才新增；索引字段均为额外普通列，目标表首列保持系统自动生成。</p>`:'';
     const filterInfo=snapshot?.date_filter?`<p class="hb-index-plan">日期过滤：${escapeHtml(snapshot.date_filter.label)} · ${escapeHtml(snapshot.date_filter.start)} 至 ${escapeHtml(snapshot.date_filter.end)}（含起止）</p>`:'';
     const mapTable=`<div class="hb-map-wrap"><table class="hana-grid"><thead><tr><th>源字段</th><th>目标字段</th><th>格式</th><th>操作</th></tr></thead><tbody>${(p.mappings||[]).map(m=>`<tr><td>${escapeHtml(m.source+' / '+m.label)}</td><td>${escapeHtml(m.target)}</td><td>${escapeHtml(type[m.type]||'不支持 '+m.type)}</td><td>${m.index?'索引列':m.action==='create'?'新增字段':'匹配已有'}</td></tr>`).join('')}</tbody></table></div>`;
-    el('preview').innerHTML=`<p>本次 ${p.row_count} 行 · ${p.new_fields||0} 个缺少字段 · ${p.index_column?'按索引更新或新增':'追加写入'}</p>${filterInfo}${indexInfo}${isMail?mapTable:''}`;
+    el('preview').innerHTML=`<p>本次 ${p.row_count} 行 · ${p.new_fields||0} 个缺少字段 · ${indexSources.length?'按联合索引更新或新增':'追加写入'}</p>${filterInfo}${indexInfo}${isMail?mapTable:''}`;
     if(p.errors?.length){const list=document.createElement('ul');for(const error of p.errors){const li=document.createElement('li');li.textContent=error;list.append(li);}el('preview').append(list);}
     if(isMail&&p.sample?.length){const pre=document.createElement('pre');pre.textContent='转换后的前5行预览：\n'+JSON.stringify(p.sample.map(r=>r.fields),null,2);el('preview').append(pre);}
   };

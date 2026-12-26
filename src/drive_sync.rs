@@ -30,6 +30,83 @@ const FS_MAX_DEPTH: usize = 32;
 const FS_MAX_ENTRIES: usize = 20_000;
 const FS_MAX_FILE_BYTES: u64 = 48 * 1024 * 1024;
 
+/// 去掉 Windows 扩展长度路径前缀（`\\?\` / `\\.\`），返回可展示、可回传的普通路径文本。
+#[cfg(windows)]
+fn strip_extended_prefix(s: &str) -> &str {
+    s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix(r"\\.\")).unwrap_or(s)
+}
+
+/// 轻量 kernel32 封装：枚举报已分配盘符的驱动器、识别类型并读取卷标。
+/// 网络映射盘（含网盘客户端挂载的云盘）即使暂时未就绪也需要出现在选择器里。
+#[cfg(windows)]
+mod win {
+    pub const DRIVE_REMOVABLE: u32 = 2;
+    pub const DRIVE_FIXED: u32 = 3;
+    pub const DRIVE_REMOTE: u32 = 4;
+    pub const DRIVE_CDROM: u32 = 5;
+    pub const DRIVE_RAMDISK: u32 = 6;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            label: *mut u16,
+            label_len: u32,
+            serial: *mut u32,
+            comp_len: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_len: u32,
+        ) -> i32;
+    }
+
+    fn wide(root: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        std::ffi::OsStr::new(root)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// 位掩码：第 n 位为 1 表示存在盘符 `A:` + n。
+    pub fn drive_mask() -> u32 {
+        unsafe { GetLogicalDrives() }
+    }
+
+    pub fn drive_type(root: &str) -> u32 {
+        let w = wide(root);
+        unsafe { GetDriveTypeW(w.as_ptr()) }
+    }
+
+    /// 读取卷标（如网盘挂载名 “LUSTER 文档云”）；取不到时返回 None。
+    pub fn volume_label(root: &str) -> Option<String> {
+        let w = wide(root);
+        let mut label = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                w.as_ptr(),
+                label.as_mut_ptr(),
+                label.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+        String::from_utf16(&label[..end])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
 fn fs_home() -> std::path::PathBuf {
     if let Ok(h) = std::env::var("HOME") {
         if !h.is_empty() {
@@ -60,6 +137,10 @@ fn fs_resolve(input: &str) -> Result<std::path::PathBuf, String> {
     if !canonical.is_dir() {
         return Err("所选路径不是目录".into());
     }
+    #[cfg(windows)]
+    let canonical = std::path::PathBuf::from(strip_extended_prefix(
+        canonical.to_string_lossy().as_ref(),
+    ));
     Ok(canonical)
 }
 
@@ -142,6 +223,7 @@ fn fs_dir_name(dir: &std::path::Path) -> String {
             .to_string_lossy()
             .trim_end_matches(['\\', '/'])
             .to_string();
+        let raw = strip_extended_prefix(&raw);
         if !raw.is_empty() {
             return format!("本地磁盘 ({raw})");
         }
@@ -157,7 +239,7 @@ fn fs_upload_root_name(dir: &std::path::Path) -> String {
     #[cfg(windows)]
     {
         let raw = dir.to_string_lossy();
-        let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let raw = strip_extended_prefix(raw.as_ref());
         let bytes = raw.as_bytes();
         if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             return format!("{} 盘", bytes[0] as char);
@@ -1074,6 +1156,10 @@ mod tests {
             path.len() == 3 && path.ends_with(":\\")
         }));
         assert!(fs_dir_name(std::path::Path::new("C:\\")).contains("C:"));
+        assert_eq!(
+            fs_dir_name(std::path::Path::new(r"\\?\C:\")),
+            "本地磁盘 (C:)"
+        );
         assert_eq!(fs_upload_root_name(std::path::Path::new("C:\\")), "C 盘");
         assert_eq!(
             fs_upload_root_name(std::path::Path::new(r"\\?\D:\")),

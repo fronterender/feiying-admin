@@ -230,13 +230,15 @@
 .hb-base-path:empty { display:none; }
 .hb-base-check { flex:none; width:18px; font-weight:600; color:#7c5cff; text-align:center; }
 .hb-base-empty { padding:16px 12px; color:#8f959e; font-size:12px; }
-.hana-index-row { display:flex; align-items:center; justify-content:space-between; gap:16px; margin:12px 0; padding:10px 12px; border:1px solid #e5e7ed; border-radius:8px; background:#fafbfc; }
+.hana-index-row { display:flex; flex-direction:column; gap:8px; margin:12px 0; padding:10px 12px; border:1px solid #e5e7ed; border-radius:8px; background:#fafbfc; }
 .hana-index-row > div { display:flex; flex-direction:column; gap:3px; min-width:0; }
 .hana-index-title { font-size:13px; font-weight:600; color:#1f2329; }
 .hana-index-row small { font-size:12px; color:#646a73; line-height:1.45; }
-.hana-index-row select { min-width:220px; max-width:45%; height:34px; border:1px solid var(--line); border-radius:7px; padding:0 8px; background:#fff; color:var(--text); font:inherit; }
+.hana-index-list { display:flex; flex-wrap:wrap; gap:8px 16px; }
+.hana-index-option { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:var(--text); cursor:pointer; }
+.hana-index-option input { width:15px; height:15px; accent-color:#3370ff; }
 .hb-index-plan { margin:6px 0; padding:6px 8px; border-radius:6px; background:#f2f6ff; color:#235dc5; font-size:12px; }
-@media(max-width:600px) { .hana-index-row { flex-direction:column; align-items:stretch; } .hana-index-row select { max-width:none; } }
+@media(max-width:600px) { .hana-index-row { align-items:stretch; } }
 .hana-base-dialog .hb-buttons:has(>button[hidden]:only-child) { display:none; }
 @media(max-width:600px) { .hb-field { grid-template-columns:1fr; gap:8px; } .hb-base-menu { max-height:240px; } }
 .hb-buttons { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
