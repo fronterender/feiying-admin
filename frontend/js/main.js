@@ -5,7 +5,18 @@
 // 心跳保活：页面关闭后后端超时自动退出进程
 setInterval(() => { fetch(API_BASE + "/api/ping").catch(() => {}); }, 2000);
 
+// 顶部版本徽章：读取后端（Cargo.toml）版本，版本只在后端维护一处；取不到时保留兜底号。
+async function refreshAppVersion() {
+  try {
+    const res = await apiGet("/api/ping");
+    const v = res && res.data && res.data.version;
+    const el = document.getElementById("app-version");
+    if (el && v) el.textContent = "v" + v;
+  } catch (e) { /* 本地服务未启动时忽略，沿用页面兜底版本号 */ }
+}
+
 window.onload = async () => {
+  void refreshAppVersion();
   if (await handleOAuthCallback()) return;
   if(typeof platformPortPrompt==='function')void platformPortPrompt();
   await loadModules();

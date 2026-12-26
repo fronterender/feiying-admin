@@ -44,9 +44,10 @@ env:
   #   只打 MD 邮箱：mail
   #   邮箱 + PDF  ：pdf,mail
   MODULE: light
-  # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用（默认）
-  #   改成 false 则出「platform.exe + frontend\」两件套，改前端不用重编
-  SINGLE_FILE: false
+  # ★ 单文件 exe：前端编进二进制，解压出来就一个 platform.exe，双击即用。
+  #   true  = 前端内嵌到 exe（embed-frontend），改前端需重新编译打包；
+  #   false = 出「platform.exe + frontend\」两件套，改前端不用重编。
+  SINGLE_FILE: true
 
 jobs:
   build-windows:

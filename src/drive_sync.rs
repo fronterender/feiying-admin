@@ -810,7 +810,7 @@ pub async fn preview(
             let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),None)};
             if e.kind=="folder"&&a=="reuse_folder"{let token=found.as_ref().and_then(|v|v["token"].as_str()).ok_or("云端目录没有 token")?;s.folders.lock().unwrap().insert(path.clone(),token.into());}
             if let Some(r)=found{s.remote.insert(path.clone(),r);}
-            s.plans.lock().unwrap().insert(path.clone(),a.clone());plan.push(json!({"path":path,"kind":e.kind,"size":e.size,"action":a}));
+            s.plans.lock().unwrap().insert(path.clone(),a.clone());plan.push(json!({"path":path,"kind":e.kind,"size":e.size,"abs":e.abs,"action":a}));
         }
         store_marks(&mark_path(),&marks)?; // Preflight storage and persist exact-session migration before cloud writes.
         let id=crate::credentials::random_bytes(24).ok_or("无法创建安全同步会话")?.iter().map(|b|format!("{b:02x}")).collect::<String>();
