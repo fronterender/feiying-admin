@@ -544,13 +544,25 @@ fn plan_indexed(
             return Err("源字段别名为空或格式无效".into());
         }
         let is_index = index_set.contains(&i);
-        let matches: Vec<_> = fields
+        // 优先按显示别名（label）匹配已有目标列；别名列不存在时再回退到原字段名（name），
+        // 以兼容历史上按原名建过的列。历史遗留的原名列与别名列并存时，采用别名列，不判为歧义。
+        let label_matches: Vec<_> = fields
             .iter()
-            .filter(|f| f["field_name"] == col.label || f["field_name"] == col.name)
+            .filter(|f| f["field_name"] == col.label)
             .collect();
+        let name_matches: Vec<_> = if label_matches.is_empty() {
+            fields.iter().filter(|f| f["field_name"] == col.name).collect()
+        } else {
+            Vec::new()
+        };
+        let matches = if !label_matches.is_empty() {
+            label_matches
+        } else {
+            name_matches
+        };
         if matches.len() > 1 {
             errors.push(format!(
-                "{}：原字段名与显示别名匹配多个目标字段，请调整别名",
+                "{}：显示别名（或原字段名）匹配到多个目标字段，请调整别名",
                 col.name
             ));
             continue;
@@ -1592,11 +1604,20 @@ mod tests {
             .unwrap()
             .2
             .is_empty());
+        // 别名列与历史原名列并存：优先采用别名列，不判为歧义。
         let f = [
             json!({"field_name":"A","type":1}),
             json!({"field_name":"甲","type":1}),
         ];
-        assert!(!plan(&cols[..1], &[vec![json!(1)]], &f)
+        let (maps, _, errors) = plan(&cols[..1], &[vec![json!(1)]], &f).unwrap();
+        assert!(errors.is_empty());
+        assert_eq!(maps[0].field["field_name"], "甲");
+        // 别名组内出现两个同名列，仍判定歧义。
+        let f2 = [
+            json!({"field_name":"甲","type":1}),
+            json!({"field_name":"甲","type":1}),
+        ];
+        assert!(!plan(&cols[..1], &[vec![json!(1)]], &f2)
             .unwrap()
             .2
             .is_empty());

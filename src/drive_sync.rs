@@ -309,6 +309,18 @@ pub async fn fs_children(
     }
 }
 
+/// 计算 dir 相对 base 的各段目录名；dir 不在 base 之下时返回 None（交由调用方回退）。
+fn relative_chain(base: &std::path::Path, dir: &std::path::Path) -> Option<Vec<String>> {
+    let rel = dir.strip_prefix(base).ok()?;
+    let mut chain = Vec::new();
+    for seg in rel.components() {
+        if let std::path::Component::Normal(s) = seg {
+            chain.push(s.to_string_lossy().to_string());
+        }
+    }
+    Some(chain)
+}
+
 fn fs_scan_dir(
     dir: &std::path::Path,
     root_name: &str,
@@ -371,6 +383,9 @@ fn fs_scan_dir(
 pub struct FsScan {
     #[serde(default)]
     paths: Vec<String>,
+    /// 当前目录选择器定位到的基准目录（本机绝对路径）；云端以它为根保留其下选中链层级。
+    #[serde(default)]
+    base: String,
 }
 
 pub async fn fs_scan(
@@ -386,17 +401,32 @@ pub async fn fs_scan(
     }
     let mut entries: Vec<Entry> = Vec::new();
     let result = async {
+        // 基准目录（选择器当前定位的那层）：云端以它为根，保留其下选中链的层级。
+        let base_dir = if q.base.trim().is_empty() { None } else { fs_resolve(&q.base).ok() };
         for raw in &q.paths {
             let dir = fs_resolve(raw)?;
-            let root_name = fs_upload_root_name(&dir);
+            let root_prefix = match base_dir.as_ref() {
+                Some(b) => match relative_chain(b, &dir) {
+                    Some(chain) => {
+                        let mut parts: Vec<String> = Vec::new();
+                        let bname = fs_upload_root_name(b);
+                        if !bname.is_empty() { parts.push(bname); }
+                        parts.extend(chain);
+                        if parts.is_empty() { fs_upload_root_name(&dir) } else { parts.join("/") }
+                    }
+                    // 选中目录不在基准之下（跨盘/跨目录）：回退为只保留选中目录名。
+                    None => fs_upload_root_name(&dir),
+                },
+                None => fs_upload_root_name(&dir),
+            };
             entries.push(Entry {
-                path: root_name.clone(),
+                path: root_prefix.clone(),
                 kind: "folder".into(),
                 size: 0,
                 modified: 0,
                 abs: dir.to_string_lossy().to_string(),
             });
-            fs_scan_dir(&dir, &root_name, "", &mut entries, 0)?;
+            fs_scan_dir(&dir, &root_prefix, "", &mut entries, 0)?;
         }
         if entries.len() > FS_MAX_ENTRIES {
             return Err("目录条目过多，请缩小所选范围".into());
@@ -1192,6 +1222,18 @@ mod tests {
         assert!(read_file_block(&abs, 8, 5).is_err(), "越界读到结尾应报错");
         assert!(read_file_block("", 0, 1).is_err(), "空路径应报错");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn relative_chain_keeps_subdir_chain_and_falls_outside() {
+        let base = std::path::Path::new("/base/电子专用发票");
+        let child = std::path::Path::new("/base/电子专用发票/2026年电子发票/11月电子发票");
+        assert_eq!(
+            relative_chain(base, child),
+            Some(vec!["2026年电子发票".into(), "11月电子发票".into()])
+        );
+        assert_eq!(relative_chain(base, base), Some(Vec::<String>::new()));
+        assert_eq!(relative_chain(base, std::path::Path::new("/other/x")), None);
     }
 
     #[cfg(windows)]

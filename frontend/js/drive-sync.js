@@ -352,12 +352,18 @@ async function dsConfirmFsSelection(){
   dsDirectoryStore('put',null).catch(()=>{});
   DRIVE_SYNC.fsLoading=true;dsRenderFsPicker();
   try{
-    const d=await dsApi('fs/scan',{paths});
+    const d=await dsApi('fs/scan',{paths,base:DRIVE_SYNC.fsHome?.path||''});
     const entries=d.entries||[];
     if(!entries.length)throw Error('所选文件夹下没有可同步的内容');
     DRIVE_SYNC.entries=entries;DRIVE_SYNC.files=new Map();
-    const rootFolders=entries.filter(e=>e.kind==='folder'&&!e.path.includes('/'));
-    DRIVE_SYNC.queue=paths.map((abs,i)=>({abs,name:rootFolders[i]?.path||abs.split('/').pop()||abs,rootName:rootFolders[i]?.path||''}));
+    const rootByAbs=new Map(entries.filter(e=>e.kind==='folder'&&e.abs).map(e=>[e.abs,e.path]));
+    const rootByName=new Map(entries.filter(e=>e.kind==='folder').map(e=>[e.path.split('/').pop(),e.path]));
+    DRIVE_SYNC.queue=paths.map((abs)=>{
+      const leaf=abs.split('/').pop()||abs;
+      const rootName=rootByAbs.get(abs)||rootByName.get(leaf)||'';
+      const name=rootName?rootName.split('/').pop():leaf;
+      return {abs,name,rootName};
+    });
     DRIVE_SYNC.localName=DRIVE_SYNC.queue.map(t=>t.name).join('、')||[...new Set(entries.map(e=>e.path.split('/')[0]))].join('、');
     dsInvalidate();
     closeModal();dsPaint();dsSaveConfig();
