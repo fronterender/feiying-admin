@@ -5,6 +5,7 @@ function hanaBaseUpdateAction(){
 }
 function hanaBaseSnapshot(options={}){
   const test=HANA_DEMO||HANA_LAST_DATA?.simulation;
+  if(test&&!options.allowTest)throw Error('当前为测试数据，需在同步弹窗中明确勾选后才能继续');
   if(HANA_QUERY_BUSY||!HANA_LAST_DATA?.rows?.length)throw Error('尚未读取当前表最新数据，请点击「同步多维表格」重新读取并同步');
   if(HANA_LAST_DATA.truncated)throw Error('当前查询结果被截断，请调整查询范围后再同步，避免漏数据');
   const table=HANA_RESULT_TABLE;

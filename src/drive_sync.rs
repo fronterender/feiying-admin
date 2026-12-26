@@ -1,6 +1,6 @@
 //! Local -> Drive sync. Account-scoped user token; association marks persisted locally; read-only cloud compare.
 //! `/fs/*` endpoints list local directories for the picker (read-only, same-origin, no deletion, no secret).
-//! File bytes currently still arrive from the browser selection; a server-side read path can be enabled later.
+//! 文件字节：后端目录扫描流程由服务端按 Entry.abs 直接从本机磁盘读块上传；浏览器句柄流程下仍由前端上传字节作为回退。
 use crate::error::ApiResponse;
 use axum::{
     body::Bytes,
@@ -338,6 +338,7 @@ fn fs_scan_dir(
                 kind: "folder".into(),
                 size: 0,
                 modified: 0,
+                abs: p.to_string_lossy().to_string(),
             });
             fs_scan_dir(&p, root_name, &rel, entries, depth + 1)?;
         } else {
@@ -359,6 +360,7 @@ fn fs_scan_dir(
                 kind: "file".into(),
                 size: meta.len(),
                 modified,
+                abs: p.to_string_lossy().to_string(),
             });
         }
     }
@@ -392,6 +394,7 @@ pub async fn fs_scan(
                 kind: "folder".into(),
                 size: 0,
                 modified: 0,
+                abs: dir.to_string_lossy().to_string(),
             });
             fs_scan_dir(&dir, &root_name, "", &mut entries, 0)?;
         }
@@ -457,6 +460,28 @@ fn path_ok(s: &str) -> bool {
         && !s.contains(['\\', '\0', '\r', '\n'])
         && s.split('/')
             .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 250)
+}
+/// 从本机磁盘读取指定区间的文件块（服务端读盘链路）。offset 为字节偏移，len 为期望字节数。
+fn read_file_block(abs: &str, offset: u64, len: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if abs.is_empty() {
+        return Err("缺少本机文件路径".into());
+    }
+    let mut f = std::fs::File::open(abs).map_err(|_| format!("无法打开本地文件：{abs}"))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|_| format!("本地文件定位失败：{abs}"))?;
+    let mut buf = vec![0u8; len as usize];
+    let mut read = 0usize;
+    while read < buf.len() {
+        let n = f
+            .read(&mut buf[read..])
+            .map_err(|_| format!("读取本地文件内容失败：{abs}"))?;
+        if n == 0 {
+            return Err("本地文件内容不完整，已读到结尾".into());
+        }
+        read += n;
+    }
+    Ok(buf)
 }
 fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -585,7 +610,7 @@ pub async fn folders(
         Err(e) => ApiResponse::fail(e),
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Entry {
     path: String,
     kind: String,
@@ -593,6 +618,9 @@ pub struct Entry {
     size: u64,
     #[serde(default)]
     modified: u64,
+    /// 本机磁盘绝对路径；后端扫描时填入，供服务端直接读文件块。浏览器句柄流程下为空，仍由前端上传字节。
+    #[serde(default)]
+    abs: String,
 }
 #[derive(Deserialize)]
 pub struct Start {
@@ -1136,17 +1164,25 @@ pub async fn part(
     let result=async{let _permit=WRITES.acquire().await.map_err(|_|"云盘上传并发许可已满，请稍候")?;let s=session(&q.session)?;
         if s.created.elapsed()>Duration::from_secs(7200){return Err("同步会话已过期".into());}
         let e=s.entries.get(&q.path).ok_or("文件不在选择范围内")?.clone();let c=http()?;let t=access(&c,&s.credential,&s.state).await?;
-        let (id,next,received)={
+        let (id,next,received,block)={
             let guard=s.uploads.lock().unwrap();
             let u=guard.get(&q.path).ok_or("请先准备上传")?;
-            let expected=(e.size-u.received).min(u.block_size);if q.seq!=u.next||q.seq>=u.blocks||body.len()as u64!=expected{return Err("文件块序号或大小不一致，未发送".into());}
-            (u.id.clone(),u.next,u.received)
+            let expected=(e.size-u.received).min(u.block_size);
+            if q.seq!=u.next||q.seq>=u.blocks{return Err("文件块序号不正确，未发送".into());}
+            let block=if !e.abs.is_empty(){
+                read_file_block(&e.abs,u.received,expected)?
+            }else{
+                if body.len()as u64!=expected{return Err("文件块大小不一致，未发送".into());}
+                body.to_vec()
+            };
+            if block.len()as u64!=expected{return Err("文件块大小不一致，未发送".into());}
+            (u.id.clone(),u.next,u.received,block)
         };
         let boundary=format!("DriveSync{id}");let mut bytes=Vec::new();
-        for (name,value) in [("upload_id",id.clone()),("seq",q.seq.to_string()),("size",body.len().to_string())]{bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());}
-        bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"block\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());bytes.extend_from_slice(&body);bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        for (name,value) in [("upload_id",id.clone()),("seq",q.seq.to_string()),("size",block.len().to_string())]{bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());}
+        bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"block\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());bytes.extend_from_slice(&block);bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         response(c.post(format!("{BASE}/open-apis/drive/v1/files/upload_part")).bearer_auth(&t).header("Content-Type",format!("multipart/form-data; boundary={boundary}")).body(bytes),WriteKind::File).await?;
-        let received=received+body.len()as u64;
+        let received=received+block.len()as u64;
         if let Some(u)=s.uploads.lock().unwrap().get_mut(&q.path){u.next=next+1;u.received=received;}
         Ok::<_,String>(json!({"received":received}))}.await;
     match result {
@@ -1157,6 +1193,19 @@ pub async fn part(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_file_block_reads_exact_range_and_reports_truncation() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("ds-block-test-{}.bin", std::process::id()));
+        std::fs::write(&path, b"0123456789").unwrap();
+        let abs = path.to_string_lossy().to_string();
+        let block = read_file_block(&abs, 4, 3).unwrap();
+        assert_eq!(&block, b"456");
+        assert!(read_file_block(&abs, 8, 5).is_err(), "越界读到结尾应报错");
+        assert!(read_file_block("", 0, 1).is_err(), "空路径应报错");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -1207,6 +1256,7 @@ mod tests {
             kind: "file".into(),
             size: 1,
             modified: 1,
+            abs: String::new(),
         };
         assert!(validate_entries(&[e.clone()]).is_err());
         assert!(validate_entries(&[
@@ -1214,7 +1264,8 @@ mod tests {
                 path: "资料".into(),
                 kind: "folder".into(),
                 size: 0,
-                modified: 0
+                modified: 0,
+                abs: String::new(),
             },
             e
         ])
@@ -1227,6 +1278,7 @@ mod tests {
             kind: "file".into(),
             size: 12,
             modified: 7,
+            abs: String::new(),
         };
         let r = json!({"type":"file","token":"x","modified_time":"9"});
         let m = Mark {
@@ -1266,12 +1318,49 @@ mod tests {
         }
     }
     #[test]
+    fn switching_root_rebuilds_index_and_does_not_reuse_old_target() {
+        let e = Entry {
+            path: "a.pdf".into(),
+            kind: "file".into(),
+            size: 12,
+            modified: 7,
+            abs: String::new(),
+        };
+        let old_key = mark_key("app", "u1", "root-old", "a.pdf");
+        let mut marks = HashMap::new();
+        marks.insert(
+            old_key,
+            Mark {
+                size: 12,
+                modified: 7,
+                token: "cloud-old".into(),
+                remote_modified: "9".into(),
+                credential: "app".into(),
+                user: "u1".into(),
+                root: "root-old".into(),
+                path: "a.pdf".into(),
+                synced_at: 1,
+                verified: true,
+            },
+        );
+        // 切换到新目标目录：键不同，旧目录的已验证关联查不到，不能据此判“未变化跳过”。
+        let new_key = mark_key("app", "u1", "root-new", "a.pdf");
+        let reused = marks.get(&new_key);
+        assert!(reused.is_none());
+        // 新目录为空：整份清单都应作为新增上传。
+        assert_eq!(action(&e, None, reused), "upload");
+        // 新目录存在同名文件，但没有新目录关联：走覆盖/冲突核对，绝不沿用旧目录跳过。
+        let same_name = json!({"type":"file","token":"cloud-old","modified_time":"9"});
+        assert_ne!(action(&e, Some(&same_name), reused), "skip");
+    }
+    #[test]
     fn confirmed_upload_only_skips_unchanged_file() {
         let e = Entry {
             path: "a.pdf".into(),
             kind: "file".into(),
             size: 12,
             modified: 7,
+            abs: String::new(),
         };
         let r = json!({"type":"file","token":"cloud1","modified_time":"9"});
         let mut m: Mark = serde_json::from_value(

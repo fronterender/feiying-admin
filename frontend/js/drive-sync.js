@@ -79,7 +79,16 @@ async function dsCredentialChanged(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing)
   let root=dsConfig().targets?.[DRIVE_SYNC.credential]||'';try{root=root||localStorage.getItem('drive-sync-root:'+DRIVE_SYNC.credential)||'';}catch{}
   dsEl('ds-folder').value=root;DRIVE_SYNC.folder=root;dsInvalidate();dsSaveConfig();dsMessage('已记住所选凭证；选择本地文件夹和云盘链接后可立即同步。');
 }
-function dsTargetChanged(){if(DRIVE_SYNC.busy)return;DRIVE_SYNC.demo=false;DRIVE_SYNC.folder=dsEl('ds-folder').value.trim();dsInvalidate();dsSaveConfig();}
+function dsTargetChanged(){
+  if(DRIVE_SYNC.busy)return;
+  DRIVE_SYNC.demo=false;
+  DRIVE_SYNC.folder=dsEl('ds-folder').value.trim();
+  // 目标目录变更即新的同步基准：丢弃旧计划与旧结果文案，本地清单保留不变。
+  DRIVE_SYNC.messageText='';DRIVE_SYNC.messageError=false;
+  dsInvalidate();
+  dsSaveConfig();
+  if(dsToken(DRIVE_SYNC.folder))dsMessage('目标目录已切换；将按新目录重新比对，本地清单不变也会同步到新目录。');
+}
 function dsChildChanged(){if(DRIVE_SYNC.busy)return;DRIVE_SYNC.folder=dsEl('ds-child').value||dsToken(dsEl('ds-folder').value);dsInvalidate();}
 function dsOpenChild(){if(DRIVE_SYNC.busy)return;const token=dsEl('ds-child')?.value;if(!token)return dsMessage('请先选择子目录。');dsEl('ds-folder').value=token;return dsLoadFolders();}
 async function dsApi(path,body){let r;try{r=await apiPost('/api/tools/drive-sync/'+path,body);}catch(e){if(e instanceof SyntaxError)throw Error('云盘同步后端接口尚未启用，请使用支持此功能的新版本服务');throw e;}if(!r?.success)throw Error(r?.message||'同步接口失败（新接口可能尚未部署）');return r.data;}
@@ -516,14 +525,16 @@ async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYN
         await dsPauseBoundary(done,plan.items.length);if(DRIVE_SYNC.stop)return;
         currentPath=entry.path;DRIVE_SYNC.statuses.set(entry.path,'正在同步…');dsPaint();
         if(entry.action==='skip'){DRIVE_SYNC.statuses.set(entry.path,'已跳过');done++;return;}
-        const file=DRIVE_SYNC.files.get(entry.path);if(!file||file.size!==entry.size)throw Error('本地文件已变化，请重新选择：'+entry.path);
+        const file=DRIVE_SYNC.files.get(entry.path);
+        if(!file && !entry.abs)throw Error('本地文件已变化，请重新选择：'+entry.path);
+        if(file && file.size!==entry.size)throw Error('本地文件已变化，请重新选择：'+entry.path);
         const p=await operation(entry.path,'prepare');
         for(let i=0;i<p.block_num;i++){
           if(DRIVE_SYNC.stop)return;
-          const blob=file.slice(i*p.block_size,Math.min(file.size,(i+1)*p.block_size));
+          const blob=file?file.slice(i*p.block_size,Math.min(file.size,(i+1)*p.block_size)):undefined;
           const url='/api/tools/drive-sync/part?session='+encodeURIComponent(plan.session)+'&path='+encodeURIComponent(entry.path)+'&seq='+i;
           const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),120000);let r;
-          try{const response=await fetch(API_BASE+url,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:blob,signal:controller.signal});try{r=await response.json();}catch{throw Error('上传接口响应无法解析，结果未知，请核对云端，不要重复提交');}if(!response.ok||!r?.success)throw Error(r?.message||'文件块上传失败');}finally{clearTimeout(timer);}
+          try{const response=await fetch(API_BASE+url,{method:'POST',headers:blob?{'Content-Type':'application/octet-stream'}:{},body:blob,signal:controller.signal});try{r=await response.json();}catch{throw Error('上传接口响应无法解析，结果未知，请核对云端，不要重复提交');}if(!response.ok||!r?.success)throw Error(r?.message||'文件块上传失败');}finally{clearTimeout(timer);}
           DRIVE_SYNC.statuses.set(entry.path,`上传块 ${i+1} / ${p.block_num}`);dsPaint();
         }
         if(DRIVE_SYNC.stop)return;
