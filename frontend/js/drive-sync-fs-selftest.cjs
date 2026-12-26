@@ -46,6 +46,8 @@ function seed(f){
   assert.equal(f.run(`dsFsTriState('/Users/测试/资料/明细')`),'none','另一分支不被带入');
   n++;
   // 确认选择：把实选根目录 POST 到 fs/scan 并填充清单
+  // 先种入上一次残留的浏览器句柄与多根树，确认新目录后必须清除，避免沿用旧文件夹
+  f.run(`DRIVE_SYNC.handle={kind:'directory',name:'旧目录'};DRIVE_SYNC.roots=[{name:'旧目录',handle:{},tree:{},files:new Map(),dirs:new Set()}];`);
   await f.run(`dsConfirmFsSelection()`);
   const scan=f.posts.find(p=>p.url.endsWith('/fs/scan'));
   assert.ok(scan,'调用了 fs/scan');
@@ -57,6 +59,8 @@ function seed(f){
   const q=f.run(`DRIVE_SYNC.queue[0]`);
   assert.equal(q.abs,'/Users/测试/资料/空目录','任务记录绝对路径');
   assert.equal(q.rootName,'空目录','任务记录清单根名');
+  assert.equal(f.run('DRIVE_SYNC.handle'), null, '确认新目录后旧浏览器句柄已清除');
+  assert.equal(f.run('DRIVE_SYNC.roots.length'), 0, '旧多根句柄树已清除');
   n++;
   // 移除任务：队列出队，并剔除其展开出的清单条目，不删除本地或云端文件
   f.run(`dsRemoveQueueTask('${encodeURIComponent('/Users/测试/资料/空目录')}')`);
@@ -136,6 +140,15 @@ function seed(f){
   f2.run(`dsRenderFsPicker()`);
   html=f2.run(`document.querySelector('#modal-root .modal-body').innerHTML`);
   assert.ok(html.includes('data-indet'),'半选父节点输出 data-indet');
+  n++;
+  // 文件系统根（/）按系统根渲染：显示系统根目录，不出现返回此电脑按钮
+  let f7=fixture();
+  f7.run(`DRIVE_SYNC.fsHome={path:'/',name:'根目录',parent:'',items:[{name:'Users',path:'/Users',parent:'/'}]};
+DRIVE_SYNC.fsNodes=new Map([['/',{path:'/',name:'根目录',parent:'',items:[{name:'Users',path:'/Users',parent:'/'}],loaded:true}]]);`);
+  f7.run(`dsRenderFsPicker()`);
+  let h7=f7.run(`document.querySelector('#modal-root .modal-body').innerHTML`);
+  assert.ok(h7.includes('系统根目录'),'文件系统根标记为系统根目录');
+  assert.ok(!h7.includes('返回此电脑'),'系统根下不显示返回按钮');
   n++;
   console.log(`${n}/${n} backend-fed folder picker tests passed; no real filesystem or cloud writes`);
 })().catch(e=>{console.error(e);process.exitCode=1});

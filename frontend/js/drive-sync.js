@@ -40,13 +40,13 @@ async function dsPrepareLocal(){
   DRIVE_SYNC.entries=entries;DRIVE_SYNC.files=files;DRIVE_SYNC.localName=handle.name;
 }
 
-const DS_ACTIONS={create_folder:'创建目录',reuse_folder:'复用目录',upload:'新增文件',overwrite:'更新同名文件（需确认）',skip:'跳过未变化文件',conflict:'同名或类型冲突（不执行）',uploaded:'已上传',overwritten:'已更新',skipped:'已跳过',folder_ready:'目录已就绪',folder_reused:'目录已复用'};
+const DS_ACTIONS={create_folder:'创建目录',reuse_folder:'复用目录',upload:'新增文件',overwrite:'更新同名文件（需确认）',skip:'云端同名跳过',conflict:'同名或类型冲突（不执行）',uploaded:'已上传',overwritten:'已更新',skipped:'已跳过',folder_ready:'目录已就绪',folder_reused:'目录已复用'};
 // 同时在途的上传项数：文件夹与文件共用一个 4 路并发池，速率由后端各自 5 QPS 槽控制。
 const DS_CONCURRENCY=4;
 function dsEl(id){return document.getElementById(id);}
 function dsToken(raw){const text=String(raw||'').trim();if(/^[A-Za-z0-9_-]{1,256}$/.test(text))return text;try{const url=new URL(text);if(!/^https?:$/.test(url.protocol))return '';const match=url.pathname.match(/^\/drive\/folder\/([A-Za-z0-9_-]+)\/?$/);return match?match[1]:'';}catch{return '';}}
 function dsPath(path){return !!path&&path.length<=4096&&!/[\\\0\r\n]/.test(path)&&path.split('/').every(c=>c&&c!=='.'&&c!=='..');}
-function dsInvalidate(){DRIVE_SYNC.plan=null;DRIVE_SYNC.lastPlan=null;DRIVE_SYNC.statuses.clear();++DRIVE_SYNC.seq;dsPaint();}
+function dsInvalidate(){DRIVE_SYNC.plan=null;DRIVE_SYNC.lastPlan=null;DRIVE_SYNC.statuses.clear();DRIVE_SYNC.messageText='';DRIVE_SYNC.messageError=false;++DRIVE_SYNC.seq;dsPaint();}
 function dsMessage(text,error=false){DRIVE_SYNC.messageText=String(text||'');DRIVE_SYNC.messageError=!!error;const el=dsEl('ds-status');if(el){el.textContent=DRIVE_SYNC.messageText;el.className=error?'hana-err':'hana-status';}}
 function driveSyncRender(){
   // Reopening the tools panel must not cancel an active transfer.
@@ -101,7 +101,7 @@ async function dsLoadFolders(){
     dsMessage('已读取 '+DRIVE_SYNC.folders.length+' 个子文件夹，可选择目标或使用指定目录。');
   }catch(e){if(seq===DRIVE_SYNC.seq)dsMessage(e.message,true);}
 }
-function dsSetEntries(entries,files,tip){DRIVE_SYNC.demo=false;DRIVE_SYNC.entries=entries;DRIVE_SYNC.files=files;dsInvalidate();if(dsEl('ds-selection-tip'))dsEl('ds-selection-tip').textContent=tip;}
+function dsSetEntries(entries,files,tip){DRIVE_SYNC.demo=false;DRIVE_SYNC.entries=entries;DRIVE_SYNC.files=files;DRIVE_SYNC.handle=null;DRIVE_SYNC.roots=[];DRIVE_SYNC.selected=new Set();DRIVE_SYNC.explicit=new Set();DRIVE_SYNC.implied=new Set();dsInvalidate();if(dsEl('ds-selection-tip'))dsEl('ds-selection-tip').textContent=tip;}
 function dsPickFiles(){if(!DRIVE_SYNC.busy)dsEl('ds-file-input')?.click();}
 function dsInputFiles(input){if(DRIVE_SYNC.busy)return;const files=new Map();for(const file of input.files||[]){if(!dsPath(file.name)||files.has(file.name)){dsMessage('文件名非法或存在重复同名文件，请分次选择。',true);return;}files.set(file.name,file);}dsSetEntries([...files].map(([path,file])=>({path,kind:'file',size:file.size,modified:file.lastModified})),files,'将选中的文件直接同步到指定云盘目录。');input.value='';}
 async function dsReadDirectory(handle,parent,entries,files){const path=parent?parent+'/'+handle.name:handle.name;if(!dsPath(path))throw Error('目录路径不合法：'+path);entries.push({path,kind:'folder',size:0,modified:0});
@@ -315,7 +315,7 @@ function dsRenderFsPicker(){
   const root=DRIVE_SYNC.fsNodes.get(DRIVE_SYNC.fsHome.path);
   const rootItems=root?root.items.filter(it=>!it.name.startsWith('.')):[];
   const groups=rootItems.map(it=>{const c=DRIVE_SYNC.fsNodes.get(it.path)||dsFsGetNode(it.path);return dsRenderFsNode(c,0);}).join('');
-  const systemRoot=!DRIVE_SYNC.fsHome.path;
+  const systemRoot=!DRIVE_SYNC.fsHome.path||DRIVE_SYNC.fsHome.path==='/';
   const currentSelected=!systemRoot&&DRIVE_SYNC.fsExplicit.has(DRIVE_SYNC.fsHome.path);
   const rootLine=root?`<div class="ds-tree-root"><div class="ds-tree-current"><span>${escapeHtml(DRIVE_SYNC.fsHome.name)}${systemRoot?' · 系统根目录':' · '+escapeHtml(dsFsDisplayPath(DRIVE_SYNC.fsHome.path))}</span><div class="ds-tree-current-acts">${systemRoot?'':`<button type="button" class="btn btn-light" onclick="dsFsGoHome()" ${DRIVE_SYNC.fsLocating?'disabled':''}>返回此电脑</button><button type="button" class="btn btn-light" onclick="dsFsSelectCurrent()">${currentSelected?'取消选择当前文件夹':'选择当前文件夹'}</button>`}</div></div></div>`:'';
   const picked=[...DRIVE_SYNC.fsExplicit].length;
@@ -350,10 +350,15 @@ async function dsConfirmFsSelection(){
     const entries=d.entries||[];
     if(!entries.length)throw Error('所选文件夹下没有可同步的内容');
     DRIVE_SYNC.entries=entries;DRIVE_SYNC.files=new Map();
+    // 本次以后端扫描出的新目录为准：清掉旧浏览器目录句柄、多根句柄树及其选择集，
+    // 防止准备阶段用旧文件夹重读、覆盖新清单；同时移除持久化的旧句柄。
+    DRIVE_SYNC.handle=null;DRIVE_SYNC.roots=[];
+    DRIVE_SYNC.selected=new Set();DRIVE_SYNC.explicit=new Set();DRIVE_SYNC.implied=new Set();
+    dsDirectoryStore('put',null).catch(()=>{});
     const rootFolders=entries.filter(e=>e.kind==='folder'&&!e.path.includes('/'));
     DRIVE_SYNC.queue=paths.map((abs,i)=>({abs,name:rootFolders[i]?.path||abs.split('/').pop()||abs,rootName:rootFolders[i]?.path||''}));
     DRIVE_SYNC.localName=DRIVE_SYNC.queue.map(t=>t.name).join('、')||[...new Set(entries.map(e=>e.path.split('/')[0]))].join('、');
-    DRIVE_SYNC.demo=false;DRIVE_SYNC.plan=null;DRIVE_SYNC.lastPlan=null;
+    DRIVE_SYNC.demo=false;dsInvalidate();
     closeModal();dsPaint();dsSaveConfig();
     dsMessage('已选择 '+entries.filter(e=>e.kind==='folder').length+' 个目录、'+entries.filter(e=>e.kind==='file').length+' 个文件，将按目录层级同步。');
   }catch(e){dsMessage(e.message,true);}
@@ -401,7 +406,7 @@ async function dsPreview(){if(DRIVE_SYNC.busy)return;
   const credential=dsEl('ds-credential')?.value,folder=dsEl('ds-child')?.value||dsToken(dsEl('ds-folder')?.value);
   if(!credential||!folder||!DRIVE_SYNC.entries.length)return dsMessage('请选择本地内容、自建应用凭证和目标云盘目录。',true);
   DRIVE_SYNC.credential=credential;DRIVE_SYNC.folder=folder;dsInvalidate();const seq=DRIVE_SYNC.seq;dsMessage('正在核对云端同路径文件并生成计划（不会上传）…');
-  try{const plan=await dsApi('preview',{credential,folder,entries:DRIVE_SYNC.entries});if(seq!==DRIVE_SYNC.seq)return;DRIVE_SYNC.plan=plan;dsPaint();dsMessage(plan.items.some(e=>e.action==='conflict')?'存在同名或类型冲突，请处理后重新预览，当前不可执行。':'预览完成。未变化判断使用已同步的大小/修改时间；可开始同步，不删除云端其他文件。');}
+  try{const plan=await dsApi('preview',{credential,folder,entries:DRIVE_SYNC.entries});if(seq!==DRIVE_SYNC.seq)return;DRIVE_SYNC.plan=plan;dsPaint();dsMessage(plan.items.some(e=>e.action==='conflict')?'存在同名或类型冲突，请处理后重新预览，当前不可执行。':'预览完成。云端已有同名文件将跳过，其余新增上传；不删除云端其他文件。');}
   catch(e){if(seq===DRIVE_SYNC.seq)dsMessage(e.message,true);}
 }
 function dsNeedsAuthorization(message){return /99991679|尚未设置用户授权/.test(String(message||''));}
@@ -543,7 +548,7 @@ async function dsExecute(){if(DRIVE_SYNC.busy||DRIVE_SYNC.authorizing||DRIVE_SYN
       },()=>dsPauseBoundary(done,plan.items.length));
     }
     const skipped=plan.items.filter(e=>e.kind==='file'&&e.action==='skip').length;
-    dsMessage(DRIVE_SYNC.stop?'已停止后续上传；已完成项及本地关联保留，未完成项请重新核对。':'同步完成，处理 '+done+' 项，跳过 '+skipped+' 个未变化文件；成功文件的本地关联已保存，未删除云端其他内容。');
+    dsMessage(DRIVE_SYNC.stop?'已停止后续上传；已完成项及本地关联保留，未完成项请重新核对。':'同步完成，处理 '+done+' 项，跳过 '+skipped+' 个云端同名文件；成功文件的本地关联已保存，未删除云端其他内容。');
   }catch(e){DRIVE_SYNC.needsConsent=dsNeedsAuthorization(e.message);if(currentPath)DRIVE_SYNC.statuses.set(currentPath,'失败 / 结果待核对：'+e.message);dsMessage('同步停止：'+e.message+(DRIVE_SYNC.needsConsent?'。请先开通并发布云盘读写权限，点击下方补充用户授权后重新同步。':'。已完成项保留，请核对云端清单后重新同步。'),true);}
   finally{DRIVE_SYNC.busy=false;DRIVE_SYNC.pauseRequested=false;DRIVE_SYNC.paused=false;const waiters=DRIVE_SYNC.resumeWaiters.splice(0);waiters.forEach(w=>w());DRIVE_SYNC.plan=null;dsPaint();}
 }

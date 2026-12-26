@@ -218,11 +218,12 @@ fn fs_root_payload() -> Result<Value, String> {
 
 #[cfg(not(windows))]
 fn fs_root_payload() -> Result<Value, String> {
-    let home = fs_home();
-    let items = fs_list_dir(&home)?;
+    // macOS / Linux 从文件系统根目录开始，而不是用户主目录。
+    let root = std::path::PathBuf::from("/");
+    let items = fs_list_dir(&root)?;
     Ok(json!({
-        "path": home.to_string_lossy().to_string(),
-        "name": home.file_name().and_then(|n| n.to_str()).unwrap_or("根目录"),
+        "path": "/",
+        "name": "根目录",
         "parent": "",
         "items": items,
     }))
@@ -285,7 +286,6 @@ pub async fn fs_children(
         return ApiResponse::fail("请在本机页面使用云盘同步");
     }
     let result = async {
-        #[cfg(windows)]
         if q.path.trim().is_empty() {
             return fs_root_payload();
         }
@@ -768,21 +768,8 @@ fn action(e: &Entry, r: Option<&Value>, mark: Option<&Mark>) -> String {
     if e.kind == "folder" {
         return "reuse_folder".into();
     }
-    if mark.is_some_and(|m| {
-        m.size == e.size
-            && m.modified == e.modified
-            && r["token"] == m.token
-            && m.verified
-            && !m.remote_modified.is_empty()
-            && r["modified_time"] == m.remote_modified
-    }) {
-        "skip"
-    } else if mark.is_some_and(|m| !m.verified && r["token"] == m.token) {
-        "conflict"
-    } else {
-        "overwrite"
-    }
-    .into()
+    // 云端已存在同名文件：一律跳过，不重复上传，也不覆盖已有文件。
+    "skip".into()
 }
 pub async fn preview(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1231,6 +1218,22 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn picker_root_lists_filesystem_root_not_home() {
+        let root = fs_root_payload().unwrap();
+        assert_eq!(root["path"], "/");
+        assert_eq!(root["name"], "根目录");
+        let items = root["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        assert!(
+            items.iter().any(|i| i["name"].as_str() == Some("Users")),
+            "文件系统根下应能看到顶层 Users 目录"
+        );
+        assert_eq!(fs_dir_name(std::path::Path::new("/")), "根目录");
+        assert_eq!(fs_upload_root_name(std::path::Path::new("/")), "根目录");
+    }
+
     #[test]
     fn forbidden_reports_exact_stage() {
         let e = cloud_error(
@@ -1295,7 +1298,7 @@ mod tests {
         };
         assert_eq!(action(&e, None, None), "upload");
         assert_eq!(action(&e, Some(&r), Some(&m)), "skip");
-        assert_eq!(action(&e, Some(&r), None), "overwrite");
+        assert_eq!(action(&e, Some(&r), None), "skip");
         assert_eq!(
             action(&e, Some(&json!({"type":"folder"})), None),
             "conflict"
@@ -1349,12 +1352,12 @@ mod tests {
         assert!(reused.is_none());
         // 新目录为空：整份清单都应作为新增上传。
         assert_eq!(action(&e, None, reused), "upload");
-        // 新目录存在同名文件，但没有新目录关联：走覆盖/冲突核对，绝不沿用旧目录跳过。
+        // 新目录存在同名文件：按云端名称跳过；判定不沿用旧目录的已验证关联。
         let same_name = json!({"type":"file","token":"cloud-old","modified_time":"9"});
-        assert_ne!(action(&e, Some(&same_name), reused), "skip");
+        assert_eq!(action(&e, Some(&same_name), reused), "skip");
     }
     #[test]
-    fn confirmed_upload_only_skips_unchanged_file() {
+    fn same_name_files_are_skipped_without_overwrite() {
         let e = Entry {
             path: "a.pdf".into(),
             kind: "file".into(),
@@ -1363,26 +1366,25 @@ mod tests {
             abs: String::new(),
         };
         let r = json!({"type":"file","token":"cloud1","modified_time":"9"});
-        let mut m: Mark = serde_json::from_value(
+        let m: Mark = serde_json::from_value(
             json!({"size":12,"modified":7,"token":"cloud1","remote_modified":"9","verified":true}),
         )
         .unwrap();
+        // 云端同名文件一律跳过，不覆盖；有无本地关联、大小/时间是否一致都不影响。
         assert_eq!(action(&e, Some(&r), Some(&m)), "skip");
-        m.modified = 8;
-        assert_eq!(action(&e, Some(&r), Some(&m)), "overwrite");
-        m.modified = 7;
-        assert_eq!(
-            action(
-                &e,
-                Some(&json!({"type":"file","token":"cloud1","modified_time":"10"})),
-                Some(&m)
-            ),
-            "overwrite"
-        );
+        assert_eq!(action(&e, Some(&r), None), "skip");
+        let mut m2 = m.clone();
+        m2.size = 99;
+        assert_eq!(action(&e, Some(&r), Some(&m2)), "skip");
+        // 云端无同名：新增上传。
         assert_eq!(action(&e, None, Some(&m)), "upload");
-        m.verified = false;
-        assert_eq!(action(&e, Some(&r), Some(&m)), "conflict");
-        assert_eq!(action(&e, None, Some(&m)), "conflict");
+        // 上次上传待核对（关联未核实）：冲突拦截，不自动提交。
+        let mut bad = m.clone();
+        bad.verified = false;
+        assert_eq!(action(&e, Some(&r), Some(&bad)), "conflict");
+        assert_eq!(action(&e, None, Some(&bad)), "conflict");
+        // 同名但类型不一致：冲突。
+        assert_eq!(action(&e, Some(&json!({"type":"folder"})), None), "conflict");
     }
     #[test]
     fn association_persists_and_storage_errors_are_visible() {
