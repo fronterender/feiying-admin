@@ -39,6 +39,7 @@ fn strip_extended_prefix(s: &str) -> &str {
 /// 轻量 kernel32 封装：枚举报已分配盘符的驱动器、识别类型并读取卷标。
 /// 网络映射盘（含网盘客户端挂载的云盘）即使暂时未就绪也需要出现在选择器里。
 #[cfg(windows)]
+#[allow(dead_code)]
 mod win {
     pub const DRIVE_REMOVABLE: u32 = 2;
     pub const DRIVE_FIXED: u32 = 3;
@@ -180,15 +181,29 @@ pub struct FsQuery {
 #[cfg(windows)]
 fn fs_root_payload() -> Result<Value, String> {
     let mut items = Vec::new();
+    let mask = win::drive_mask();
     for letter in b'A'..=b'Z' {
-        let drive = format!("{}:\\", letter as char);
-        let path = std::path::PathBuf::from(&drive);
-        if path.is_dir() {
-            items.push(json!({
-                "name": format!("本地磁盘 ({}:)", letter as char),
-                "path": drive,
-            }));
+        let bit = 1u32 << (letter - b'A');
+        if mask & bit == 0 {
+            continue;
         }
+        let drive = format!("{}:\\", letter as char);
+        let dtype = win::drive_type(&drive);
+        let accessible = std::path::PathBuf::from(&drive).is_dir();
+        // 网络映射盘（含网盘客户端挂载的云盘）即使暂时未就绪也列出，展开时再按可读与否提示。
+        if !accessible && dtype != win::DRIVE_REMOTE {
+            continue;
+        }
+        let fallback = match dtype {
+            win::DRIVE_REMOTE => format!("网络磁盘 ({}:)", letter as char),
+            win::DRIVE_CDROM => format!("光盘 ({}:)", letter as char),
+            _ => format!("本地磁盘 ({}:)", letter as char),
+        };
+        let name = win::volume_label(&drive).unwrap_or(fallback);
+        items.push(json!({
+            "name": name,
+            "path": drive,
+        }));
     }
     if items.is_empty() {
         return Err("未检测到可访问的本机磁盘".into());
