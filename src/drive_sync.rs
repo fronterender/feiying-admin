@@ -807,7 +807,7 @@ pub async fn preview(
                     if let Some(time)=r["modified_time"].as_str().filter(|v|!v.is_empty()){m.remote_modified=time.into();m.verified=true;}
                 }
             }}
-            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),marks.get(&key))};
+            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),None)};
             if e.kind=="folder"&&a=="reuse_folder"{let token=found.as_ref().and_then(|v|v["token"].as_str()).ok_or("云端目录没有 token")?;s.folders.lock().unwrap().insert(path.clone(),token.into());}
             if let Some(r)=found{s.remote.insert(path.clone(),r);}
             s.plans.lock().unwrap().insert(path.clone(),a.clone());plan.push(json!({"path":path,"kind":e.kind,"size":e.size,"action":a}));
@@ -816,7 +816,7 @@ pub async fn preview(
         let id=crate::credentials::random_bytes(24).ok_or("无法创建安全同步会话")?.iter().map(|b|format!("{b:02x}")).collect::<String>();
         let mut all=sessions().lock().map_err(|_|"同步会话不可用")?;all.retain(|_,v|v.created.elapsed()<Duration::from_secs(7200));all.insert(id.clone(),Arc::new(s));
         let skipped=plan.iter().filter(|e|e["action"]=="skip").count();
-        Ok::<_,String>(json!({"session":id,"items":plan,"skipped_files":skipped,"association":true,"comparison":"按用户、凭证、目标目录和文件相对路径关联，核对大小/修改时间及云端标识；不删除云端文件"}))
+        Ok::<_,String>(json!({"session":id,"items":plan,"skipped_files":skipped,"association":true,"comparison":"实时读取目标云盘目录，仅按文件名比对：同名跳过，其余新增上传；不沿用本地关联缓存，不删除云端文件"}))
     }.await;
     match result {
         Ok(v) => ApiResponse::ok(v),
@@ -999,7 +999,7 @@ async fn operate(q: Op) -> Result<Value, String> {
             }
             let fresh = listing(&c, &t, &parent_token).await?;
             let matching: Vec<_> = fresh.iter().filter(|v| v["name"] == name).collect();
-            if matching.len() == 1 && action(&e, Some(matching[0]), existing.get(&key)) == "skip" {
+            if matching.len() == 1 && action(&e, Some(matching[0]), None) == "skip" {
                 let result = json!({"action":"skipped","association_saved":true,"verified":true});
                 s.completed
                     .lock()

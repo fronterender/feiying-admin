@@ -24,10 +24,8 @@ async function dsRestoreConfig(){
   const config=dsConfig();DRIVE_SYNC.configLoaded=true;
   if(!DRIVE_SYNC.credential)DRIVE_SYNC.credential=typeof config.credential==='string'?config.credential:'';
   if(!DRIVE_SYNC.folder)DRIVE_SYNC.folder=String(config.targets?.[DRIVE_SYNC.credential]||'');
-  if(!DRIVE_SYNC.localName)DRIVE_SYNC.localName=String(config.localName||'');
-  if(!DRIVE_SYNC.handle){try{const h=await dsDirectoryStore('get');if(h?.kind==='directory')DRIVE_SYNC.handle=h;}catch{}}
+  // 不恢复上一次的本地目录句柄与目录名：本次必须重新勾选文件夹，避免沿用旧清单/旧缓存。
   // Do not enumerate files or request permissions on module entry.
-  if(DRIVE_SYNC.handle)DRIVE_SYNC.localName=DRIVE_SYNC.handle.name;
 }
 async function dsPrepareLocal(){
   if(DRIVE_SYNC.roots.length){if(!DRIVE_SYNC.entries.length)throw Error('未勾选要同步的文件夹');return;}
@@ -344,21 +342,24 @@ async function dsOpenPicker(){
 async function dsConfirmFsSelection(){
   const paths=[...DRIVE_SYNC.fsExplicit];
   if(!paths.length){dsMessage('未勾选任何文件夹，请重新选择。',true);return;}
+  // 先彻底丢弃上一次的本地清单、队列、计划、状态与目录句柄：本次只认刚勾选的目录，
+  // 不沿用任何旧缓存；扫描失败也保留空清单，不回退到旧文件夹。
+  DRIVE_SYNC.entries=[];DRIVE_SYNC.files=new Map();DRIVE_SYNC.queue=[];
+  DRIVE_SYNC.handle=null;DRIVE_SYNC.roots=[];
+  DRIVE_SYNC.selected=new Set();DRIVE_SYNC.explicit=new Set();DRIVE_SYNC.implied=new Set();
+  DRIVE_SYNC.localName='';DRIVE_SYNC.demo=false;
+  dsInvalidate();
+  dsDirectoryStore('put',null).catch(()=>{});
   DRIVE_SYNC.fsLoading=true;dsRenderFsPicker();
   try{
     const d=await dsApi('fs/scan',{paths});
     const entries=d.entries||[];
     if(!entries.length)throw Error('所选文件夹下没有可同步的内容');
     DRIVE_SYNC.entries=entries;DRIVE_SYNC.files=new Map();
-    // 本次以后端扫描出的新目录为准：清掉旧浏览器目录句柄、多根句柄树及其选择集，
-    // 防止准备阶段用旧文件夹重读、覆盖新清单；同时移除持久化的旧句柄。
-    DRIVE_SYNC.handle=null;DRIVE_SYNC.roots=[];
-    DRIVE_SYNC.selected=new Set();DRIVE_SYNC.explicit=new Set();DRIVE_SYNC.implied=new Set();
-    dsDirectoryStore('put',null).catch(()=>{});
     const rootFolders=entries.filter(e=>e.kind==='folder'&&!e.path.includes('/'));
     DRIVE_SYNC.queue=paths.map((abs,i)=>({abs,name:rootFolders[i]?.path||abs.split('/').pop()||abs,rootName:rootFolders[i]?.path||''}));
     DRIVE_SYNC.localName=DRIVE_SYNC.queue.map(t=>t.name).join('、')||[...new Set(entries.map(e=>e.path.split('/')[0]))].join('、');
-    DRIVE_SYNC.demo=false;dsInvalidate();
+    dsInvalidate();
     closeModal();dsPaint();dsSaveConfig();
     dsMessage('已选择 '+entries.filter(e=>e.kind==='folder').length+' 个目录、'+entries.filter(e=>e.kind==='file').length+' 个文件，将按目录层级同步。');
   }catch(e){dsMessage(e.message,true);}
