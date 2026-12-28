@@ -732,6 +732,28 @@ fn write_marks_body(path: &std::path::Path, body: &str) -> Result<(), String> {
 fn mark_key(c: &str, user: &str, f: &str, p: &str) -> String {
     json!(["user-v2", c, user, f, p]).to_string()
 }
+
+// ---- 同步历史：每次任务一条汇总，本地加密留存最近 1000 次 ----
+const HISTORY_LIMIT: usize = 1000;
+fn history_path() -> std::path::PathBuf {
+    crate::ws_relay::event_dir().join("drive-sync-history.json")
+}
+fn load_history() -> Vec<Value> {
+    let v = crate::secure_store::read_json(&history_path()).unwrap_or(Value::Null);
+    match v.as_array() {
+        Some(arr) => arr.iter().cloned().collect(),
+        None => Vec::new(),
+    }
+}
+fn append_history(record: Value) {
+    let mut history = load_history();
+    history.insert(0, record);
+    history.truncate(HISTORY_LIMIT);
+    let _ = crate::secure_store::write_json(&history_path(), &json!(history));
+}
+fn history_list() -> Value {
+    json!(load_history())
+}
 async fn association_user(c: &reqwest::Client, id: &str, state: &str) -> Result<String, String> {
     let (_, _, app) = crate::credentials::saved_brief()
         .into_iter()
@@ -752,6 +774,22 @@ struct Session {
     completed: Mutex<HashMap<String, Value>>,
     marks_lock: Mutex<()>,
     created: Instant,
+    // 后台自驱进度：任务在后端进程内推进，关闭/刷新页面不暂停。
+    status: Mutex<String>,
+    total: Mutex<usize>,
+    done: Mutex<usize>,
+    skipped: Mutex<usize>,
+    failed: Mutex<usize>,
+    started_at: i64,
+    finished_at: Mutex<i64>,
+    error: Mutex<Option<String>>,
+    current_path: Mutex<String>,
+    per_path: Mutex<HashMap<String, String>>,
+    local_name: String,
+    cloud_name: String,
+    stop: Mutex<bool>,
+    history_written: Mutex<bool>,
+    message: Mutex<String>,
 }
 #[derive(Clone)]
 struct Upload {
@@ -819,6 +857,119 @@ fn action(e: &Entry, r: Option<&Value>, mark: Option<&Mark>) -> String {
     // 云端已存在同名文件：一律跳过，不重复上传，也不覆盖已有文件。
     "skip".into()
 }
+/// 核对目标云盘目录、构建同步会话并落关联记录；预览与后台启动共用本逻辑。
+async fn prepare_session(q: &Start) -> Result<(String, Value), String> {
+    if !token_ok(&q.folder) {
+        return Err("目标目录 token 无效".into());
+    }
+    let entries = validate_entries(&q.entries)?;
+    let c = http()?;
+    let t = access(&c, &q.credential, &q.state).await?;
+    let user = association_user(&c, &q.credential, &q.state).await?;
+    let local_name = entries
+        .keys()
+        .next()
+        .and_then(|p| p.split('/').next().map(String::from))
+        .unwrap_or_default();
+    let mut s = Session {
+        credential: q.credential.clone(),
+        state: q.state.clone(),
+        user,
+        root: q.folder.clone(),
+        entries,
+        folders: Mutex::new(HashMap::from([(String::new(), q.folder.clone())])),
+        remote: HashMap::new(),
+        plans: Mutex::new(HashMap::new()),
+        uploads: Mutex::new(HashMap::new()),
+        completed: Mutex::new(HashMap::new()),
+        marks_lock: Mutex::new(()),
+        created: Instant::now(),
+        status: Mutex::new("idle".into()),
+        total: Mutex::new(0),
+        done: Mutex::new(0),
+        skipped: Mutex::new(0),
+        failed: Mutex::new(0),
+        started_at: chrono::Utc::now().timestamp(),
+        finished_at: Mutex::new(0),
+        error: Mutex::new(None),
+        current_path: Mutex::new(String::new()),
+        per_path: Mutex::new(HashMap::new()),
+        local_name,
+        cloud_name: q.folder.clone(),
+        stop: Mutex::new(false),
+        history_written: Mutex::new(false),
+        message: Mutex::new(String::new()),
+    };
+    let mut marks = load_marks()?;
+    let mut plan = Vec::new();
+    let mut children = HashMap::<String, Vec<Value>>::new();
+    for (path, e) in &s.entries {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let mut found = None;
+        let mut duplicates = false;
+        let parent_token = s.folders.lock().unwrap().get(parent).cloned();
+        if let Some(token) = parent_token {
+            if !children.contains_key(parent) {
+                children.insert(parent.into(), listing(&c, &t, &token).await?);
+            }
+            let matched: Vec<_> = children[parent]
+                .iter()
+                .filter(|v| v["name"] == name)
+                .cloned()
+                .collect();
+            duplicates = matched.len() > 1;
+            found = matched.into_iter().next();
+        }
+        let key = mark_key(&s.credential, &s.user, &s.root, path);
+        // Migrate only the exact currently selected old session, never another user.
+        let old_key = json!(["user", s.credential, s.state, s.root, path]).to_string();
+        if !marks.contains_key(&key) {
+            if let Some(old) = marks.get(&old_key).cloned() {
+                let mut migrated = old;
+                migrated.verified = !migrated.remote_modified.is_empty();
+                marks.insert(key.clone(), migrated);
+            }
+        }
+        if !duplicates {
+            if let (Some(m), Some(r)) = (marks.get_mut(&key), found.as_ref()) {
+                if !m.verified && !m.token.is_empty() && r["token"] == m.token && r["type"] == "file" {
+                    if let Some(time) = r["modified_time"].as_str().filter(|v| !v.is_empty()) {
+                        m.remote_modified = time.into();
+                        m.verified = true;
+                    }
+                }
+            }
+        }
+        let a = if duplicates { "conflict".into() } else { action(e, found.as_ref(), None) };
+        if e.kind == "folder" && a == "reuse_folder" {
+            let token = found
+                .as_ref()
+                .and_then(|v| v["token"].as_str())
+                .ok_or("云端目录没有 token")?;
+            s.folders.lock().unwrap().insert(path.clone(), token.into());
+        }
+        if let Some(r) = found {
+            s.remote.insert(path.clone(), r);
+        }
+        s.plans.lock().unwrap().insert(path.clone(), a.clone());
+        plan.push(json!({"path": path, "kind": e.kind, "size": e.size, "abs": e.abs, "action": a}));
+    }
+    store_marks(&mark_path(), &marks)?; // Preflight storage and persist exact-session migration before cloud writes.
+    let id = crate::credentials::random_bytes(24)
+        .ok_or("无法创建安全同步会话")?
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    {
+        let mut all = sessions().lock().map_err(|_| "同步会话不可用")?;
+        all.retain(|_, v| v.created.elapsed() < Duration::from_secs(7200));
+        all.insert(id.clone(), Arc::new(s));
+    }
+    let skipped = plan.iter().filter(|e| e["action"] == "skip").count();
+    let plan_json = json!({"session":id,"items":plan,"skipped_files":skipped,"association":true,"comparison":"实时读取目标云盘目录，仅按文件名比对：同名跳过，其余新增上传；不沿用本地关联缓存，不删除云端文件"});
+    Ok((id, plan_json))
+}
+
 pub async fn preview(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     h: HeaderMap,
@@ -833,41 +984,8 @@ pub async fn preview(
     let Ok(_serial) = WRITES.try_acquire() else {
         return ApiResponse::fail("有云盘上传正在进行，请稍候再核对");
     };
-    let result=async{
-        if !token_ok(&q.folder){return Err("目标目录 token 无效".into());}let entries=validate_entries(&q.entries)?;let c=http()?;let t=access(&c,&q.credential,&q.state).await?;
-        let user=association_user(&c,&q.credential,&q.state).await?;
-        let mut s=Session{credential:q.credential,state:q.state,user,root:q.folder.clone(),entries,folders:Mutex::new(HashMap::from([(String::new(),q.folder)])),remote:HashMap::new(),plans:Mutex::new(HashMap::new()),uploads:Mutex::new(HashMap::new()),completed:Mutex::new(HashMap::new()),marks_lock:Mutex::new(()),created:Instant::now()};
-        let mut marks=load_marks()?;let mut plan=Vec::new();let mut children=HashMap::<String,Vec<Value>>::new();
-        for (path,e) in &s.entries{
-            let (parent,name)=path.rsplit_once('/').unwrap_or(("",path.as_str()));
-            let mut found=None;let mut duplicates=false;
-            let parent_token=s.folders.lock().unwrap().get(parent).cloned();
-            if let Some(token)=parent_token{
-                if !children.contains_key(parent){children.insert(parent.into(),listing(&c,&t,&token).await?);}
-                let matched:Vec<_>=children[parent].iter().filter(|v|v["name"]==name).cloned().collect();duplicates=matched.len()>1;found=matched.into_iter().next();
-            }
-            let key=mark_key(&s.credential,&s.user,&s.root,path);
-            // Migrate only the exact currently selected old session, never another user.
-            let old_key=json!(["user",s.credential,s.state,s.root,path]).to_string();
-            if !marks.contains_key(&key){if let Some(old)=marks.get(&old_key).cloned(){let mut migrated=old;migrated.verified=!migrated.remote_modified.is_empty();marks.insert(key.clone(),migrated);}}
-            if !duplicates{if let (Some(m),Some(r))=(marks.get_mut(&key),found.as_ref()){
-                if !m.verified&&!m.token.is_empty()&&r["token"]==m.token&&r["type"]=="file"{
-                    if let Some(time)=r["modified_time"].as_str().filter(|v|!v.is_empty()){m.remote_modified=time.into();m.verified=true;}
-                }
-            }}
-            let a=if duplicates{"conflict".into()}else{action(e,found.as_ref(),None)};
-            if e.kind=="folder"&&a=="reuse_folder"{let token=found.as_ref().and_then(|v|v["token"].as_str()).ok_or("云端目录没有 token")?;s.folders.lock().unwrap().insert(path.clone(),token.into());}
-            if let Some(r)=found{s.remote.insert(path.clone(),r);}
-            s.plans.lock().unwrap().insert(path.clone(),a.clone());plan.push(json!({"path":path,"kind":e.kind,"size":e.size,"abs":e.abs,"action":a}));
-        }
-        store_marks(&mark_path(),&marks)?; // Preflight storage and persist exact-session migration before cloud writes.
-        let id=crate::credentials::random_bytes(24).ok_or("无法创建安全同步会话")?.iter().map(|b|format!("{b:02x}")).collect::<String>();
-        let mut all=sessions().lock().map_err(|_|"同步会话不可用")?;all.retain(|_,v|v.created.elapsed()<Duration::from_secs(7200));all.insert(id.clone(),Arc::new(s));
-        let skipped=plan.iter().filter(|e|e["action"]=="skip").count();
-        Ok::<_,String>(json!({"session":id,"items":plan,"skipped_files":skipped,"association":true,"comparison":"实时读取目标云盘目录，仅按文件名比对：同名跳过，其余新增上传；不沿用本地关联缓存，不删除云端文件"}))
-    }.await;
-    match result {
-        Ok(v) => ApiResponse::ok(v),
+    match prepare_session(&q).await {
+        Ok((_, v)) => ApiResponse::ok(v),
         Err(e) => ApiResponse::fail(e),
     }
 }
@@ -1168,6 +1286,69 @@ async fn operate(q: Op) -> Result<Value, String> {
         _ => Err("未知同步操作".into()),
     }
 }
+
+/// 发送单个文件块：后端目录扫描流程按 Entry.abs 自读磁盘；浏览器句柄流程用回退字节。
+/// HTTP 分块接口与后端后台推进任务共用本函数。
+async fn send_block(
+    s: &Arc<Session>,
+    e: &Entry,
+    c: &reqwest::Client,
+    t: &str,
+    path: &str,
+    seq: u64,
+    fallback: Option<Vec<u8>>,
+) -> Result<Value, String> {
+    let (id, next, received, block) = {
+        let guard = s.uploads.lock().unwrap();
+        let u = guard.get(path).ok_or("请先准备上传")?;
+        let expected = (e.size - u.received).min(u.block_size);
+        if seq != u.next || seq >= u.blocks {
+            return Err("文件块序号不正确，未发送".into());
+        }
+        let block = if !e.abs.is_empty() {
+            read_file_block(&e.abs, u.received, expected)?
+        } else {
+            let body = fallback.ok_or("浏览器句柄缺少文件块字节，后台无法续传")?;
+            if body.len() as u64 != expected {
+                return Err("文件块大小不一致，未发送".into());
+            }
+            body
+        };
+        if block.len() as u64 != expected {
+            return Err("文件块大小不一致，未发送".into());
+        }
+        (u.id.clone(), u.next, u.received, block)
+    };
+    let boundary = format!("DriveSync{id}");
+    let mut bytes = Vec::new();
+    for (name, value) in [
+        ("upload_id", id.clone()),
+        ("seq", seq.to_string()),
+        ("size", block.len().to_string()),
+    ] {
+        bytes.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"block\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());
+    bytes.extend_from_slice(&block);
+    bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    response(
+        c.post(format!("{BASE}/open-apis/drive/v1/files/upload_part"))
+            .bearer_auth(&t)
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(bytes),
+        WriteKind::File,
+    )
+    .await?;
+    let received = received + block.len() as u64;
+    if let Some(u) = s.uploads.lock().unwrap().get_mut(path) {
+        u.next = next + 1;
+        u.received = received;
+    }
+    Ok(json!({"received": received}))
+}
 pub async fn operation(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     h: HeaderMap,
@@ -1199,32 +1380,363 @@ pub async fn part(
     let result=async{let _permit=WRITES.acquire().await.map_err(|_|"云盘上传并发许可已满，请稍候")?;let s=session(&q.session)?;
         if s.created.elapsed()>Duration::from_secs(7200){return Err("同步会话已过期".into());}
         let e=s.entries.get(&q.path).ok_or("文件不在选择范围内")?.clone();let c=http()?;let t=access(&c,&s.credential,&s.state).await?;
-        let (id,next,received,block)={
-            let guard=s.uploads.lock().unwrap();
-            let u=guard.get(&q.path).ok_or("请先准备上传")?;
-            let expected=(e.size-u.received).min(u.block_size);
-            if q.seq!=u.next||q.seq>=u.blocks{return Err("文件块序号不正确，未发送".into());}
-            let block=if !e.abs.is_empty(){
-                read_file_block(&e.abs,u.received,expected)?
-            }else{
-                if body.len()as u64!=expected{return Err("文件块大小不一致，未发送".into());}
-                body.to_vec()
-            };
-            if block.len()as u64!=expected{return Err("文件块大小不一致，未发送".into());}
-            (u.id.clone(),u.next,u.received,block)
-        };
-        let boundary=format!("DriveSync{id}");let mut bytes=Vec::new();
-        for (name,value) in [("upload_id",id.clone()),("seq",q.seq.to_string()),("size",block.len().to_string())]{bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());}
-        bytes.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"block\"\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes());bytes.extend_from_slice(&block);bytes.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        response(c.post(format!("{BASE}/open-apis/drive/v1/files/upload_part")).bearer_auth(&t).header("Content-Type",format!("multipart/form-data; boundary={boundary}")).body(bytes),WriteKind::File).await?;
-        let received=received+block.len()as u64;
-        if let Some(u)=s.uploads.lock().unwrap().get_mut(&q.path){u.next=next+1;u.received=received;}
-        Ok::<_,String>(json!({"received":received}))}.await;
+        send_block(&s,&e,&c,&t,&q.path,q.seq,Some(body.to_vec())).await}.await;
     match result {
         Ok(v) => ApiResponse::ok(v),
         Err(e) => ApiResponse::fail(e),
     }
 }
+
+// ---- 后台自驱同步：任务在后端进程内推进，关闭/刷新页面不暂停 ----
+
+fn now_ts() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn label_of(v: &Value) -> String {
+    match v["action"].as_str() {
+        Some("uploaded") => "已上传".into(),
+        Some("overwritten") => "已更新".into(),
+        Some("skipped") => "已跳过".into(),
+        Some("folder_ready") => "目录已就绪".into(),
+        Some("folder_reused") => "目录已复用".into(),
+        Some(a) => a.to_string(),
+        None => "已处理".into(),
+    }
+}
+
+fn mark_skip(s: &Session, path: &str) {
+    *s.skipped.lock().unwrap() += 1;
+    *s.done.lock().unwrap() += 1;
+    s.per_path
+        .lock()
+        .unwrap()
+        .insert(path.to_string(), "已跳过".into());
+}
+
+fn mark_ok(s: &Session, path: &str, label: String) {
+    *s.done.lock().unwrap() += 1;
+    s.per_path
+        .lock()
+        .unwrap()
+        .insert(path.to_string(), label);
+}
+
+fn mark_fail(s: &Session, path: &str, err: String) {
+    *s.failed.lock().unwrap() += 1;
+    s.per_path
+        .lock()
+        .unwrap()
+        .insert(path.to_string(), format!("失败：{err}"));
+    let mut guard = s.error.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(err);
+    }
+}
+
+fn finalize(s: &Session, id: &str, status: &str, message: String) {
+    let mut hw = s.history_written.lock().unwrap();
+    if *hw {
+        return;
+    }
+    *hw = true;
+    // 回写会话状态与收尾消息，否则进度接口会一直停留在 running，前端卡在“同步中”。
+    *s.status.lock().unwrap() = status.to_string();
+    *s.message.lock().unwrap() = message.clone();
+    *s.finished_at.lock().unwrap() = now_ts();
+    let record = json!({
+        "id": id,
+        "started_at": s.started_at,
+        "finished_at": *s.finished_at.lock().unwrap(),
+        "status": status,
+        "local_name": s.local_name,
+        "cloud_name": s.cloud_name,
+        "credential": s.credential,
+        "user": s.user,
+        "total": *s.total.lock().unwrap(),
+        "done": *s.done.lock().unwrap(),
+        "skipped": *s.skipped.lock().unwrap(),
+        "failed": *s.failed.lock().unwrap(),
+        "message": message,
+    });
+    append_history(record);
+}
+
+fn finish_with_error(s: &Session, id: &str, err: String) {
+    *s.status.lock().unwrap() = "error".into();
+    *s.error.lock().unwrap() = Some(err.clone());
+    finalize(s, id, "error", format!("同步启动失败：{err}"));
+}
+
+/// 后台上传单个文件：prepare → 后端自读块 → finish；浏览器句柄（abs 为空）后台无法续传。
+async fn sync_file(
+    s: &Arc<Session>,
+    c: &reqwest::Client,
+    t: &str,
+    id: &str,
+    path: &str,
+    e: &Entry,
+    action: &str,
+) {
+    if action == "skip" {
+        mark_skip(s, path);
+        return;
+    }
+    if e.abs.is_empty() {
+        mark_fail(s, path, "浏览器句柄文件，后台无法续传，请在页面内重新选择本机目录后同步".into());
+        return;
+    }
+    *s.current_path.lock().unwrap() = path.to_string();
+    let prep = match operate(Op {
+        session: id.to_string(),
+        path: path.to_string(),
+        operation: "prepare".into(),
+        confirmed_overwrite: true,
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            mark_fail(s, path, e);
+            return;
+        }
+    };
+    let blocks = prep["block_num"].as_u64().unwrap_or(0);
+    for seq in 0..blocks {
+        if *s.stop.lock().unwrap() {
+            mark_fail(s, path, "已停止，未完成上传".into());
+            return;
+        }
+        if let Err(e) = send_block(s, e, c, t, path, seq, None).await {
+            mark_fail(s, path, e);
+            return;
+        }
+    }
+    match operate(Op {
+        session: id.to_string(),
+        path: path.to_string(),
+        operation: "finish".into(),
+        confirmed_overwrite: true,
+    })
+    .await
+    {
+        Ok(v) => mark_ok(s, path, label_of(&v)),
+        Err(e) => mark_fail(s, path, e),
+    }
+}
+
+async fn run_backend_sync(id: String) {
+    let s = match session(&id) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    {
+        *s.status.lock().unwrap() = "running".into();
+    }
+    let c = match http() {
+        Ok(v) => v,
+        Err(e) => {
+            finish_with_error(&s, &id, e);
+            return;
+        }
+    };
+    let t = match access(&c, &s.credential, &s.state).await {
+        Ok(v) => v,
+        Err(e) => {
+            finish_with_error(&s, &id, e);
+            return;
+        }
+    };
+
+    let plans: Vec<(String, Entry, String)> = {
+        let p = s.plans.lock().unwrap();
+        s.entries
+            .iter()
+            .filter_map(|(path, e)| p.get(path).cloned().map(|a| (path.clone(), e.clone(), a)))
+            .collect()
+    };
+    *s.total.lock().unwrap() = plans.len();
+
+    // 阶段一：目录按深度波次创建，保证父目录先于子项就绪。
+    let mut folders: Vec<_> = plans
+        .iter()
+        .filter(|(_, e, _)| e.kind == "folder")
+        .cloned()
+        .collect();
+    folders.sort_by_key(|(p, _, _)| p.split('/').count());
+    for (path, _e, action) in folders {
+        if *s.stop.lock().unwrap() {
+            break;
+        }
+        *s.current_path.lock().unwrap() = path.clone();
+        if action == "skip" {
+            mark_skip(&s, &path);
+            continue;
+        }
+        let op = Op {
+            session: id.clone(),
+            path: path.clone(),
+            operation: "folder".into(),
+            confirmed_overwrite: true,
+        };
+        match operate(op).await {
+            Ok(v) => mark_ok(&s, &path, label_of(&v)),
+            Err(e) => mark_fail(&s, &path, e),
+        }
+    }
+
+    // 阶段二：文件最多 4 路并发；单文件内部 prepare → 分块 → finish 串行。
+    let files: Vec<_> = plans
+        .into_iter()
+        .filter(|(_, e, _)| e.kind == "file")
+        .collect();
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for (path, e, action) in files {
+        if *s.stop.lock().unwrap() {
+            break;
+        }
+        let permit = match sem.clone().acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let s2 = s.clone();
+        let c2 = c.clone();
+        let t2 = t.clone();
+        let id2 = id.clone();
+        set.spawn(async move {
+            let _permit = permit;
+            sync_file(&s2, &c2, &t2, &id2, &path, &e, &action).await;
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        let _ = res;
+    }
+
+    let stopped = *s.stop.lock().unwrap();
+    let failed = *s.failed.lock().unwrap();
+    let done = *s.done.lock().unwrap();
+    let skipped = *s.skipped.lock().unwrap();
+    let status = if stopped {
+        "stopped"
+    } else if failed > 0 {
+        "error"
+    } else {
+        "done"
+    };
+    let message = match status {
+        "done" => format!("同步完成：处理 {done} 项，跳过 {skipped} 个云端同名文件"),
+        "stopped" => "已停止后续上传；已完成项及本地关联保留，未完成项请重新核对".into(),
+        _ => format!("部分文件失败（{failed} 个），请核对云盘清单后重新同步"),
+    };
+    finalize(&s, &id, status, message);
+}
+
+/// 启动后台同步：核对目标目录后由后端进程内任务推进，页面关闭/刷新不暂停。
+pub async fn start(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    Json(q): Json<Start>,
+) -> Json<ApiResponse<Value>> {
+    if !local(peer, &h) {
+        return ApiResponse::fail("请在本机页面使用云盘同步");
+    }
+    // 单一后台任务：已有同步在跑时不再重复启动，保证进度探活与历史记录一一对应。
+    {
+        let all = match sessions().lock() {
+            Ok(v) => v,
+            Err(_) => return ApiResponse::fail("同步会话不可用"),
+        };
+        let busy = all
+            .values()
+            .any(|v| v.status.lock().unwrap().as_str() == "running");
+        if busy {
+            return ApiResponse::fail("已有同步在后台进行，请等待完成或先停止后再开始");
+        }
+    }
+    match prepare_session(&q).await {
+        Ok((id, plan)) => {
+            tokio::spawn(async move {
+                run_backend_sync(id).await;
+            });
+            ApiResponse::ok(json!({"session": plan["session"], "started": true, "items": plan["items"], "skipped_files": plan["skipped_files"], "comparison": plan["comparison"]}))
+        }
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct StatusQuery {
+    #[serde(default)]
+    session: String,
+}
+
+fn status_payload(s: &Session, id: &str) -> Value {
+    let status = s.status.lock().unwrap().clone();
+    let per_path = s.per_path.lock().unwrap().clone();
+    json!({
+        "session": id,
+        "status": status,
+        "running": status.as_str() == "running",
+        "total": *s.total.lock().unwrap(),
+        "done": *s.done.lock().unwrap(),
+        "skipped": *s.skipped.lock().unwrap(),
+        "failed": *s.failed.lock().unwrap(),
+        "current_path": *s.current_path.lock().unwrap(),
+        "error": s.error.lock().unwrap().clone(),
+        "message": s.message.lock().unwrap().clone(),
+        "started_at": s.started_at,
+        "finished_at": *s.finished_at.lock().unwrap(),
+        "local_name": s.local_name,
+        "cloud_name": s.cloud_name,
+        "per_path": per_path,
+    })
+}
+
+/// 查询进度；不传 session 时返回当前仍在后台运行的任务（供重开页面恢复进度）。
+pub async fn status(Query(q): Query<StatusQuery>) -> Json<ApiResponse<Value>> {
+    if !q.session.is_empty() {
+        match session(&q.session) {
+            Ok(s) => ApiResponse::ok(status_payload(&s, &q.session)),
+            Err(e) => ApiResponse::fail(e),
+        }
+    } else {
+        let all = match sessions().lock() {
+            Ok(v) => v,
+            Err(_) => return ApiResponse::fail("同步会话不可用"),
+        };
+        let active = all
+            .iter()
+            .find(|(_, v)| v.status.lock().unwrap().as_str() == "running")
+            .map(|(id, s)| (id.clone(), s.clone()));
+        match active {
+            Some((id, s)) => ApiResponse::ok(status_payload(&s, &id)),
+            None => ApiResponse::ok(json!({"running": false, "items": history_list()})),
+        }
+    }
+}
+
+/// 最近 1000 次同步汇总记录。
+pub async fn history() -> Json<ApiResponse<Value>> {
+    ApiResponse::ok(history_list())
+}
+
+#[derive(Deserialize)]
+pub struct Control {
+    session: String,
+}
+
+/// 请求停止后续上传：在途文件跑完当前步骤后不再派发新任务，已完成内容保留。
+pub async fn stop(Json(q): Json<Control>) -> Json<ApiResponse<Value>> {
+    match session(&q.session) {
+        Ok(s) => {
+            *s.stop.lock().unwrap() = true;
+            ApiResponse::ok(json!({"stopped": true}))
+        }
+        Err(e) => ApiResponse::fail(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

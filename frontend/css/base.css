@@ -34,6 +34,8 @@ body {
 
 /* ----- 通用按钮 ----- */
 .btn { border: none; border-radius: 10px; cursor: pointer; font-size: 13.5px; padding: 9px 16px; }
+/* hidden 属性优先于各按钮变体的 display，避免被 inline-flex 覆盖后仍露出 */
+.btn[hidden] { display: none !important; }
 .btn-primary {
   background: var(--primary); color: #fff; font-weight: 600;
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;

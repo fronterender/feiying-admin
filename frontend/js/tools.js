@@ -121,7 +121,6 @@ function openTools(tab) {
               <select id="hana-schema" onchange="hanaLoadTables()"><option value="">先测试连接</option></select>
             </label>
             <button class="btn btn-light" onclick="hanaReloadSchemas()">刷新</button>
-            <button class="btn btn-light" type="button" id="hana-demo-toggle" onclick="hanaToggleDemo()" title="不连接真实 SAP，载入内置模拟数据用于预览和联调；同步到多维表格前请明确确认">加载测试数据</button>
             <button class="btn btn-light" id="hana-base-sync" onclick="hanaBaseOpen()">同步多维表格</button>
             <span class="hana-status" id="hana-status"></span>
           </div>
@@ -1067,7 +1066,6 @@ function hanaStartDemo() {
   const schema=document.getElementById('hana-schema');if(schema)schema.innerHTML='<option value="DEMO_SAP">DEMO_SAP（模拟）</option>';
   const status=document.getElementById('hana-status');if(status){status.className='hana-status';status.textContent='测试数据 · 11 条样例 · 不连接真实SAP；同步需明确确认';}
   const head=document.getElementById('hana-tbl-head');if(head)head.textContent='DEMO_SAP.ZBSEGAI（模拟）';
-  const button=document.getElementById('hana-demo-toggle');if(button){button.hidden=false;button.disabled=false;if(button.style)button.style.display='';button.textContent='清空测试数据';}
   hanaRenderTables();hanaUpdateActions();return hanaQueryTable();
 }
 function hanaToggleDemo() {
@@ -1134,7 +1132,6 @@ function hanaFillForm(c) {
 function hanaResetBrowse() {
   ++HANA_BROWSE_SEQ;HANA_COLUMNS=[];HANA_LAST_DATA=null;HANA_RESULT_TABLE='';HANA_QUERY_BUSY=false;
   HANA_DEMO=false;
-  const demoButton=document.getElementById('hana-demo-toggle');if(demoButton){demoButton.hidden=false;demoButton.disabled=false;if(demoButton.style)demoButton.style.display='';demoButton.textContent='加载测试数据';}
   HANA_SCHEMAS = [];
   HANA_TABLES = [];
   HANA_TABLE_VIEW = [];

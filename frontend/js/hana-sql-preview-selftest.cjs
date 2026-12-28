@@ -9,7 +9,7 @@ const node=id=>ctx.document.getElementById(id),evalIn=s=>vm.runInContext(s,ctx),
   let n=0;const requests=[];
   ctx.hanaCheckForm=()=>({id:'mock-connection'});
   ctx.apiSend=async(method,url,body)=>{requests.push({method,url,body});return {success:true,data:{ok:true,columns:['SQL_COL'],rows:[['SQL_ONLY']],rowCount:1,limit:body.limit,ms:1}};};
-  evalIn("HANA_DEMO=false;HANA_LAST_DATA={columns:['SYNC_COL'],rows:[['SYNC_ONLY']]};HANA_RESULT_TABLE='ZBSEGAI';HANA_QUERY_LIMIT=777;HANA_BROWSE_SEQ=9;HANA_QUERY_BUSY=false");
+  evalIn("HANA_DEMO=false;HANA_LAST_DATA={columns:['BELNR'],rows:[['SYNC_ONLY']]};HANA_RESULT_TABLE='ZBSEGAI';HANA_QUERY_LIMIT=777;HANA_BROWSE_SEQ=9;HANA_QUERY_BUSY=false");
   node('hana-sql-text').value='SELECT * FROM "DEMO_SAP"."OTHER_TABLE"';
   node('hana-sql-limit').value='25';
   const mainResultBefore=node('hana-result').innerHTML;

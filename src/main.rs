@@ -223,10 +223,19 @@ async fn main() {
     let (switch_tx, mut switch_rx) = tokio::sync::mpsc::channel::<port_startup::Handoff>(1);
     port_startup::initialize(host.clone(), port, port, switch_tx);
 
-    let local_url = format!("http://127.0.0.1:{port}");
+    let loopback_url = format!("http://127.0.0.1:{port}");
+    let lan = crate::test_mcp::lan_ip();
+    if let Ok(ip) = lan.parse::<std::net::IpAddr>() {
+        hana_base_sync::set_local_endpoint(std::net::SocketAddr::new(ip, port));
+    }
+    let lan_url = if lan != "127.0.0.1" {
+        format!("http://{lan}:{port}")
+    } else {
+        loopback_url.clone()
+    };
 
-    // 4. 延迟打开默认浏览器（用真实端口）
-    let open_url = local_url.clone();
+    // 监听与浏览器入口独立：默认监听所有 IPv4 网卡，但本机浏览器使用回环地址。
+    let open_url = loopback_url.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = webbrowser::open(&open_url);
@@ -235,14 +244,17 @@ async fn main() {
     // 测试 MCP 与主服务共用端口：路由已挂在 http::router 的 /api/mcp/test/:id 上，不再另开 8900。
 
     println!("=========================================");
-    println!("✅ 本地服务已启动: {local_url}");
-    println!("🔌 测试 MCP: {local_url}/api/mcp/test/<id>（与主服务共用端口）");
+    println!("✅ 本地服务已启动，浏览器默认打开: {loopback_url}");
+    println!("🔌 测试 MCP: {lan_url}/api/mcp/test/<id>（与主服务共用端口）");
     if host == "0.0.0.0" {
-        println!(
-            "🌐 监听所有网卡，局域网访问: http://{}:{port}",
-            crate::test_mcp::lan_ip()
-        );
+        if lan != "127.0.0.1" {
+            println!("🌐 监听所有网卡（0.0.0.0），同网段访问: {lan_url}");
+        } else {
+            println!("⚠️ 未探测到局域网地址，仅本机回环: {loopback_url}");
+        }
         println!("   同网段设备可访问管理端（含凭证页）；只允许本机时设 PLATFORM_HOST=127.0.0.1");
+    } else {
+        println!("   绑定地址: http://{host}:{port}");
     }
     println!(
         "服务常驻运行：刷新页面、关闭标签页都不会退出；仅在程序内点关闭按钮或手动结束进程时退出。"

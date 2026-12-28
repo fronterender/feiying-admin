@@ -135,9 +135,9 @@
 .ds-row span:first-child { overflow-wrap:anywhere; }
 .ds-row span:last-child { flex-shrink:0; color:var(--sub); }
 .ds-execute { display:flex; justify-content:flex-end; align-items:center; flex-wrap:wrap; gap:8px; margin:12px 0; }
-.ds-execute #ds-pause:not([hidden]) { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
-.ds-execute #ds-pause[hidden] { display:none!important; }
-.ds-execute #ds-pause:disabled { opacity:.65; cursor:wait; }
+.ds-execute #ds-stop:not([hidden]) { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; }
+.ds-execute #ds-stop[hidden] { display:none!important; }
+.ds-execute #ds-stop:disabled { opacity:.65; cursor:wait; }
 .tools-tabs { flex-wrap:wrap; }
 /* 本地文件夹多选树弹窗 */
 .ds-picker { display:flex; flex-direction:column; gap:12px; }

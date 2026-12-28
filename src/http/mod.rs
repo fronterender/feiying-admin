@@ -88,6 +88,10 @@ pub fn router(state: AppState) -> Router {
             post(crate::drive_sync::part)
                 .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route("/api/tools/drive-sync/start", post(crate::drive_sync::start))
+        .route("/api/tools/drive-sync/status", get(crate::drive_sync::status))
+        .route("/api/tools/drive-sync/history", get(crate::drive_sync::history))
+        .route("/api/tools/drive-sync/stop", post(crate::drive_sync::stop))
         .route("/api/tools/mcp/probe", post(crate::tools::mcp_probe))
         .route(
             "/api/tools/region/contains",
@@ -125,6 +129,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/tools/hana/base/preview",
             post(crate::hana_base_sync::preview)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/api/tools/hana/base/job",
+            post(crate::hana_base_sync::background::handle)
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
