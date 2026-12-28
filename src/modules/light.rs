@@ -2850,10 +2850,16 @@ pub fn parse_gdgj_detail(text: &str) -> Result<GdgjCmd, String> {
         return Err("没找到 GDGJ 指令".to_string());
     };
     let seg = gdgj_segments(&text[at + 4..]);
-    let (device, kind, action) = match (seg.first(), seg.get(1), seg.get(2)) {
-        (Some(d), Some(k), Some(a)) => (d.clone(), k.clone(), a.clone()),
-        _ => return Err("格式应为 GDGJ-设备名-类型-指令，如 GDGJ-报警2-曲目-1".to_string()),
+    // 类型段（灯光/曲目）可能落在第 2 段之后：设备名本身可含空格或其它分隔符。
+    // 先定位类型段，其之前的所有段合并为设备名，避免设备名里的空格把段切错位。
+    let Some(k) = seg.iter().position(|s| s == "灯光" || s == "曲目") else {
+        return Err("格式应为 GDGJ-设备名-类型-指令，如 GDGJ-报警2-曲目-1".to_string());
     };
+    if k == 0 || k + 1 >= seg.len() {
+        return Err("格式应为 GDGJ-设备名-类型-指令，如 GDGJ-报警2-曲目-1".to_string());
+    }
+    let device = seg[..k].join(" ");
+    let (kind, action) = (seg[k].clone(), seg[k + 1].clone());
     match kind.as_str() {
         "灯光" => {
             let Some(a) = light_action(&action) else {
@@ -3423,6 +3429,10 @@ mod gdgj_tests {
             parse_gdgj("GDGJ-报警2-曲目-5，谢谢").unwrap().target,
             GdgjTarget::Track(5)
         );
+        // 设备名本身含空格：类型段之前的段合并为设备名，不错位到「5楼」。
+        let c = parse_gdgj("GDGJ-报警灯 5楼-曲目-1").unwrap();
+        assert_eq!(c.device, "报警灯 5楼");
+        assert_eq!(c.target, GdgjTarget::Track(1));
     }
 
     #[test]
