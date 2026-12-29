@@ -143,6 +143,20 @@ struct GeoPoint {
     lat_text: String,
 }
 
+const ALARM_COLUMN_SPECS: [(&str, i64, &str, &str); 3] = [
+    ("设备名", 1, "Text", "文本"),
+    ("指令", 1, "Text", "文本"),
+    ("持续时间", 2, "Number", "数字"),
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct AlarmValues {
+    device_name: String,
+    command: String,
+    duration: Option<f64>,
+}
+
 #[derive(Clone, Debug)]
 struct AreaRecord {
     record_id: String,
@@ -155,6 +169,7 @@ struct AreaRecord {
     l1_temperature: Option<f64>,
     l2_temperature: Option<f64>,
     l3_temperature: Option<f64>,
+    alarm: AlarmValues,
 }
 
 #[derive(Clone, Default)]
@@ -243,6 +258,7 @@ struct MatchStatus {
     matched_supervisor: String,
     matched_area: String,
     temperature_level: String,
+    alarm: AlarmValues,
     result: String,
     error: String,
 }
@@ -368,6 +384,9 @@ fn match_status_value(status: &MatchStatus) -> Value {
         "matched_supervisor": status.matched_supervisor,
         "matched_area": status.matched_area,
         "temperature_level": status.temperature_level,
+        "device_name": status.alarm.device_name,
+        "command": status.alarm.command,
+        "duration": status.alarm.duration,
         "result": status.result,
         "error": status.error,
     })
@@ -537,6 +556,70 @@ fn record_field<'a>(
     })
 }
 
+fn alarm_column_ids(fields: &[Value]) -> Result<[Option<String>; 3], String> {
+    let mut ids = [None, None, None];
+    for (index, (name, kind, ui_type, label)) in ALARM_COLUMN_SPECS.iter().enumerate() {
+        let mut matching = fields
+            .iter()
+            .filter(|field| field["field_name"].as_str() == Some(*name));
+        let Some(field) = matching.next() else {
+            continue;
+        };
+        if matching.next().is_some() {
+            return Err(format!("点坐标表存在多个“{name}”字段，无法确定回写目标"));
+        }
+        if field["type"].as_i64() != Some(*kind)
+            || field["ui_type"]
+                .as_str()
+                .is_some_and(|ui| !ui.is_empty() && ui != *ui_type)
+        {
+            return Err(format!(
+                "点坐标表的“{name}”必须是{label}字段；现有字段未修改"
+            ));
+        }
+        let id = field["field_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| format!("点坐标表的“{name}”缺少字段 ID"))?;
+        ids[index] = Some(id.to_string());
+    }
+    Ok(ids)
+}
+
+async fn ensure_alarm_columns(region: &RegionSyncConfig) -> Result<[String; 3], String> {
+    // 并发点位事件先核对实际表结构，避免在同一进程里重复建列。
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    let _guard = LOCK.get_or_init(Default::default).lock().await;
+    let existing = list_fields(region).await?;
+    let mut ids = alarm_column_ids(&existing)?;
+    if ids.iter().any(Option::is_none) {
+        let token = access_token(region).await?;
+        let client = client()?;
+        let url = format!(
+            "{BASE}/open-apis/bitable/v1/apps/{}/tables/{}/fields",
+            region.app_token.trim(),
+            region.table_id.trim()
+        );
+        let mut fields = existing;
+        for (index, (name, kind, _, label)) in ALARM_COLUMN_SPECS.iter().enumerate() {
+            if ids[index].is_some() {
+                continue;
+            }
+            let data = call(client.post(&url).bearer_auth(&token).json(&json!({
+                "field_name": name, "type": kind
+            })))
+            .await
+            .map_err(|error| format!("点坐标表无法创建{label}字段“{name}”：{error}"))?;
+            fields.push(data["field"].clone());
+        }
+        ids = alarm_column_ids(&fields)?;
+    }
+    match ids {
+        [Some(device), Some(command), Some(duration)] => Ok([device, command, duration]),
+        _ => Err("点坐标表的设备名、指令或持续时间字段未确认，未回写".into()),
+    }
+}
+
 async fn populate_point_fields(region: &mut RegionSyncConfig) -> Result<WritebackFields, String> {
     let fields = list_fields(region).await?;
     let point =
@@ -655,6 +738,46 @@ fn temperature_number(value: &Value) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|number| number.is_finite())
+}
+
+impl AlarmValues {
+    fn from_area_fields(fields: &serde_json::Map<String, Value>) -> Self {
+        let text = |name| {
+            record_field(fields, &[name])
+                .map(value_text)
+                .unwrap_or_default()
+        };
+        Self {
+            device_name: text(ALARM_COLUMN_SPECS[0].0),
+            command: text(ALARM_COLUMN_SPECS[1].0),
+            duration: record_field(fields, &[ALARM_COLUMN_SPECS[2].0]).and_then(temperature_number),
+        }
+    }
+
+    fn column_values(&self) -> [Value; 3] {
+        let text = |s: &str| if s.is_empty() { Value::Null } else { json!(s) };
+        [
+            text(&self.device_name),
+            text(&self.command),
+            json!(self.duration),
+        ]
+    }
+
+    fn matches_event_values(&self, after: &HashMap<String, Value>, ids: &[String; 3]) -> bool {
+        // 推送是增量；缺字段不能视为已写入相同的值。
+        match (after.get(&ids[0]), after.get(&ids[1]), after.get(&ids[2])) {
+            (Some(device), Some(command), Some(duration)) => {
+                value_text(device) == self.device_name
+                    && value_text(command) == self.command
+                    && if self.duration.is_none() {
+                        value_text(duration).is_empty()
+                    } else {
+                        temperature_number(duration) == self.duration
+                    }
+            }
+            _ => false,
+        }
+    }
 }
 
 fn temperature_level(point_temperature: Option<&Value>, area: &AreaRecord) -> String {
@@ -842,6 +965,7 @@ fn parse_area_records(records: &[Value]) -> (Vec<AreaRecord>, usize) {
             l1_temperature: record_field(fields, &["L1特级"]).and_then(temperature_number),
             l2_temperature: record_field(fields, &["L2高级"]).and_then(temperature_number),
             l3_temperature: record_field(fields, &["L3中级"]).and_then(temperature_number),
+            alarm: AlarmValues::from_area_fields(fields),
         });
     }
     (output, invalid)
@@ -1367,6 +1491,7 @@ fn record_match_error(region: &RegionSyncConfig, record_id: String, point: Strin
         matched_supervisor: String::new(),
         matched_area: String::new(),
         temperature_level: String::new(),
+        alarm: AlarmValues::default(),
         result: String::new(),
         error: if error.contains("记录 ID") {
             error
@@ -1416,6 +1541,12 @@ fn matched_write_fields(
         writeback.alarm_level_field_name.clone(),
         Value::String(alarm_level.to_string()),
     );
+    for ((name, _, _, _), value) in ALARM_COLUMN_SPECS
+        .into_iter()
+        .zip(area.alarm.column_values())
+    {
+        fields.insert(name.into(), value);
+    }
     Value::Object(fields)
 }
 
@@ -1485,6 +1616,7 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
     else {
         return;
     };
+    let mut alarm_columns = None;
     for action in actions {
         let after = field_values_by_id(&action["after_value"]);
         let before = field_values_by_id(&action["before_value"]);
@@ -1555,6 +1687,7 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                     matched_supervisor: String::new(),
                     matched_area: UNMATCHED_TEXT.into(),
                     temperature_level: String::new(),
+                    alarm: AlarmValues::default(),
                     result: "未匹配到区域，匹配区域已为“未匹配到”，无需重复回写".into(),
                     error: String::new(),
                 });
@@ -1573,6 +1706,7 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                     matched_supervisor: String::new(),
                     matched_area: UNMATCHED_TEXT.into(),
                     temperature_level: String::new(),
+                    alarm: AlarmValues::default(),
                     result: "未匹配到区域，已将第一张表的匹配区域写为“未匹配到”".into(),
                     error: String::new(),
                 }),
@@ -1586,6 +1720,7 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
                     matched_supervisor: String::new(),
                     matched_area: UNMATCHED_TEXT.into(),
                     temperature_level: String::new(),
+                    alarm: AlarmValues::default(),
                     result: "未匹配到区域，但匹配区域回写失败".into(),
                     error,
                 }),
@@ -1615,66 +1750,56 @@ async fn process_point_event(mut region: RegionSyncConfig, payload: Value) {
             .get(&writeback.alarm_level_field_id)
             .map(value_text)
             .unwrap_or_default();
-        if current == text
-            && current_region_name == area.region_name
-            && current_responsible == area.responsible_ids
-            && current_supervisor == area.supervisor_ids
-            && current_alarm_level == matched_temperature_level
-        {
-            set_match_status(MatchStatus {
-                time: chrono::Utc::now().timestamp(),
-                record_id,
-                point: point_text,
-                matched_record_id: area.record_id.clone(),
-                matched_region_name: area.region_name.clone(),
-                matched_responsible: area.responsible_names.clone(),
-                matched_supervisor: area.supervisor_names.clone(),
-                matched_area: text.clone(),
-                temperature_level: matched_temperature_level.clone(),
-                result: "区域名称、人员、匹配区域及告警等级均未变化，无需重复回写".into(),
-                error: String::new(),
-            });
-            continue;
+        let mut status = MatchStatus {
+            time: chrono::Utc::now().timestamp(),
+            record_id,
+            point: point_text,
+            matched_record_id: area.record_id.clone(),
+            matched_region_name: area.region_name.clone(),
+            matched_responsible: area.responsible_names.clone(),
+            matched_supervisor: area.supervisor_names.clone(),
+            matched_area: text.clone(),
+            temperature_level: matched_temperature_level.clone(),
+            alarm: area.alarm.clone(),
+            ..Default::default()
+        };
+        if alarm_columns.is_none() {
+            alarm_columns = Some(ensure_alarm_columns(&region).await);
         }
-        match write_matched_record(
-            &region,
-            &writeback,
-            &record_id,
-            &area,
-            &text,
-            &matched_temperature_level,
-        )
-        .await
+        match alarm_columns
+            .as_ref()
+            .expect("alarm columns checked for matched points")
         {
-            Ok(()) => set_match_status(MatchStatus {
-                time: chrono::Utc::now().timestamp(),
-                record_id,
-                point: point_text,
-                matched_record_id: area.record_id.clone(),
-                matched_region_name: area.region_name.clone(),
-                matched_responsible: area.responsible_names.clone(),
-                matched_supervisor: area.supervisor_names.clone(),
-                matched_area: text.clone(),
-                temperature_level: matched_temperature_level.clone(),
-                result: format!(
-                    "已回写区域名称、责任人、上级、匹配区域及告警等级（{matched_temperature_level}）：{text}"
+            Err(error) => {
+                status.error = format!("已匹配区域，但无法同步点坐标表：{error}");
+            }
+            Ok(ids)
+                if current == text
+                    && current_region_name == area.region_name
+                    && current_responsible == area.responsible_ids
+                    && current_supervisor == area.supervisor_ids
+                    && current_alarm_level == matched_temperature_level
+                    && area.alarm.matches_event_values(&after, ids) =>
+            {
+                status.result = "匹配结果、设备名、指令和持续时间均未变化，无需重复回写".into();
+            }
+            Ok(_) => match write_matched_record(
+                &region,
+                &writeback,
+                &status.record_id,
+                &area,
+                &text,
+                &matched_temperature_level,
+            )
+            .await
+            {
+                Ok(()) => status.result = format!(
+                    "已回写匹配结果、设备名、指令和持续时间（{matched_temperature_level}）：{text}"
                 ),
-                error: String::new(),
-            }),
-            Err(error) => set_match_status(MatchStatus {
-                time: chrono::Utc::now().timestamp(),
-                record_id,
-                point: point_text,
-                matched_record_id: area.record_id.clone(),
-                matched_region_name: area.region_name.clone(),
-                matched_responsible: area.responsible_names.clone(),
-                matched_supervisor: area.supervisor_names.clone(),
-                matched_area: text.clone(),
-                temperature_level: matched_temperature_level.clone(),
-                result: "已匹配区域，但区域名称、人员、匹配区域或告警等级回写失败".into(),
-                error,
-            }),
+                Err(error) => status.error = format!("已匹配区域，但点坐标表回写失败：{error}"),
+            },
         }
+        set_match_status(status);
     }
 }
 
@@ -1896,6 +2021,11 @@ mod tests {
                     matched_supervisor: "上级甲".into(),
                     matched_area: "[(0,0),(10,0),(10,10),(0,10)]".into(),
                     temperature_level: "L2高级".into(),
+                    alarm: AlarmValues {
+                        device_name: "测试灯".into(),
+                        command: "第2曲".into(),
+                        duration: Some(12.5),
+                    },
                     result: "已回写匹配区域".into(),
                     error: String::new(),
                 },
@@ -1912,6 +2042,9 @@ mod tests {
         assert_eq!(value["matched_supervisor"], "上级甲");
         assert_eq!(value["matched_area"], "[(0,0),(10,0),(10,10),(0,10)]");
         assert_eq!(value["temperature_level"], "L2高级");
+        assert_eq!(value["device_name"], "测试灯");
+        assert_eq!(value["command"], "第2曲");
+        assert_eq!(value["duration"], 12.5);
     }
 
     #[test]
@@ -1936,6 +2069,10 @@ mod tests {
                     } else {
                         "暂无".into()
                     },
+                    alarm: AlarmValues {
+                        duration: Some(0.0),
+                        ..Default::default()
+                    },
                     result: "已回写".into(),
                     error: String::new(),
                 },
@@ -1948,6 +2085,7 @@ mod tests {
         assert_eq!(restored.front().unwrap().time, 2);
         assert_eq!(restored.front().unwrap().matched_region_name, "测试区域");
         assert_eq!(restored.front().unwrap().temperature_level, "L1特级");
+        assert_eq!(restored.front().unwrap().alarm.duration, Some(0.0));
         assert_eq!(restored.back().unwrap().temperature_level, "暂无");
         assert_eq!(restored.back().unwrap().time, 1);
         let _ = std::fs::remove_file(path);
@@ -2090,6 +2228,11 @@ mod tests {
             l1_temperature: Some(80.0),
             l2_temperature: Some(60.0),
             l3_temperature: Some(40.0),
+            alarm: AlarmValues {
+                device_name: "测试灯".into(),
+                command: "第2曲".into(),
+                duration: Some(12.5),
+            },
         };
         let fields =
             matched_write_fields(&region, &writeback, &area, "[(0,0),(1,0),(1,1)]", "L2高级");
@@ -2101,12 +2244,85 @@ mod tests {
         );
         assert_eq!(fields["区域上级人员"], json!([{"id":"ou_manager_1"}]));
         assert_eq!(fields["匹配区域"], "[(0,0),(1,0),(1,1)]");
+        assert_eq!(fields["设备名"], "测试灯");
+        assert_eq!(fields["指令"], "第2曲");
+        assert_eq!(fields["持续时间"].as_f64(), Some(12.5));
         assert_eq!(
             personnel_ids(&json!(
                 "[{\"id\":\"ou_1\"},{\"open_id\":\"ou_2\"},{\"id\":\"ou_1\"}]"
             )),
             vec!["ou_1", "ou_2"]
         );
+    }
+
+    #[test]
+    fn alarm_values_come_from_the_matched_area_row() {
+        let records = [
+            json!({"record_id":"other", "fields": {
+                "经度1":20,"维度1":20, "经度2":30,"维度2":20, "经度3":30,"维度3":30,
+                "设备名":"其他灯", "指令":"其他指令", "持续时间":99
+            }}),
+            json!({"record_id":"hit", "fields": {
+                "经度1":0,"维度1":0, "经度2":10,"维度2":0, "经度3":10,"维度3":10,
+                "设备名":[{"text":"命中灯","type":"text"}], "指令":"第2曲", "持续时间":"0"
+            }}),
+        ];
+        let (areas, invalid) = parse_area_records(&records);
+        assert_eq!(invalid, 0);
+        let hit = match_area_parallel(&areas, (5.0, 2.0)).unwrap().unwrap();
+        assert_eq!(hit.record_id, "hit");
+        let values = hit.alarm.column_values();
+        assert_eq!(values[0], "命中灯");
+        assert_eq!(values[1], "第2曲");
+        assert_eq!(values[2].as_f64(), Some(0.0));
+        let ids = ["d".into(), "c".into(), "t".into()];
+        let mut event =
+            HashMap::from([("d".into(), json!("命中灯")), ("c".into(), json!("第2曲"))]);
+        assert!(!hit.alarm.matches_event_values(&event, &ids));
+        event.insert("t".into(), json!(0));
+        assert!(hit.alarm.matches_event_values(&event, &ids));
+        event.insert("t".into(), json!(30));
+        assert!(!hit.alarm.matches_event_values(&event, &ids));
+    }
+
+    #[test]
+    fn alarm_column_types_are_strict_and_missing_columns_are_identified() {
+        let mut fields =
+            vec![json!({"field_name":"设备名","field_id":"dev","type":1,"ui_type":"Text"})];
+        assert_eq!(
+            alarm_column_ids(&fields).unwrap(),
+            [Some("dev".into()), None, None]
+        );
+        fields.push(json!({"field_name":"指令","field_id":"cmd","type":3}));
+        assert!(alarm_column_ids(&fields)
+            .unwrap_err()
+            .contains("指令”必须是文本字段"));
+        fields[1]["type"] = json!(1);
+        fields.push(json!({"field_name":"持续时间","field_id":"time","type":1}));
+        assert!(alarm_column_ids(&fields)
+            .unwrap_err()
+            .contains("持续时间”必须是数字字段"));
+        fields[2]["type"] = json!(2);
+        assert_eq!(
+            alarm_column_ids(&fields).unwrap(),
+            [Some("dev".into()), Some("cmd".into()), Some("time".into())]
+        );
+        fields[0]["ui_type"] = json!("Barcode");
+        assert!(alarm_column_ids(&fields).is_err());
+    }
+
+    #[test]
+    fn empty_alarm_values_and_legacy_history_have_no_default_duration() {
+        let fields = json!({"设备名":"", "持续时间":"NaN"});
+        let values = AlarmValues::from_area_fields(fields.as_object().unwrap());
+        assert_eq!(
+            values.column_values(),
+            [Value::Null, Value::Null, Value::Null]
+        );
+        let old: MatchStatus =
+            serde_json::from_value(json!({"matched_region_name":"旧区域"})).unwrap();
+        assert_eq!(old.matched_region_name, "旧区域");
+        assert_eq!(old.alarm, AlarmValues::default());
     }
 
     #[test]

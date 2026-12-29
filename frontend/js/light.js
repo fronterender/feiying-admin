@@ -2,7 +2,7 @@
    飞书灯控：多台设备常连接管理 + 单发指令
    ========================================================= */
 
-const LT = { devices: [], actions: [], sel: "", localIp: "", localSubnet: "", busy: false, stat: {}, base: { credential: "", app_id: "", credential_type: "app", state: "", app_token: "", table_id: "", device_field_id: "", device_field_name: "", cmd_field_id: "", cmd_field_name: "", duration_field_id: "", duration_field_name: "", enabled: false, saving: false, subscribe_doc: true, last_sync: 0, last_result: "", creds: [], tables: [], fields: [], auth: null }, region: { credential: "", app_id: "", credential_type: "app", state: "", app_token: "", table_id: "", region_field_id: "", region_field_name: "", point_field_id: "", point_field_name: "", result_field_id: "", result_field_name: "", enabled: false, saving: false, subscribe_doc: true, last_sync: 0, last_result: "", creds: [], tables: [], fields: [], auth: null }, reconnect: { enabled: false, interval_min: 15 }, logTimer: null, logSig: "", logTab: "cmd", logItems: [], logEventSeen: null, logEventReady: false, volTimer: null, volDirty: false, volTarget: "" };
+const LT = { devices: [], actions: [], sel: "", localIp: "", localSubnet: "", busy: false, stat: {}, base: { credential: "", app_id: "", credential_type: "app", state: "", app_token: "", table_id: "", trigger_field_id: "", trigger_field_name: "", enabled: false, saving: false, subscribe_doc: true, last_sync: 0, last_result: "", creds: [], tables: [], fields: [], auth: null }, region: { credential: "", app_id: "", credential_type: "app", state: "", app_token: "", table_id: "", region_field_id: "", region_field_name: "", point_field_id: "", point_field_name: "", result_field_id: "", result_field_name: "", enabled: false, saving: false, subscribe_doc: true, last_sync: 0, last_result: "", creds: [], tables: [], fields: [], auth: null }, reconnect: { enabled: false, interval_min: 15 }, logTimer: null, logSig: "", logTab: "cmd", logItems: [], logEventSeen: null, logEventReady: false, volTimer: null, volDirty: false, volTarget: "" };
 
 /** 进入模块时渲染整页。 */
 function renderLight(m) {
@@ -97,6 +97,7 @@ async function ltLoad() {
   ltRenderTargets();
   ltRenderCmds();
   ltRenderConn();
+  LT.base.triggerConfigured = cfg.base_trigger_configured === true;
   ltbInit(cfg.base_sync);
   const rc = cfg.reconnect || {};
   LT.reconnect.enabled = !!rc.enabled;
@@ -129,12 +130,8 @@ function ltbInit(saved) {
   b.app_token = s.app_token || "";
   b.wiki_token = s.wiki_token || "";
   b.table_id = s.table_id || "";
-  b.device_field_id = s.device_field_id || "";
-  b.device_field_name = s.device_field_name || "";
-  b.cmd_field_id = s.cmd_field_id || "";
-  b.cmd_field_name = s.cmd_field_name || "";
-  b.duration_field_id = s.duration_field_id || "";
-  b.duration_field_name = s.duration_field_name || "";
+  b.trigger_field_id = s.trigger_field_id || "";
+  b.trigger_field_name = s.trigger_field_name || "";
   b.enabled = !!s.enabled;
   b.subscribe_doc = s.subscribe_doc !== false;
   b.last_sync = s.last_sync || 0;
@@ -252,20 +249,11 @@ async function ltbOpenModal() {
         <select class="lt-select lt-in-full" id="ltb-table" onchange="ltbTableChange()" disabled><option value="">请先选择多维表格</option></select>
       </div>
       <div class="lt-f">
-        <span class="lt-f-label">设备名</span>
-        <input class="lt-in lt-in-full" id="ltb-device-field" list="ltb-device-list" placeholder="选择或输入字段名" oninput="ltbSelectPick('device')" />
-        <datalist id="ltb-device-list"></datalist>
+        <span class="lt-f-label">触发指令</span>
+        <input class="lt-in lt-in-full" id="ltb-trigger-field" list="ltb-trigger-list" placeholder="选择文本字段，仅变为 1 时下发" oninput="ltbSelectPick('trigger')" />
+        <datalist id="ltb-trigger-list"></datalist>
       </div>
-      <div class="lt-f">
-        <span class="lt-f-label">指令</span>
-        <input class="lt-in lt-in-full" id="ltb-cmd-field" list="ltb-cmd-list" placeholder="选择或输入字段名" oninput="ltbSelectPick('cmd')" />
-        <datalist id="ltb-cmd-list"></datalist>
-      </div>
-      <div class="lt-f">
-        <span class="lt-f-label">持续时间</span>
-        <input class="lt-in lt-in-full" id="ltb-duration-field" list="ltb-duration-list" placeholder="选择或输入数字字段名（秒，到期自动停止）" oninput="ltbSelectPick('duration')" />
-        <datalist id="ltb-duration-list"></datalist>
-      </div>
+      <p>触发后读取同一行的「设备名」「指令」「持续时间」（秒）。下发成功后，触发字段自动复位为 -1；再次改为 1 才会下发。</p>
       <div class="lt-f">
         <label class="lt-vol-lock" style="font-size:13px;">
           <input type="checkbox" id="ltb-subscribe"${LT.base.subscribe_doc ? " checked" : ""} onchange="ltbSubscribeChange()" /> 订阅云文档
@@ -345,10 +333,8 @@ function ltbResetTables() {
 }
 
 function ltbResetFields() {
-  LT.base.device_field_id = ""; LT.base.device_field_name = "";
-  LT.base.cmd_field_id = ""; LT.base.cmd_field_name = "";
-  LT.base.duration_field_id = ""; LT.base.duration_field_name = "";
-  ["device", "cmd", "duration"].forEach((k) => {
+  LT.base.trigger_field_id = ""; LT.base.trigger_field_name = "";
+  Object.keys(LTB_FIELD_SELECT).forEach((k) => {
     const [, , inputId, listId] = LTB_FIELD_SELECT[k];
     const input = document.getElementById(inputId);
     if (input) input.value = "";
@@ -428,9 +414,7 @@ async function ltbLoadTables(keepField) {
 async function ltbTableChange() {
   LT.base.table_id = document.getElementById("ltb-table").value;
  
-  LT.base.device_field_id = ""; LT.base.device_field_name = "";
-  LT.base.cmd_field_id = ""; LT.base.cmd_field_name = "";
-  LT.base.duration_field_id = ""; LT.base.duration_field_name = "";
+  LT.base.trigger_field_id = ""; LT.base.trigger_field_name = "";
   await ltbLoadFields();
   ltbAutoSave();
 }
@@ -445,18 +429,18 @@ async function ltbLoadFields() {
     if (!r || !r.success) { ltbMsg((r && r.message) || "读取字段失败", "bad"); return; }
     LT.base.fields = (r.data && r.data.items) || [];
     ltbMsg("", "");
-    ["device", "cmd", "duration"].forEach(ltbSelectFields);
+    Object.keys(LTB_FIELD_SELECT).forEach(ltbSelectFields);
   } catch (e) { ltbMsg("读取字段失败：" + (e.message || e), "bad"); }
 }
 
 const LTB_FIELD_SELECT = {
-  device: ["device_field_id", "device_field_name", "ltb-device-field", "ltb-device-list"],
-  cmd: ["cmd_field_id", "cmd_field_name", "ltb-cmd-field", "ltb-cmd-list"],
-  duration: ["duration_field_id", "duration_field_name", "ltb-duration-field", "ltb-duration-list"],
+  trigger: ["trigger_field_id", "trigger_field_name", "ltb-trigger-field", "ltb-trigger-list"],
 };
+const LTB_FIXED_COLUMNS = new Set(["设备名", "指令", "持续时间"]);
 
-// 飞书 Base 字段类型：1=文本，2=数字，3=单选。设备名/指令为单选，持续时间为数字。
-const LTB_FIELD_TYPES = { device: 3, cmd: 3, duration: 2 };
+function ltbEligibleTrigger(field) {
+  return Number(field.type) === 1 && (!field.ui_type || field.ui_type === "Text") && !LTB_FIXED_COLUMNS.has(field.field_name);
+}
 
 function ltbSelectFields(kind) {
   const [idKey, nameKey, inputId, listId] = LTB_FIELD_SELECT[kind];
@@ -464,7 +448,7 @@ function ltbSelectFields(kind) {
   const list = document.getElementById(listId);
   if (!input) return;
   if (list) {
-    list.innerHTML = LT.base.fields
+    list.innerHTML = LT.base.fields.filter(ltbEligibleTrigger)
       .map((x) => `<option value="${escapeHtml(x.field_name)}"></option>`)
       .join("");
   }
@@ -482,7 +466,7 @@ function ltbSelectPick(kind) {
   const input = document.getElementById(inputId);
   if (!input) return;
   const name = input.value.trim();
-  const hit = LT.base.fields.find((x) => (x.field_name || "") === name);
+  const hit = LT.base.fields.find((x) => x.field_name === name && ltbEligibleTrigger(x));
   LT.base[idKey] = hit ? hit.field_id : "";
   LT.base[nameKey] = hit ? hit.field_name : name;
   ltbAutoSave();
@@ -494,58 +478,10 @@ function ltbReady() {
   return LT.base.credential_type === "user" ? !!LT.base.state : true;
 }
 
-/**
- * 提交前把本地填写的字段与多维表格远端核对：
- * - ok：回写远端 field_id 确立绑定；
- * - mismatch（类型不符）/ missing（不存在）：清空失效 field_id，不新建、不改远端，交调用方阻断保存并提示。
- */
-async function ltCheckFields(cfg, selectMap, types, endpoint) {
-  const items = Object.keys(selectMap)
-    .map((kind) => {
-      const [idKey, nameKey] = selectMap[kind];
-      return {
-        key: kind,
-        field_id: cfg[idKey] || "",
-        field_name: (cfg[nameKey] || "").trim(),
-        expected_type: types[kind],
-      };
-    })
-    .filter((x) => x.field_name);
-  if (!cfg.credential || !cfg.app_token || !cfg.table_id || !items.length) {
-    return { items: [], mismatches: [], missing: [] };
-  }
-  const r = await apiPost(endpoint, {
-    credential: cfg.credential,
-    app_id: cfg.app_id || "",
-    credential_type: cfg.credential_type,
-    state: cfg.state,
-    app_token: cfg.app_token,
-    table_id: cfg.table_id,
-    fields: items,
-  });
-  if (!r || !r.success) throw new Error((r && r.message) || "字段核对失败");
-  const data = r.data || { items: [], mismatches: [], missing: [] };
-  (data.items || []).forEach((it) => {
-    const map = selectMap[it.key];
-    if (!map) return;
-    if (it.status === "ok" || it.status === "created") {
-      // 已存在匹配 / 后端新建成功：回写远端 field_id 确立绑定。
-      if (it.field_id) cfg[map[0]] = it.field_id;
-    } else {
-      // 类型不符 / 新建失败：清空失效字段 id，不固化错误绑定，字段名保留作提示。
-      cfg[map[0]] = "";
-    }
-  });
-  return data;
-}
-
-async function ltCheckFieldConfig() {
-  return ltCheckFields(LT.base, LTB_FIELD_SELECT, LTB_FIELD_TYPES, "/api/modules/light/base-sync/check-fields");
-}
-
-async function ltbSave() {
+async function ltbSave(commit=false) {
   try {
     const res = await apiPost("/api/modules/light/config", {
+      commit_light_binding: commit,
       base_sync: {
         enabled: false,
         credential: LT.base.credential,
@@ -555,16 +491,15 @@ async function ltbSave() {
         app_token: LT.base.app_token,
         wiki_token: LT.base.wiki_token || "",
         table_id: LT.base.table_id,
-        device_field_id: LT.base.device_field_id,
-        device_field_name: LT.base.device_field_name,
-        cmd_field_id: LT.base.cmd_field_id,
-        cmd_field_name: LT.base.cmd_field_name,
-        duration_field_id: LT.base.duration_field_id,
-        duration_field_name: LT.base.duration_field_name,
+        trigger_field_id: LT.base.trigger_field_id,
+        trigger_field_name: LT.base.trigger_field_name,
         subscribe_doc: LT.base.subscribe_doc,
       },
     });
     LT.base.saveError = res && res.success ? "" : ((res && res.message) || "保存失败");
+    if (commit && res?.success && res.data?.base_sync) {
+      LT.base.trigger_field_id = res.data.base_sync.trigger_field_id || "";
+    }
     return !!(res && res.success);
   } catch (e) {
     LT.base.saveError = (e && e.message) || String(e);
@@ -639,34 +574,19 @@ async function ltbSaveModal() {
     }
   }
 
-  // 第一步：提交前与多维表格远端核对字段。
-  ltSetSaving(LT.base, "ltb-save-btn", true, "核对中…");
-  ltbMsg("正在与多维表格核对字段…", "");
-  let mismatches = [];
-  let missing = [];
-  let checkError = "";
-  try {
-    const data = await ltCheckFieldConfig();
-    mismatches = data.mismatches || [];
-    missing = data.missing || [];
-  } catch (e) {
-    checkError = (e && e.message) || String(e);
+  if (!ltbReady() || !LT.base.trigger_field_name?.trim()) {
+    ltbMsg("请先选择凭证、数据表和触发指令文本字段", "bad");
+    return;
   }
-  const problems = [...mismatches, ...missing];
-  if (checkError || problems.length) {
-    const notice = checkError
-      ? "字段核对未完成：" + checkError + "，本次未保存"
-      : problems.join("；") + "（已清空失效绑定，请在多维表格中调整后再选）";
-    ltSetSaving(LT.base, "ltb-save-btn", false);
-    ltbMsg(notice, "bad");
-    toast(notice);
-    return; // 阻断保存，留在弹窗，不落盘本次绑定
+  if (LTB_FIXED_COLUMNS.has(LT.base.trigger_field_name.trim())) {
+    ltbMsg("触发指令不能使用设备名、指令或持续时间列", "bad");
+    return;
   }
-
-  // 第二步：保存配置；勾选订阅时，后端会在本次请求内先检查并按需订阅。
+  clearTimeout(ltbAutoSaveTimer);
+  // 服务端核对触发列和固定列，勾选订阅时按需订阅，通过后才保存。
   ltSetSaving(LT.base, "ltb-save-btn", true, "保存中…");
   ltbMsg(LT.base.subscribe_doc ? "正在保存配置，并检查云文档订阅状态…" : "正在保存配置…", "");
-  if (!(await ltbSave())) {
+  if (!(await ltbSave(true))) {
     ltSetSaving(LT.base, "ltb-save-btn", false);
     ltbMsg(LT.base.saveError || "保存失败，请稍后重试", "bad");
     return;
@@ -678,9 +598,10 @@ async function ltbSaveModal() {
     ltbMsg("正在刷新字段清单…", "");
     await ltbLoadFields();
   }
+  LT.base.triggerConfigured = true;
   closeModal();
   ltbRender();
-  toast("多维表格配置已保存");
+  toast("已保存：只有当前数据表的触发指令变为文本 1 时才自动下发");
 }
 
 function ltbRender() {
@@ -816,7 +737,7 @@ function ltRenderBadges() {
     const el = document.getElementById(id);
     if (el) el.className = "lt-badge" + (on ? " on" : "");
   };
-  set("ltb-badge", ltbReady());
+  set("ltb-badge", LT.base.triggerConfigured === true);
   set("ltrc-badge", LT.reconnect.enabled);
 }
 
@@ -2062,6 +1983,7 @@ async function ltProbe(id) {
 
 function ltSwitchLogTab(tab) {
   LT.logTab = tab;
+  LT.pushBefore = null;
   ["cmd", "push", "heartbeat"].forEach((name) => {
     const el = document.getElementById(`lt-tab-${name}`);
     if (el) el.classList.toggle("active", name === tab);
@@ -2076,6 +1998,7 @@ async function ltClearLogs() {
     const r = await apiPost("/api/modules/light/logs/clear", {});
     if (r && r.success) {
       LT.logSig = "";
+      LT.pushBefore = null;
       ltRefreshLogs(true);
       toast("已清空记录");
     } else {
@@ -2086,24 +2009,45 @@ async function ltClearLogs() {
   }
 }
 
+function ltPushPage(before) {
+  LT.pushBefore = before;
+  ltRefreshLogs();
+}
+
 async function ltRefreshLogs(quiet) {
   const box = document.getElementById("lt-logs");
   if (!box) return;
-  const isHb = LT.logTab === "heartbeat";
-  const isPush = LT.logTab === "push";
+  const tab = LT.logTab;
+  const isHb = tab === "heartbeat";
+  const isPush = tab === "push";
   const kind = isHb ? "heartbeat" : isPush ? "push" : "cmd";
+  const before = isPush ? (LT.pushBefore ?? null) : null;
+  if (quiet && before !== null) return; // 翻看历史时不跳回最新，也不重复轮询同一页。
+  const request = LT.logRequest = (LT.logRequest || 0) + 1;
   let res;
   try {
-    res = await apiGet(`/api/modules/light/logs?limit=20&kind=${kind}`);
+    const cursor = before === null ? "" : `&before=${before}`;
+    res = await apiGet(`/api/modules/light/logs?limit=20&kind=${kind}${cursor}`);
   } catch (e) {
+    if (!quiet && document.getElementById("lt-logs") === box && request === LT.logRequest) toast("读取记录失败，请刷新重试");
     return;
   }
-  if (!res || !res.success) return;
+  if (document.getElementById("lt-logs") !== box || tab !== LT.logTab || request !== LT.logRequest) return;
+  if (!res || !res.success) {
+    if (!quiet) toast(res?.message || "读取记录失败，请刷新重试");
+    return;
+  }
+  const next = res.data?.next_before;
+  const pager = isPush && (before !== null || Number.isSafeInteger(next) && next > 0)
+    ? `<div class="lt-sub" style="display:flex;gap:8px;padding:8px 12px;justify-content:flex-end;">
+        ${before !== null ? '<button class="btn" onclick="ltPushPage(null)">返回最新</button>' : ''}
+        ${Number.isSafeInteger(next) && next > 0 ? `<button class="btn" onclick="ltPushPage(${next})">查看更早</button>` : ''}
+      </div>` : "";
   const now = Date.now();
   const items = ((res.data && res.data.items) || []).filter((it) => !isHb || !it.t || now - Number(it.t) <= 3 * 60 * 1000);
   // 内容没变就不重绘：轮询每 2 秒一次，重绘会打断悬停和选中
   const sig = `${kind}|` + (isPush
-    ? JSON.stringify(items)
+    ? JSON.stringify([before, next, items])
     : items.map((it) => `${it.t}|${it.time}|${it.name}|${it.ok}|${it.note || ""}|${it.text || ""}|${it.ms}|${it.base_type || ""}`).join(";"));
   if (quiet && sig === LT.logSig) return;
   LT.logSig = sig;
@@ -2111,7 +2055,7 @@ async function ltRefreshLogs(quiet) {
   // 事件弹框与当前日志 Tab（下发/心跳）无关，拿到新条目就检测一次。
   if (kind === "cmd") ltDetectBaseEvents(items);
   if (!items.length) {
-    box.innerHTML = `<div class="lt-empty">暂无记录</div>`;
+    box.innerHTML = `<div class="lt-empty">暂无记录</div>` + pager;
     return;
   }
   if (isPush) {
@@ -2141,7 +2085,7 @@ async function ltRefreshLogs(quiet) {
         <details class="lt-push-raw"><summary>原始报文</summary><pre>${escapeHtml(raw)}</pre></details>
       </div>`;
     }).join("");
-    box.innerHTML = head + rows;
+    box.innerHTML = head + rows + pager;
     return;
   }
   if (isHb) {

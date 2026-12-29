@@ -125,7 +125,9 @@ function laRenderMatchStatus() {
   }
   const time = new Date(match.time * 1000).toLocaleString("zh-CN", { hour12: false });
   const text = match.error || match.result || "已处理";
-  box.innerHTML = `<span class="la-feature-tag ${match.error ? "error" : "success"}">${match.error ? "处理失败" : "已处理"}</span><div><b>${escapeHtml(text)}</b><p>记录 ${escapeHtml(match.record_id || "未提供")} · 点坐标 ${escapeHtml(match.point || "未提供")} · ${escapeHtml(time)}</p>${match.matched_record_id ? `<p>命中区域记录 ${escapeHtml(match.matched_record_id)}</p>` : ""}</div>`;
+  const hit = match.matched_record_id ? `<p>命中区域记录 ${escapeHtml(match.matched_record_id)}</p>
+    <p>设备名：${escapeHtml(match.device_name || "未填写")} · 指令：${escapeHtml(match.command || "未填写")} · 持续时间：${escapeHtml(String(match.duration ?? "未填写"))}</p>` : "";
+  box.innerHTML = `<span class="la-feature-tag ${match.error ? "error" : "success"}">${match.error ? "处理失败" : "已处理"}</span><div><b>${escapeHtml(text)}</b><p>记录 ${escapeHtml(match.record_id || "未提供")} · 点坐标 ${escapeHtml(match.point || "未提供")} · ${escapeHtml(time)}</p>${hit}</div>`;
 }
 
 function laResetAreaTarget() {
@@ -214,22 +216,22 @@ function renderLimanAlarm() {
       <section class="la-hero">
         <div class="la-hero-main">
           <div class="la-beacon">${ICONS.bell}</div>
-          <div><div class="la-eyebrow">LEE &amp; MAN ALARM LIGHT</div><h2>理文告警灯</h2><p>实时接收点坐标变化，匹配内存中的区域记录，并回写区域名称、责任人、上级及区域坐标。</p></div>
+          <div><div class="la-eyebrow">LEE &amp; MAN ALARM LIGHT</div><h2>理文告警灯</h2><p>实时匹配点坐标与区域记录，将区域信息及命中行的设备名、指令、持续时间写入匹配记录和点坐标表。</p></div>
         </div>
         <div class="la-hero-actions"><button class="la-log-menu" id="la-match-menu" type="button" onclick="laOpenMatches()"><span class="la-match-symbol">◎</span><span>匹配记录</span></button><button class="la-log-menu" id="la-log-menu" type="button" onclick="laOpenPushes()">${ICONS.doc}<span>查看推送记录</span><span class="la-menu-arrow">›</span></button></div>
       </section>
 
       <section class="la-steps" aria-label="区域判定工作流程">
-        <div><span>1</span><b>订阅两张数据表</b><p>分别指定点坐标与区域坐标</p></div><i></i><div><span>2</span><b>维护实时区域快照</b><p>全量载入并响应区域变更</p></div><i></i><div><span>3</span><b>匹配并回写</b><p>点变化后写入区域名称、人员和坐标</p></div>
+        <div><span>1</span><b>订阅两张数据表</b><p>分别指定点坐标与区域坐标</p></div><i></i><div><span>2</span><b>维护实时区域快照</b><p>全量载入并响应区域变更</p></div><i></i><div><span>3</span><b>匹配并回写</b><p>点变化后写入区域信息及告警参数</p></div>
       </section>
 
       <section class="la-panel">
         <div class="la-panel-head">
-          <div><span class="la-section-index">01</span><div><h3>点坐标表</h3><p>点坐标新增或变化时触发；命中后回写全部区域信息，未命中时将匹配区域写为“未匹配到”。</p></div></div>
+          <div><span class="la-section-index">01</span><div><h3>点坐标表</h3><p>点坐标新增或变化时触发；命中后更新本行的区域信息、设备名、指令和持续时间；未命中时将匹配区域写为“未匹配到”。</p></div></div>
           <span class="la-feature-tag">点变更订阅</span>
         </div>
         <div class="la-current" id="la-current"></div>
-        <p class="la-panel-note">必要字段：<b>点坐标</b>（x,y）、<b>匹配区域</b>、<b>区域名称</b>、<b>区域责任人</b>、<b>区域上级人员</b>。后两项必须为人员字段，字段缺失时不会保存订阅配置。</p>
+        <p class="la-panel-note">必要字段：<b>点坐标</b>（x,y）、<b>匹配区域</b>、<b>区域名称</b>、<b>区域责任人</b>、<b>区域上级人员</b>、<b>AI识别最高温度</b>、<b>告警等级</b>。区域责任人和区域上级人员须为人员字段，必要字段缺失时不会保存订阅配置。<br>告警回写列：<b>设备名（文本）、指令（文本）、持续时间（数字）</b>。首次命中时按类型补建缺失列；同名列类型不符时在匹配记录提示，不修改原列。</p>
         <div class="la-form">
           <label class="la-field"><span>访问凭证</span><select class="la-select" id="la-credential" onchange="laResetTarget()"></select><small>订阅及推送归属均按凭证对应的 App ID 识别。</small></label>
           <label class="la-field la-link-field"><span>多维表格链接</span><div class="la-link-row"><input class="la-input" id="la-link" type="url" placeholder="粘贴云盘或知识库中的多维表格完整链接" oninput="laResetTarget()" /><button class="btn la-read-btn" id="la-read-btn" type="button" onclick="laInspect()">读取数据表</button></div><small>支持 /base/、/bitable/ 和 /wiki/ 链接；知识库节点会自动转换为真实多维表格。</small></label>
@@ -241,7 +243,7 @@ function renderLimanAlarm() {
 
       <section class="la-panel">
         <div class="la-panel-head">
-          <div><span class="la-section-index">02</span><div><h3>区域坐标表</h3><p>软件启动自动加载，数据变动后自动刷新；读取区域名称、责任人、上级和成对经纬度顶点。</p></div></div>
+          <div><span class="la-section-index">02</span><div><h3>区域坐标表</h3><p>软件启动自动加载，数据变动后自动刷新；匹配成功后，设备名、指令和持续时间均取自命中的同一行。</p></div></div>
           <span class="la-feature-tag">实时内存快照</span>
         </div>
         <div class="la-current" id="la-area-current"></div>
@@ -523,7 +525,7 @@ async function laLoadMatches() {
       : `最近 ${LA.matchItems.length} 条 · 本地最多保留 ${Number(data.retention || 1000)} 条 · 重启自动恢复`;
     summary.classList.toggle("la-memory-error", !!storageError);
     if (!LA.matchItems.length) {
-      list.innerHTML = `<div class="la-empty"><b>暂无匹配记录</b><p>新增记录写入点坐标，或已有记录的点坐标发生变化后，这里会显示命中区域名称、责任人、上级、温度等级、区域坐标及回写结果；记录保存在本地，重启后自动恢复。</p></div>`;
+      list.innerHTML = `<div class="la-empty"><b>暂无匹配记录</b><p>新增记录写入点坐标，或已有记录的点坐标发生变化后，这里会显示命中区域、设备名、指令、持续时间及回写结果；记录保存在本地，重启后自动恢复。</p></div>`;
       return;
     }
     list.innerHTML = LA.matchItems.map((item) => {
@@ -537,6 +539,9 @@ async function laLoadMatches() {
         <div><dt>责任人</dt><dd>${escapeHtml(item.matched_responsible || "未填写")}</dd></div>
         <div><dt>上级</dt><dd>${escapeHtml(item.matched_supervisor || "未填写")}</dd></div>
         <div><dt>温度等级</dt><dd>${escapeHtml(item.temperature_level || "暂无")}</dd></div>
+        <div><dt>设备名</dt><dd>${escapeHtml(item.device_name || "未填写")}</dd></div>
+        <div><dt>指令</dt><dd>${escapeHtml(item.command || "未填写")}</dd></div>
+        <div><dt>持续时间</dt><dd>${escapeHtml(item.duration == null ? "未填写" : String(item.duration))}</dd></div>
       </dl>` : "";
       return `<article class="la-log-item la-match-record">
         <div class="la-log-top"><span class="la-received ${failed ? "error" : matched ? "" : "neutral"}">${badge}</span><time>${escapeHtml(time)}</time></div>

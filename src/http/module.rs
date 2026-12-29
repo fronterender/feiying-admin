@@ -467,26 +467,6 @@ fn read_device(
 }
 
 /// 读取灯控配置（每台设备带连接状态）。
-/// 设备增/删/改名后，若已启用多维表格同步且目标齐全，后台触发一次选项对齐；不阻塞本次保存响应。
-fn spawn_base_sync(cfg: &crate::modules::light::LightConfig) {
-    let b = &cfg.base_sync;
-    if b.app_token.is_empty() || b.table_id.is_empty() {
-        return;
-    }
-    if !b.device_field_id.is_empty() || !b.device_field_name.is_empty() {
-        let snapshot = cfg.clone();
-        tokio::spawn(async move {
-            let _ = crate::modules::light_base_sync::sync_device_options(&snapshot).await;
-        });
-    }
-    if !b.cmd_field_id.is_empty() || !b.cmd_field_name.is_empty() {
-        let snapshot = cfg.clone();
-        tokio::spawn(async move {
-            let _ = crate::modules::light_base_sync::sync_cmd_options(&snapshot).await;
-        });
-    }
-}
-
 pub async fn light_config() -> Json<ApiResponse<Value>> {
     let cfg = crate::modules::light::load_config();
     let conns = crate::modules::light::connected_map().await;
@@ -515,6 +495,7 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
         "config": {
             "devices": devices,
             "base_sync": cfg.base_sync,
+            "base_trigger_configured": crate::modules::light::active_base_binding(&cfg).is_some(),
             "region_sync": cfg.region_sync,
             "reconnect": cfg.reconnect,
         },
@@ -528,9 +509,14 @@ pub async fn light_config() -> Json<ApiResponse<Value>> {
 
 /// 保存灯控全局设置（多维表格同步 / 区域判定 / 自动重连）。
 pub async fn light_config_save(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
+    let commit_binding = input["commit_light_binding"] == true;
     let mut cfg = crate::modules::light::load_config();
+    let base_sync_fields = input.get("base_sync").and_then(|x| x.as_object());
+    if commit_binding && base_sync_fields.is_none() {
+        return ApiResponse::fail("保存灯控运行绑定需要完整的多维表格设置");
+    }
     // 多维表格选项同步配置：前端回传目标标识；最近同步时间/结果以服务端为准，不被覆盖。
-    if let Some(bs) = input.get("base_sync").and_then(|x| x.as_object()) {
+    if let Some(bs) = base_sync_fields {
         let mut keep = cfg.base_sync.clone();
         if let Some(b) = bs.get("enabled").and_then(|x| x.as_bool()) {
             keep.enabled = b;
@@ -557,23 +543,19 @@ pub async fn light_config_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
         if let Some(v) = bs.get("table_id").and_then(|x| x.as_str()) {
             keep.table_id = v.trim().to_string();
         }
-        if let Some(v) = bs.get("device_field_id").and_then(|x| x.as_str()) {
-            keep.device_field_id = v.trim().to_string();
+        // 旧客户端提交的三个映射不再参与保存或下发。
+        keep.device_field_id.clear();
+        keep.device_field_name.clear();
+        keep.cmd_field_id.clear();
+        keep.cmd_field_name.clear();
+        keep.duration_field_id.clear();
+        keep.duration_field_name.clear();
+        keep.field_options.clear();
+        if let Some(v) = bs.get("trigger_field_id").and_then(|x| x.as_str()) {
+            keep.trigger_field_id = v.trim().to_string();
         }
-        if let Some(v) = bs.get("device_field_name").and_then(|x| x.as_str()) {
-            keep.device_field_name = v.trim().to_string();
-        }
-        if let Some(v) = bs.get("cmd_field_id").and_then(|x| x.as_str()) {
-            keep.cmd_field_id = v.trim().to_string();
-        }
-        if let Some(v) = bs.get("cmd_field_name").and_then(|x| x.as_str()) {
-            keep.cmd_field_name = v.trim().to_string();
-        }
-        if let Some(v) = bs.get("duration_field_id").and_then(|x| x.as_str()) {
-            keep.duration_field_id = v.trim().to_string();
-        }
-        if let Some(v) = bs.get("duration_field_name").and_then(|x| x.as_str()) {
-            keep.duration_field_name = v.trim().to_string();
+        if let Some(v) = bs.get("trigger_field_name").and_then(|x| x.as_str()) {
+            keep.trigger_field_name = v.trim().to_string();
         }
         if let Some(b) = bs.get("subscribe_doc").and_then(|x| x.as_bool()) {
             keep.subscribe_doc = b;
@@ -597,31 +579,17 @@ pub async fn light_config_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
             keep.app_id =
                 crate::modules::light::credential_app_id(&keep.credential).unwrap_or_default();
         }
-        let field_ready = !keep.device_field_id.is_empty() || !keep.device_field_name.is_empty();
-        if !keep.enabled || keep.app_token.is_empty() || keep.table_id.is_empty() || !field_ready {
+        if keep.app_token.is_empty() || keep.table_id.is_empty() || keep.trigger_field_name.is_empty() {
             keep.last_result = String::new();
         }
-        cfg.base_sync = keep.clone();
-        // 多文档绑定：App ID + 文档 + 数据表唯一确定一项，更新已有项或追加新项。
-        if !keep.app_id.trim().is_empty()
-            && !keep.app_token.trim().is_empty()
-            && !keep.table_id.trim().is_empty()
-        {
-            if let Some(existing) = cfg.documents.iter_mut().find(|d| {
-                let saved_app_id = if d.app_id.trim().is_empty() {
-                    crate::modules::light::credential_app_id(&d.credential).unwrap_or_default()
-                } else {
-                    d.app_id.trim().to_string()
-                };
-                saved_app_id == keep.app_id
-                    && d.app_token == keep.app_token
-                    && d.table_id == keep.table_id
-            }) {
-                *existing = keep;
-            } else {
-                cfg.documents.push(keep);
+        // 只有显式保存才能替换唯一运行绑定；自动保存仅更新表单草稿。
+        if commit_binding {
+            if let Err(error) = crate::modules::light_base_sync::validate_trigger_binding(&mut keep).await {
+                return ApiResponse::fail(error);
             }
+            cfg.documents = vec![keep.clone()];
         }
+        cfg.base_sync = keep;
     }
     // 区域判定联动配置：前端回传目标标识；最近执行时间/结果以服务端为准，不被覆盖。
     if let Some(rs) = input.get("region_sync").and_then(|x| x.as_object()) {
@@ -702,7 +670,7 @@ pub async fn light_config_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
     }
     // 只要勾选「订阅云文档」，每次保存都必须先检查远端状态，未订阅则立即订阅。
     // 同步等待结果：检查或订阅失败就返回错误，不再后台静默忽略。
-    if cfg.base_sync.subscribe_doc
+    if commit_binding && cfg.base_sync.subscribe_doc
         && !cfg.base_sync.credential.is_empty()
         && !cfg.base_sync.app_token.is_empty()
     {
@@ -710,31 +678,13 @@ pub async fn light_config_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
             return ApiResponse::fail(format!("云文档订阅检查或订阅失败：{e}"));
         }
     }
-    match crate::modules::light::save_config(&cfg) {
+    let saved = if commit_binding {
+        crate::modules::light::save_base_binding(&cfg)
+    } else {
+        crate::modules::light::save_config(&cfg)
+    };
+    match saved {
         Ok(_) => {
-            // 配置了设备名 / 指令字段时，后台把本地清单单向同步为对应单选选项，不阻塞保存。
-            if !cfg.base_sync.credential.is_empty()
-                && !cfg.base_sync.app_token.is_empty()
-                && !cfg.base_sync.table_id.is_empty()
-            {
-                if !cfg.base_sync.device_field_id.is_empty()
-                    || !cfg.base_sync.device_field_name.is_empty()
-                {
-                    let snapshot = cfg.clone();
-                    tokio::spawn(async move {
-                        let _ =
-                            crate::modules::light_base_sync::sync_device_options(&snapshot).await;
-                    });
-                }
-                if !cfg.base_sync.cmd_field_id.is_empty()
-                    || !cfg.base_sync.cmd_field_name.is_empty()
-                {
-                    let snapshot = cfg.clone();
-                    tokio::spawn(async move {
-                        let _ = crate::modules::light_base_sync::sync_cmd_options(&snapshot).await;
-                    });
-                }
-            }
             // 区域判定联动：同样在开启订阅且凭证、多维表格齐全时后台订阅当前文档。
             if cfg.region_sync.subscribe_doc
                 && !cfg.region_sync.credential.is_empty()
@@ -810,7 +760,6 @@ pub async fn light_device_save(Json(input): Json<Value>) -> Json<ApiResponse<Val
             if let Some(saved) = cfg.devices.iter().find(|x| x.id == saved_id) {
                 crate::modules::light::remember_profile(saved, saved.volume);
             }
-            spawn_base_sync(&cfg);
             let mut body = json!(cfg);
             if let Some(o) = body.as_object_mut() {
                 if let Some(a) = adopted {
@@ -918,7 +867,6 @@ pub async fn light_device_delete(Json(input): Json<Value>) -> Json<ApiResponse<V
     }
     match crate::modules::light::save_config(&cfg) {
         Ok(_) => {
-            spawn_base_sync(&cfg);
             ApiResponse::ok(json!(cfg))
         }
         Err(e) => ApiResponse::fail(e),
@@ -1382,25 +1330,24 @@ pub async fn light_scan(Json(input): Json<Value>) -> Json<ApiResponse<Value>> {
     }))
 }
 
-/// 最近的指令记录，可按设备过滤。
-pub async fn light_logs(Query(q): Query<Value>) -> Json<ApiResponse<Value>> {
-    let limit = q
-        .get("limit")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(20)
-        .clamp(1, 200) as usize;
-    let device_id = q
-        .get("device_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let kind = q
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+/// 读取灯控日志。推送记录单独提供向前翻页，不按设备或运行绑定过滤。
+#[derive(serde::Deserialize)]
+pub struct LightLogsQuery {
+    limit: Option<usize>,
+    device_id: Option<String>,
+    kind: Option<String>,
+    before: Option<usize>,
+}
+
+pub async fn light_logs(Query(q): Query<LightLogsQuery>) -> Json<ApiResponse<Value>> {
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let kind = q.kind.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if kind == Some("push") {
+        let (items, next_before) = crate::modules::light::push_log_page(limit, q.before);
+        return ApiResponse::ok(json!({ "items": items, "next_before": next_before }));
+    }
     ApiResponse::ok(json!({
-        "items": crate::modules::light::recent_logs(limit, device_id.as_deref(), kind.as_deref())
+        "items": crate::modules::light::recent_logs(limit, q.device_id.as_deref(), kind)
     }))
 }
 

@@ -1,18 +1,17 @@
-//! 灯控设备列表 → 多维表格选项字段的全量对齐。
-//!
-//! 形态（已确认）：只维护目标选项字段的选项清单，不在数据表里写记录；以本地设备列表为准，
-//! 本地没有的旧选项移除（被记录引用删不掉时回退保留并在结果里标注）；访问身份可选应用凭证
-//! （tenant_access_token，默认）或用户 OAuth 令牌（`scoped_user_token`）。
+//! 飞书灯控的多维表格绑定与事件下发：只通过选定的触发文本列开始处理，
+//! 从同一行读取固定的「设备名」「指令」「持续时间」，不往业务数据列写入选项或记录。
 
 use axum::{extract::ConnectInfo, http::HeaderMap, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::error::ApiResponse;
-use crate::modules::light::{LightConfig, LightDevice};
+use crate::modules::light::LightConfig;
 
 const BASE: &str = "https://open.feishu.cn";
 
@@ -152,6 +151,11 @@ pub const FIELD_TYPE_NUMBER: i64 = 2;
 /// 飞书 Base 字段类型：单选。
 pub const FIELD_TYPE_SINGLE_SELECT: i64 = 3;
 
+fn is_trigger_text_field(f: &Value) -> bool {
+    f["type"].as_i64() == Some(FIELD_TYPE_TEXT)
+        && f["ui_type"].as_str().is_none_or(|kind| matches!(kind, "" | "Text"))
+}
+
 fn field_type_name(t: i64) -> String {
     match t {
         FIELD_TYPE_TEXT => "文本".to_string(),
@@ -225,53 +229,6 @@ async fn create_field(
     Ok(created)
 }
 
-/// 旧字段 id 失效、按名字命中现列后，把现列 field_id / 名字回填到本地配置并落盘，避免下次再按失效 id 查找。
-fn persist_field_binding(slot: &str, field_id: &str, field_name: &str) {
-    let mut cfg = crate::modules::light::load_config();
-    let b = &mut cfg.base_sync;
-    match slot {
-        "device" => {
-            b.device_field_id = field_id.to_string();
-            b.device_field_name = field_name.to_string();
-        }
-        "cmd" => {
-            b.cmd_field_id = field_id.to_string();
-            b.cmd_field_name = field_name.to_string();
-        }
-        "duration" => {
-            b.duration_field_id = field_id.to_string();
-            b.duration_field_name = field_name.to_string();
-        }
-        _ => {}
-    }
-    let _ = crate::modules::light::save_config(&cfg);
-}
-
-/// 把远端字段清单里各选项字段的 option id→文案 写进本地配置缓存并落盘。
-/// 事件解析离线映射用：之后收到推送只按本地绑定的 field_id 取值，不再回查字段清单。
-fn cache_options_from_fields(fields: &[Value]) {
-    let mut cfg = crate::modules::light::load_config();
-    let b = &mut cfg.base_sync;
-    for f in fields {
-        let fid = f["field_id"].as_str().unwrap_or("").trim().to_string();
-        if fid.is_empty() {
-            continue;
-        }
-        if let Some(arr) = f["options"].as_array() {
-            let mut map: HashMap<String, String> = HashMap::new();
-            for o in arr {
-                if let (Some(id), Some(name)) = (o["id"].as_str(), o["name"].as_str()) {
-                    map.insert(id.to_string(), name.to_string());
-                }
-            }
-            if !map.is_empty() {
-                b.field_options.insert(fid, map);
-            }
-        }
-    }
-    let _ = crate::modules::light::save_config(&cfg);
-}
-
 /// 字段核对请求：一批待核对的映射列。
 #[derive(Deserialize)]
 pub struct FieldCheckTarget {
@@ -327,6 +284,15 @@ async fn check_fields_inner(q: &FieldCheckTarget) -> Result<Value, String> {
         );
     }
 
+    // Validate the trigger before this endpoint is allowed to create any missing option/duration columns.
+    if let Some(item) = q.fields.iter().find(|item| item.key == "trigger") {
+        let name = item.field_name.trim();
+        let found = find_field(&fields, &item.field_id, name, Some(FIELD_TYPE_TEXT));
+        if item.expected_type != FIELD_TYPE_TEXT || !found.is_some_and(is_trigger_text_field) {
+            let message = format!("触发指令「{name}」必须绑定已有的文本字段");
+            return Ok(json!({"items":[{"key":"trigger","status":"mismatch","message":message}],"mismatches":[message],"missing":[]}));
+        }
+    }
     let mut results: Vec<Value> = Vec::new();
     let mut mismatches: Vec<String> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
@@ -338,6 +304,18 @@ async fn check_fields_inner(q: &FieldCheckTarget) -> Result<Value, String> {
         }
         let expected = item.expected_type;
         let found = find_field(&fields, &item.field_id, &name, Some(expected));
+        if item.key == "trigger" {
+            // The trigger must point at a real text field, not an auto-created typo or a barcode/email.
+            let valid = expected == FIELD_TYPE_TEXT && found.is_some_and(is_trigger_text_field);
+            if valid {
+                results.push(json!({"key": "trigger", "field_id": found.unwrap()["field_id"], "status": "ok"}));
+            } else {
+                let message = format!("触发指令「{name}」必须绑定已有的文本字段");
+                mismatches.push(message.clone());
+                results.push(json!({"key": "trigger", "status": "mismatch", "message": message}));
+            }
+            continue;
+        }
 
         match found {
             Some(f) => {
@@ -631,7 +609,6 @@ async fn list_fields_inner(q: &FieldTarget) -> Result<Value, String> {
     let c = client()?;
     let t = resolve_token(&q.credential, &q.app_id, &q.state, &q.credential_type).await?;
     let items = fetch_fields(&c, &t, &q.app_token, &q.table_id).await?;
-    cache_options_from_fields(&items);
     Ok(json!({ "items": items }))
 }
 
@@ -664,6 +641,7 @@ async fn fetch_fields(
                 "field_id": f["field_id"],
                 "field_name": f["field_name"],
                 "type": kind,
+                "ui_type": f["ui_type"],
                 "options": f["property"]["options"],
             }));
         }
@@ -678,307 +656,52 @@ async fn fetch_fields(
     Ok(items)
 }
 
-fn event_binding_from_fields(
-    app_id: &str,
-    credential: &str,
-    file_token: &str,
-    table_id: &str,
-    fields: &[Value],
-) -> Result<crate::modules::light::BaseSyncConfig, String> {
-    let find_field = |names: &[&str]| {
-        fields.iter().find(|field| {
-            let field_name = field["field_name"].as_str().unwrap_or("").trim();
-            names.iter().any(|name| *name == field_name)
-        })
-    };
-    let device = find_field(&["设备名", "设备"]).ok_or("目标数据表缺少「设备名」字段")?;
-    let command = find_field(&["指令"]).ok_or("目标数据表缺少「指令」字段")?;
-    let duration = find_field(&["持续时间", "时长"]);
-    let mut field_options = HashMap::new();
-    for field in fields {
-        let fid = field["field_id"].as_str().unwrap_or("").trim();
-        if fid.is_empty() {
-            continue;
-        }
-        let mut options = HashMap::new();
-        for option in field["options"].as_array().into_iter().flatten() {
-            if let (Some(id), Some(name)) = (option["id"].as_str(), option["name"].as_str()) {
-                options.insert(id.to_string(), name.to_string());
-            }
-        }
-        if !options.is_empty() {
-            field_options.insert(fid.to_string(), options);
-        }
+pub(super) const DEVICE_COLUMN: &str = "设备名";
+pub(super) const COMMAND_COLUMN: &str = "指令";
+pub(super) const DURATION_COLUMN: &str = "持续时间";
+
+fn unique_column<'a>(fields: &'a [Value], name: &str) -> Result<&'a Value, String> {
+    let mut found = fields.iter().filter(|f| f["field_name"].as_str() == Some(name));
+    let field = found.next().ok_or_else(|| format!("数据表缺少「{name}」字段"))?;
+    if found.next().is_some() {
+        return Err(format!("数据表存在多个「{name}」字段，无法确认使用哪一列"));
     }
-    Ok(crate::modules::light::BaseSyncConfig {
-        enabled: true,
-        credential: credential.to_string(),
-        app_id: app_id.to_string(),
-        credential_type: "app".into(),
-        app_token: file_token.to_string(),
-        table_id: table_id.to_string(),
-        device_field_id: device["field_id"].as_str().unwrap_or("").to_string(),
-        device_field_name: device["field_name"].as_str().unwrap_or("").to_string(),
-        cmd_field_id: command["field_id"].as_str().unwrap_or("").to_string(),
-        cmd_field_name: command["field_name"].as_str().unwrap_or("").to_string(),
-        duration_field_id: duration
-            .and_then(|field| field["field_id"].as_str())
-            .unwrap_or("")
-            .to_string(),
-        duration_field_name: duration
-            .and_then(|field| field["field_name"].as_str())
-            .unwrap_or("")
-            .to_string(),
-        field_options,
-        subscribe_doc: true,
-        ..Default::default()
-    })
+    Ok(field)
 }
 
-/// 当前客户端没有可用文档绑定时，直接按事件来源读取字段配置。
-/// 字段无论由哪个客户端同步，都只使用本次推送的 App ID、文档和数据表解析。
-pub async fn resolve_event_binding(
-    app_id: &str,
-    payload: &Value,
-) -> Result<crate::modules::light::BaseSyncConfig, String> {
-    let event = payload.get("event").cloned().unwrap_or(Value::Null);
-    let file_token = event
-        .get("file_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let table_id = event
-        .get("table_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if !valid_token(file_token) || !valid_token(table_id) {
-        return Err("推送缺少有效的文档或数据表标识".into());
+fn validate_trigger_columns(fields: &[Value], trigger: &str, saved_id: &str) -> Result<String, String> {
+    if [DEVICE_COLUMN, COMMAND_COLUMN, DURATION_COLUMN].contains(&trigger) {
+        return Err("触发指令须使用独立文本列，不能选设备名、指令或持续时间".into());
     }
-    let credential = crate::credentials::saved_brief()
-        .into_iter()
-        .find(|(_, _, saved_app_id)| saved_app_id == app_id.trim())
-        .map(|(id, _, _)| id)
-        .ok_or("当前客户端凭证中不存在该 App ID")?;
-    let token = app_token(app_id).await?;
-    let c = client()?;
-    let fields = fetch_fields(&c, &token, file_token, table_id).await?;
-    event_binding_from_fields(app_id.trim(), &credential, file_token, table_id, &fields)
-}
-
-/// 本地设备标签：名称为空回退地址；去重保序；过滤空值。
-pub fn device_labels(devices: &[LightDevice]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for d in devices {
-        let label = d.label().trim().to_string();
-        if label.is_empty() || !seen.insert(label.clone()) {
-            continue;
-        }
-        out.push(label);
+    let trigger_field = unique_column(fields, trigger)?;
+    let id = trigger_field["field_id"].as_str().filter(|id| !id.is_empty());
+    if !is_trigger_text_field(trigger_field) || id.is_none()
+        || (!saved_id.is_empty() && id != Some(saved_id)) {
+        return Err(format!("触发指令「{trigger}」必须绑定现有的文本字段，请重新选择后保存"));
     }
-    out
-}
-
-/// 后端可识别的固定动作 key（与 `light::match_action` 对齐），顺序即选项排列顺序。
-/// 曲目切换（上一首 / 下一首）不同步到多维表格指令选项。
-const CMD_SYNC_KEYS: [&str; 7] = ["flash", "slow", "on", "off", "stop", "pause", "play"];
-
-/// 指令单选选项：固定动作名 + 曲目 1-7。曲目标签「第n曲」含阿拉伯数字，解析曲目号可直接命中。
-pub fn cmd_labels() -> Vec<String> {
-    let mut out = Vec::new();
-    for key in CMD_SYNC_KEYS {
-        if let Some(a) = crate::modules::light::action_spec(key) {
-            out.push(a.name.to_string());
+    for name in [DEVICE_COLUMN, COMMAND_COLUMN] {
+        let field = unique_column(fields, name)?;
+        if !is_trigger_text_field(field) && field["type"].as_i64() != Some(FIELD_TYPE_SINGLE_SELECT) {
+            return Err(format!("固定字段「{name}」须为文本或单选字段"));
         }
     }
-    for n in 1..=7u32 {
-        out.push(format!("第{}曲", n));
+    let duration = unique_column(fields, DURATION_COLUMN)?;
+    if duration["type"].as_i64() != Some(FIELD_TYPE_NUMBER)
+        || duration["ui_type"].as_str().is_some_and(|ui| !ui.is_empty() && ui != "Number") {
+        return Err("固定字段「持续时间」须为数字字段".into());
     }
-    out
+    Ok(id.unwrap_or_default().to_string())
 }
 
-/// 单向把 `labels` 对齐到目标选项字段。
-/// `mirror = false`：只补齐缺失选项，不删除多维表格已有选项（指令 / 类型等固定清单）。
-/// `mirror = true`：以本系统清单为准做全量镜像——补齐缺失项，同时移除系统里已不存在的选项（设备名）。
-/// `slot` 标识配置中的字段位（device / cmd / type），用于旧 id 失效按名命中后回填绑定。
-async fn sync_options_inner(
-    cfg: &LightConfig,
-    slot: &str,
-    cfg_id: &str,
-    cfg_name: &str,
-    labels: &[String],
-    field_kind: &str,
-    mirror: bool,
-) -> Result<Value, String> {
-    let b = &cfg.base_sync;
-    if b.credential.trim().is_empty() {
-        return Err(format!("缺少凭证，无法同步{}选项", field_kind));
+pub(crate) async fn validate_trigger_binding(b: &mut crate::modules::light::BaseSyncConfig) -> Result<(), String> {
+    if !valid_token(&b.app_token) || !valid_token(&b.table_id)
+        || b.credential.is_empty() || b.app_id.is_empty() || b.trigger_field_name.trim().is_empty() {
+        return Err("请选择凭证、数据表和现有的触发指令文本字段".into());
     }
-    if b.app_token.trim().is_empty() || b.table_id.trim().is_empty() {
-        return Err(format!("缺少多维表格或数据表，无法同步{}选项", field_kind));
-    }
-    if cfg_id.trim().is_empty() && cfg_name.trim().is_empty() {
-        return Err(format!(
-            "未配置{}字段，跳过{}选项同步",
-            field_kind, field_kind
-        ));
-    }
-    let is_user = b.credential_type == "user";
-    if is_user && b.state.trim().is_empty() {
-        return Err("缺少用户授权，无法同步选项".into());
-    }
-    if labels.is_empty() {
-        return Err(format!(
-            "{}选项清单为空，未向多维表格写入空选项",
-            field_kind
-        ));
-    }
-
-    let c = client()?;
-    let t = resolve_token(&b.credential, &b.app_id, &b.state, &b.credential_type).await?;
-    let fields = fetch_fields(&c, &t, &b.app_token, &b.table_id).await?;
-    if fields.is_empty() {
-        return Err(
-            "未读取到数据表字段清单，为避免误判字段不存在而重复新建，本次未自动建列".into(),
-        );
-    }
-
-    // 定位目标字段：先按 field_id，旧 id 失效回退按 field_name；都未命中且填了字段名时才新建单选字段。
-    let found = find_field(&fields, cfg_id, cfg_name, None).cloned();
-
-    let fields_url = format!(
-        "{BASE}/open-apis/bitable/v1/apps/{}/tables/{}/fields",
-        b.app_token, b.table_id
-    );
-    let field = match found {
-        Some(f) => f,
-        None => {
-            let want = cfg_name.trim();
-            // 后台选项同步只补齐已有列的选项，不自动新建列：新建统一由提交前的字段核对完成，
-            // 避免后台同步与核对两个入口在清单抖动时各自补出同名列。
-            if want.is_empty() {
-                return Err(format!(
-                    "{}字段不存在，可能已被删除，请重新选择",
-                    field_kind
-                ));
-            }
-            return Err(format!(
-                "{}字段「{}」不存在，本次跳过选项同步；保存时由字段核对自动建列",
-                field_kind, want
-            ));
-        }
-    };
-
-    let kind = field["type"].as_i64().unwrap_or(0);
-    if !matches!(kind, 3 | 4) {
-        return Err(format!(
-            "{}字段不是单选/多选选项字段，无法同步选项",
-            field_kind
-        ));
-    }
-    let field_id = field["field_id"].as_str().unwrap_or("").to_string();
-    let field_name = field["field_name"].as_str().unwrap_or("").to_string();
-
-    // 旧字段 id 失效、按名字命中现列后，把新的 field_id / 名字回填到配置，避免下次再次按失效 id 查找。
-    if !field_id.is_empty() && field_id != cfg_id.trim() {
-        persist_field_binding(slot, &field_id, &field_name);
-    }
-    let existing: Vec<Value> = field["options"]
-        .as_array()
-        .map(|a| a.iter().cloned().collect())
-        .unwrap_or_default();
-
-    let old_by_name: std::collections::HashMap<String, &Value> = existing
-        .iter()
-        .filter_map(|o| o["name"].as_str().map(|n| (n.trim().to_string(), o)))
-        .collect();
-
-    // 单向对齐：设备名以本系统为准做全量镜像（多余选项移除）；指令 / 类型只增不删。
-    let mut options: Vec<Value> = Vec::new();
-    let mut added: Vec<String> = Vec::new();
-    let mut kept: Vec<String> = Vec::new();
-    for label in labels {
-        match old_by_name.get(label.as_str()) {
-            // 命中已有选项则保留原选项对象（保留颜色等属性），否则新建。
-            Some(o) => {
-                options.push((*o).clone());
-                kept.push(label.clone());
-            }
-            None => {
-                options.push(json!({ "name": label }));
-                added.push(label.clone());
-            }
-        }
-    }
-    if !mirror {
-        // 只增不删：本地清单之外的已有选项原样保留在最后。
-        for o in &existing {
-            let name = o["name"].as_str().unwrap_or("").trim();
-            if !labels.iter().any(|l| l == name) {
-                options.push(o.clone());
-            }
-        }
-    }
-    let removed: Vec<String> = if mirror {
-        existing
-            .iter()
-            .filter_map(|o| o["name"].as_str())
-            .map(|n| n.trim().to_string())
-            .filter(|n| !labels.iter().any(|l| l == n))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let field_url = format!("{fields_url}/{}", field_id);
-    let put_body = json!({
-        "field_name": field_name,
-        "type": kind,
-        "property": { "options": options }
-    });
-    call(c.put(&field_url).bearer_auth(&t).json(&put_body)).await?;
-
-    Ok(json!({
-        "field_id": field_id,
-        "field_name": field_name,
-        "total": labels.len(),
-        "added": added,
-        "kept": kept,
-        "removed": removed,
-        "mirror": mirror,
-    }))
-}
-
-/// 把本地设备名单向同步到「设备名」单选字段：以本系统设备列表为准全量镜像，
-/// 缺失的补齐、系统里已删除的设备选项同步移除；多维表格的选项不会反向进入本系统。
-pub async fn sync_device_options(cfg: &LightConfig) -> Result<Value, String> {
-    let labels = device_labels(&cfg.devices);
-    sync_options_inner(
-        cfg,
-        "device",
-        &cfg.base_sync.device_field_id,
-        &cfg.base_sync.device_field_name,
-        &labels,
-        "设备名",
-        true,
-    )
-    .await
-}
-
-/// 把平台可下发动作与曲目 1-7 单向同步到「指令」单选字段（只增不删）。
-pub async fn sync_cmd_options(cfg: &LightConfig) -> Result<Value, String> {
-    let labels = cmd_labels();
-    sync_options_inner(
-        cfg,
-        "cmd",
-        &cfg.base_sync.cmd_field_id,
-        &cfg.base_sync.cmd_field_name,
-        &labels,
-        "指令",
-        false,
-    )
-    .await
+    let token = resolve_token(&b.credential, &b.app_id, &b.state, &b.credential_type).await?;
+    let fields = fetch_fields(&client()?, &token, &b.app_token, &b.table_id).await?;
+    b.trigger_field_id = validate_trigger_columns(&fields, &b.trigger_field_name, &b.trigger_field_id)?;
+    Ok(())
 }
 
 /// 订阅统一使用多维表格真实 obj_token：Wiki 来源先查节点，云盘来源直接使用 app_token。
@@ -1105,15 +828,6 @@ fn field_text(v: &Value) -> String {
     }
 }
 
-fn field_present(id: &str, name: &str) -> bool {
-    !id.trim().is_empty() || !name.trim().is_empty()
-}
-
-/// 字段选项缓存：option id → 选项文案。事件体单选回传的是 option id，需要映射成文案。
-struct FieldMeta {
-    options: HashMap<String, String>,
-}
-
 /// 把事件体 `after_value` / `before_value` 列表按 field_id 索引成 map。
 fn index_value_list(arr: &Value) -> HashMap<String, Value> {
     let mut map = HashMap::new();
@@ -1126,57 +840,6 @@ fn index_value_list(arr: &Value) -> HashMap<String, Value> {
         }
     }
     map
-}
-
-/// 按 field_id 计算本次前后发生变化的字段集合：after 缺失、before 缺失、或原始 field_value 不等均算变更。
-fn changed_fields(
-    after: &HashMap<String, Value>,
-    before: &HashMap<String, Value>,
-) -> HashSet<String> {
-    let mut changed: HashSet<String> = HashSet::new();
-    for (id, v) in after {
-        match before.get(id) {
-            Some(b) if b == v => {}
-            _ => {
-                changed.insert(id.clone());
-            }
-        }
-    }
-    for id in before.keys() {
-        if !after.contains_key(id) {
-            changed.insert(id.clone());
-        }
-    }
-    changed
-}
-
-/// 事件字段值 → 文案：单选是 option id（经选项表映射），文本是内嵌 JSON 字符串数组，数字是字符串。
-fn event_value_text(v: &Value, meta: Option<&FieldMeta>) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return String::new();
-            }
-            // 内嵌 JSON：文本数组 / 对象
-            if t.starts_with('[') || t.starts_with('{') {
-                if let Ok(parsed) = serde_json::from_str::<Value>(t) {
-                    return field_text(&parsed);
-                }
-            }
-            // 单选选项 id
-            if t.starts_with("opt") {
-                if let Some(m) = meta {
-                    if let Some(name) = m.options.get(t) {
-                        return name.clone();
-                    }
-                }
-            }
-            t.to_string()
-        }
-        other => field_text(other),
-    }
 }
 
 fn normalize_device_name(text: &str) -> String {
@@ -1227,26 +890,6 @@ fn device_name_matches(configured: &str, event_value: &str) -> bool {
             || normalize_device_name(configured) == normalize_device_name(event_value))
 }
 
-fn event_options_need_refresh(
-    actions: &[Value],
-    dev_id: &str,
-    cmd_id: &str,
-    meta: &HashMap<String, FieldMeta>,
-) -> bool {
-    actions.iter().any(|action| {
-        let after = index_value_list(&action.get("after_value").cloned().unwrap_or(Value::Null));
-        [dev_id, cmd_id].into_iter().any(|fid| {
-            after.get(fid).is_some_and(|value| match value {
-                Value::String(id) if id.starts_with("opt") => meta
-                    .get(fid)
-                    .map(|field| !field.options.contains_key(id))
-                    .unwrap_or(true),
-                _ => false,
-            })
-        })
-    })
-}
-
 /// 持续时间字段 → 秒数：纯数字，1-3600，超出封顶；空 / 非数字 / 0 返回 None（不计时）。
 fn parse_duration_secs(text: &str) -> Option<u64> {
     let t = text.trim();
@@ -1260,370 +903,181 @@ fn parse_duration_secs(text: &str) -> Option<u64> {
     Some(n.min(3600))
 }
 
-fn resolve_key(cfg_name: &str, cfg_id: &str, id2name: &HashMap<String, String>) -> String {
-    if !cfg_name.trim().is_empty() {
-        return cfg_name.trim().to_string();
+// Compare the cell's text, not the event's raw JSON representation.
+fn trigger_is_one(value: &Value) -> bool {
+    // A push may contain a serialized array of text segments or a plain text value.
+    fn exact_text(v: &Value) -> bool {
+        match v {
+            Value::String(s) => s == "1",
+            Value::Object(o) => o.get("text").and_then(Value::as_str) == Some("1"),
+            _ => false,
+        }
     }
-    id2name.get(cfg_id.trim()).cloned().unwrap_or_default()
+    let parsed = value.as_str().filter(|s| s.starts_with('[') || s.starts_with('{'))
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    match parsed.as_ref().unwrap_or(value) {
+        Value::Array(a) => a.len() == 1 && exact_text(&a[0]),
+        v => exact_text(v),
+    }
+}
+/// 只有明确的记录编辑才可能触发；新增、删除以及未知动作均不下发。
+fn triggers_on_edit(action: &Value, trigger: &str) -> bool {
+    if trigger.is_empty() || action["action"].as_str() != Some("record_edited") {
+        return false;
+    }
+    let after = index_value_list(&action["after_value"]);
+    if !after.get(trigger).is_some_and(trigger_is_one) { return false; }
+    let before = index_value_list(&action["before_value"]);
+    !before.get(trigger).is_some_and(trigger_is_one)
 }
 
-async fn fetch_field_names(
-    c: &reqwest::Client,
-    t: &str,
-    b: &crate::modules::light::BaseSyncConfig,
-) -> Result<HashMap<String, String>, String> {
-    let url = format!(
-        "{BASE}/open-apis/bitable/v1/apps/{}/tables/{}/fields",
-        b.app_token, b.table_id
-    );
-    let mut map = HashMap::new();
-    let mut page = String::new();
-    let mut seen = HashSet::new();
-    loop {
-        let mut query = vec![("page_size", "100".to_string())];
-        if !page.is_empty() {
-            query.push(("page_token", page.clone()));
-        }
-        let d = call(c.get(&url).bearer_auth(t).query(&query)).await?;
-        for f in d["items"]
-            .as_array()
-            .ok_or("字段清单缺少 items，未按空列表处理")?
-        {
-            if let (Some(id), Some(name)) = (f["field_id"].as_str(), f["field_name"].as_str()) {
-                map.insert(id.to_string(), name.to_string());
-            }
-        }
-        if d["has_more"] != true {
-            break;
-        }
-        page = d["page_token"].as_str().unwrap_or("").to_string();
-        if page.is_empty() || !seen.insert(page.clone()) {
-            return Err("字段分页不完整，不能认为清单齐全".into());
-        }
+fn trigger_record_url(b: &crate::modules::light::BaseSyncConfig, record_id: &str) -> Result<String, String> {
+    if !valid_token(&b.app_token) || !valid_token(&b.table_id) || !valid_token(record_id) {
+        return Err("记录变更事件缺少有效的表或记录标识".into());
     }
-    Ok(map)
+    Ok(format!("{BASE}/open-apis/bitable/v1/apps/{}/tables/{}/records/{record_id}", b.app_token, b.table_id))
 }
 
-async fn fetch_records(
-    c: &reqwest::Client,
-    t: &str,
-    b: &crate::modules::light::BaseSyncConfig,
-) -> Result<Vec<Value>, String> {
-    let url = format!(
-        "{BASE}/open-apis/bitable/v1/apps/{}/tables/{}/records",
-        b.app_token, b.table_id
-    );
-    let mut out = Vec::new();
-    let mut page = String::new();
-    let mut seen = HashSet::new();
-    loop {
-        let mut query = vec![("page_size", "100".to_string())];
-        if !page.is_empty() {
-            query.push(("page_token", page.clone()));
-        }
-        let d = call(c.get(&url).bearer_auth(t).query(&query)).await?;
-        let arr = d["items"]
-            .as_array()
-            .ok_or("记录清单缺少 items，未按空列表处理")?;
-        out.extend(arr.iter().cloned());
-        if d["has_more"] != true {
-            break;
-        }
-        page = d["page_token"].as_str().unwrap_or("").to_string();
-        if page.is_empty() || !seen.insert(page.clone()) {
-            return Err("记录分页不完整，不能认为清单齐全".into());
-        }
-    }
-    Ok(out)
-}
-
-struct BasePlan {
-    device_id: String,
-    action: String,
-    values: Vec<u32>,
-    hit: String,
-    text: String,
-    secs: u64,
-}
-
-/// 收到记录变更事件后回拉整张表，按「设备名 / 指令 / 持续时间」逐行判定并下发。
-/// 倒计时字段已移除：不再用倒计时做开关，每行直接按指令文本识别动作；
-/// 持续时间 >0 到期自动关闭（灯光→熄灭，曲目→停止），停止 / 暂停 / 继续播放不计时。
-/// 状态没变的行跳过（快照去重）。
-pub async fn apply_base_records(cfg: &LightConfig) -> Result<Value, String> {
-    let b = &cfg.base_sync;
-    if b.app_token.trim().is_empty() || b.table_id.trim().is_empty() {
-        return Err("多维表格未配置完整：缺少多维表格或数据表".into());
-    }
-    if !field_present(&b.device_field_id, &b.device_field_name)
-        || !field_present(&b.cmd_field_id, &b.cmd_field_name)
-    {
-        return Err("多维表格未配置完整：缺少设备名或指令字段".into());
-    }
-
+/// Read only the edited record, never another row or a historical field mapping.
+async fn fetch_trigger_row(
+    b: &crate::modules::light::BaseSyncConfig, event_app_id: &str, record_id: &str,
+) -> Result<Value, String> {
+    let url = trigger_record_url(b, record_id)?;
+    let token = resolve_token(&b.credential, event_app_id, &b.state, &b.credential_type).await?;
     let c = client()?;
-    let t = resolve_token(&b.credential, &b.app_id, &b.state, &b.credential_type).await?;
-    let id2name = fetch_field_names(&c, &t, b).await?;
-    let key_dev = resolve_key(&b.device_field_name, &b.device_field_id, &id2name);
-    let key_cmd = resolve_key(&b.cmd_field_name, &b.cmd_field_id, &id2name);
-    let key_duration = resolve_key(&b.duration_field_name, &b.duration_field_id, &id2name);
-    if key_dev.is_empty() || key_cmd.is_empty() {
-        return Err("所选字段解析不到列名，请重新选择设备名、指令字段".into());
+    let data = call(c.get(url).bearer_auth(token)).await?;
+    let record = &data["record"];
+    if record["record_id"] != record_id || !record["fields"].is_object() {
+        return Err("未能读取触发所在行的字段，未下发".into());
     }
-    let records = fetch_records(&c, &t, b).await?;
-
-    let mut plans: Vec<BasePlan> = Vec::new();
-    {
-        let mut snapshot = crate::modules::light::base_state()
-            .lock()
-            .map_err(|_| "下发快照锁失败")?;
-        for rec in &records {
-            let fields = rec.get("fields").cloned().unwrap_or(Value::Null);
-            let dev_name = field_text(fields.get(&key_dev).unwrap_or(&Value::Null));
-            let cmd_text = field_text(fields.get(&key_cmd).unwrap_or(&Value::Null));
-            // 持续时间字段：>0 的整数秒，到期自动关闭；空 / 0 表示不停止。
-            let duration_text = field_text(fields.get(&key_duration).unwrap_or(&Value::Null));
-            let duration = parse_duration_secs(&duration_text).unwrap_or(0);
-
-            let Some(dev) = cfg
-                .devices
-                .iter()
-                .find(|d| !d.name.trim().is_empty() && d.name.trim() == dev_name)
-            else {
-                crate::modules::light::log_base(
-                    &dev_name,
-                    "",
-                    "无设备",
-                    "灯控里没有名为该名称的设备",
-                    &cmd_text,
-                    &duration_text,
-                    b,
-                );
-                continue;
-            };
-
-            // 直接按指令文本自动识别——灯光词→灯光动作，曲目号→循环曲目。
-            let (action, values) = match crate::modules::light::resolve_base_cmd(&cmd_text) {
-                Some(v) => v,
-                None => {
-                    crate::modules::light::log_base(
-                        &dev_name,
-                        &cmd_text,
-                        "指令无法识别",
-                        "灯光填爆闪/慢闪/常亮/熄灭等灯光词，曲目填有效曲目号（1-3000）",
-                        &cmd_text,
-                        &duration_text,
-                        b,
-                    );
-                    continue;
-                }
-            };
-
-            let params = values
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let state = format!("{}|{}|{}", action, params, duration);
-            if snapshot.get(&dev.id).map(|s| s == &state).unwrap_or(false) {
-                continue;
-            }
-            snapshot.insert(dev.id.clone(), state);
-
-            let mut hit = if action == "loop_track" {
-                format!(
-                    "{} 第 {} 曲 循环",
-                    dev_name,
-                    values.first().copied().unwrap_or(0)
-                )
-            } else {
-                format!("{}·{}", dev_name, action)
-            };
-            if duration > 0 {
-                hit = format!("{}，持续 {} 秒", hit, duration);
-            }
-            plans.push(BasePlan {
-                device_id: dev.id.clone(),
-                action: action.to_string(),
-                values,
-                hit,
-                text: cmd_text,
-                secs: duration,
-            });
-        }
-    }
-
-    let applied = plans.len();
-    for p in &plans {
-        let ctx = crate::modules::light::TriggerCtx {
-            text: p.text.clone(),
-            hit: p.hit.clone(),
-            base_type: crate::modules::light::base_type_name(b).to_string(),
-            ..Default::default()
-        };
-        let _ = crate::modules::light::send_action(
-            Some(&p.device_id),
-            &p.action,
-            &p.values,
-            "",
-            Some(ctx),
-        )
-        .await;
-        if matches!(p.action.as_str(), "off" | "stop") {
-            // 熄灭 / 停止是终态动作：立即终止，并清掉尚未到期的自动关闭计时。
-            crate::modules::light::cancel_base_timer(&p.device_id);
-        } else if matches!(p.action.as_str(), "pause" | "play") {
-            // 暂停 / 继续播放：不登记新的时长定时，也不改变原有状态。
-        } else if p.secs > 0 {
-            // 持续时间 > 0：登记到期自动关闭（灯光→熄灭，曲目→停止）。
-            crate::modules::light::schedule_base_timer(&p.device_id, &p.action, p.secs);
-        } else {
-            // 未填持续时间：清掉上一次残留的计时，循环执行不停止。
-            crate::modules::light::cancel_base_timer(&p.device_id);
-        }
-    }
-    Ok(json!({ "applied": applied, "rows": records.len() }))
+    Ok(record["fields"].clone())
 }
 
-/// 处理 `drive.file.bitable_record_changed_v1` 事件体：仅当「指令」字段自身前后值变化时，
-/// 才从 after_value 取设备名 / 类型 / 指令 / 持续时间，按 `设备名-类型-指令-持续时间` 生成记录。
-/// 动作时长由持续时间决定：停止 / 暂停 / 继续播放不计时；其余动作持续时间 >0 到期自动关闭，
-/// 为 0 / 空 / 非正整数则取消旧计时、循环执行；指令被清空、找不到设备或指令无法识别时只记排查日志。
-pub async fn apply_base_event(
-    cfg: &LightConfig,
+// 同一行的触发读取、下发及复位串行，避免并发推送都读到尚未复位的 1。
+fn trigger_record_lock(url: &str) -> &'static tokio::sync::Mutex<()> {
+    static LOCKS: OnceLock<[tokio::sync::Mutex<()>; 64]> = OnceLock::new();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hash);
+    &LOCKS.get_or_init(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())))[hash.finish() as usize % 64]
+}
+
+fn confirmed_dispatch(result: Result<Value, String>) -> Result<(), String> {
+    let receipt = result?;
+    if receipt["ok"].as_bool() != Some(true) {
+        return Err(receipt["error"].as_str().unwrap_or("未确认下发成功").to_string());
+    }
+    let rejected = receipt["reply_raw"].as_str()
+        .and_then(crate::modules::light::unhex)
+        .is_some_and(|bytes| bytes.get(3) == Some(&0x40));
+    if rejected {
+        return Err(receipt["reply"].as_str().unwrap_or("设备返回执行错误").to_string());
+    }
+    Ok(())
+}
+
+fn trigger_reset_body(field_name: &str, current: &Value) -> Option<Value> {
+    if !trigger_is_one(current) {
+        return None;
+    }
+    Some(json!({"fields": { (field_name): "-1" }}))
+}
+
+async fn reset_trigger_after_dispatch(
+    b: &crate::modules::light::BaseSyncConfig,
+    event_app_id: &str,
+    record_id: &str,
+) -> Result<bool, String> {
+    // 下发期间如果用户已改了触发值，则不再覆盖。飞书更新记录接口按字段写入，没有原子条件更新。
+    let current = fetch_trigger_row(b, event_app_id, record_id).await?;
+    let Some(body) = trigger_reset_body(&b.trigger_field_name, &current[&b.trigger_field_name]) else {
+        return Ok(false);
+    };
+    let url = trigger_record_url(b, record_id)?;
+    let token = resolve_token(&b.credential, event_app_id, &b.state, &b.credential_type).await?;
+    let latest = crate::modules::light::load_config();
+    if crate::modules::light::active_base_binding(&latest) != Some(b) {
+        return Err("当前运行绑定已变化，未覆盖原记录".into());
+    }
+    // 只提交触发列；请求结果不明确时不盲目重试，更不会重发设备指令。
+    call(client()?.put(url).bearer_auth(token).json(&body)).await?;
+    Ok(true)
+}
+
+fn trigger_row_values(
+    b: &crate::modules::light::BaseSyncConfig,
+    row: &Value,
+) -> Option<(String, String, String)> {
+    // The cell may have been reset while the event was in flight.
+    if !trigger_is_one(&row[&b.trigger_field_name]) {
+        return None;
+    }
+    let device = field_text(row.get(DEVICE_COLUMN)?);
+    let cmd = field_text(row.get(COMMAND_COLUMN)?);
+    let duration_cell = &row[DURATION_COLUMN];
+    // 飞书可能用 15.0 表示整数秒；不把该数值误判成循环。
+    let duration = match duration_cell.as_f64() {
+        Some(n) if n >= 0.0 && n.fract() == 0.0 => format!("{n:.0}"),
+        _ => field_text(duration_cell),
+    };
+    (!device.is_empty() && !cmd.is_empty()).then_some((device, cmd, duration))
+}
+
+pub(super) async fn apply_base_event(
     b: &crate::modules::light::BaseSyncConfig,
     payload: &Value,
+    event_app_id: &str,
 ) -> Result<Value, String> {
     if b.app_token.trim().is_empty() || b.table_id.trim().is_empty() {
         return Err("多维表格未配置完整".into());
     }
-    // 事件体里回传的都是 field_id，本地配置已保存绑定的 id 与字段名，直接按本地 id 取值，
-    // 选项文案用本地缓存映射，不再回查多维表格字段清单。
-    let dev_id = b.device_field_id.trim().to_string();
-    let cmd_id = b.cmd_field_id.trim().to_string();
-    if dev_id.is_empty() || cmd_id.is_empty() {
-        return Err("未绑定设备名或指令字段，请重新选择".into());
+    if !crate::modules::light::binding_fields_ready(b) {
+        return Err("未绑定独立的触发指令文本字段，未下发".into());
     }
-    let duration_id = b.duration_field_id.trim().to_string();
-
-    let mut meta: HashMap<String, FieldMeta> = HashMap::new();
-    for fid in [&dev_id, &cmd_id, &duration_id] {
-        if fid.is_empty() {
-            continue;
-        }
-        let options = b.field_options.get(fid).cloned().unwrap_or_default();
-        meta.insert(fid.clone(), FieldMeta { options });
-    }
-
-    let ev = payload.get("event").cloned().unwrap_or(Value::Null);
-    let actions = ev
-        .get("action_list")
-        .and_then(|a| a.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    // 设备或指令出现本地缓存里没有的新选项 ID 时，仅用本次事件的 App ID 刷新选项。
-    // 不使用新旧绑定里的凭证 ID，也不要求绑定本身保存相同的 App ID。
-    let has_unknown_option = event_options_need_refresh(&actions, &dev_id, &cmd_id, &meta);
-    let event_app_id = payload
-        .pointer("/header/app_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if has_unknown_option && !event_app_id.is_empty() {
-        let refresh_result: Result<Vec<Value>, String> = async {
-            let token = app_token(event_app_id).await?;
-            let c = client()?;
-            fetch_fields(&c, &token, b.app_token.trim(), b.table_id.trim()).await
-        }
-        .await;
-        match refresh_result {
-            Ok(fields) => {
-                for field in fields {
-                    let fid = field["field_id"].as_str().unwrap_or("").trim();
-                    if !meta.contains_key(fid) {
-                        continue;
-                    }
-                    let mut options = HashMap::new();
-                    for option in field["options"].as_array().into_iter().flatten() {
-                        if let (Some(id), Some(name)) =
-                            (option["id"].as_str(), option["name"].as_str())
-                        {
-                            options.insert(id.to_string(), name.to_string());
-                        }
-                    }
-                    if !options.is_empty() {
-                        meta.insert(fid.to_string(), FieldMeta { options });
-                    }
-                }
-            }
-            Err(error) => {
-                crate::modules::light::log_base("", "", "选项刷新失败", &error, "", "", b);
-            }
-        }
-    }
-
+    let trigger_id = b.trigger_field_id.trim();
+    let actions = payload.pointer("/event/action_list").and_then(Value::as_array)
+        .map(Vec::as_slice).unwrap_or_default();
     let mut applied = 0u32;
     let mut skipped = 0u32;
-    for action in &actions {
-        let after = action.get("after_value").cloned().unwrap_or(Value::Null);
-        let before = action.get("before_value").cloned().unwrap_or(Value::Null);
-        let after_map = index_value_list(&after);
-        let before_map = index_value_list(&before);
-        if after_map.is_empty() {
+    let mut reset = 0u32;
+    let mut reset_failed = 0u32;
+    for action in actions {
+        if !triggers_on_edit(action, trigger_id) {
+            skipped += 1;
             continue;
         }
-
-        // 只认「指令」字段自身的前后值是否变化：设备名 / 持续时间等其它列单独变动不触发。
-        // 直接比对指令列原始值，避免 before 缺键被变更集合误判；新增记录（before 无指令旧值）按变更处理。
-        let after_cmd_raw = after_map.get(&cmd_id);
-        let before_cmd_raw = before_map.get(&cmd_id);
-        let cmd_changed = match (before_cmd_raw, after_cmd_raw) {
-            (None, Some(_)) => true,
-            (Some(b), Some(a)) => b != a,
-            _ => false,
+        let record_id = action["record_id"].as_str().unwrap_or("");
+        let url = match trigger_record_url(b, record_id) {
+            Ok(url) => url,
+            Err(e) => {
+                crate::modules::light::log_base("", "", "触发行无效，未下发", &e, "", "", b);
+                skipped += 1;
+                continue;
+            }
         };
-        if !cmd_changed {
-            skipped += 1;
-            continue;
-        }
-
-        let cmd_meta = meta.get(&cmd_id);
-        let after_cmd = after_map
-            .get(&cmd_id)
-            .map(|v| event_value_text(v, cmd_meta))
-            .unwrap_or_default();
-        let before_cmd = before_map
-            .get(&cmd_id)
-            .map(|v| event_value_text(v, cmd_meta))
-            .unwrap_or_default();
-        // 兜底：指令前后选项文案解析后一致（选项刷新等），仍不生成指令。
-        if after_cmd == before_cmd {
-            skipped += 1;
-            continue;
-        }
-        // 指令被清空（变动后为空值）：不触发任何动作、也不写记录；只有变动后存在值才继续。
-        if after_cmd.trim().is_empty() {
-            skipped += 1;
-            continue;
-        }
-
-        let dev_meta = meta.get(&dev_id);
-        let dev_name = after_map
-            .get(&dev_id)
-            .map(|v| event_value_text(v, dev_meta))
-            .unwrap_or_default();
-        let duration_text = if duration_id.is_empty() {
-            String::new()
-        } else {
-            after_map
-                .get(&duration_id)
-                .map(|v| event_value_text(v, meta.get(&duration_id)))
-                .unwrap_or_default()
+        let _record_guard = trigger_record_lock(&url).lock().await;
+        let row = match fetch_trigger_row(b, event_app_id, record_id).await {
+            Ok(row) => row,
+            Err(e) => {
+                crate::modules::light::log_base("", "", "读取触发行失败，未下发", &e, "", "", b);
+                skipped += 1;
+                continue;
+            }
         };
-
+        let Some((dev_name, after_cmd, duration_text)) = trigger_row_values(b, &row) else {
+            if trigger_is_one(&row[&b.trigger_field_name]) {
+                crate::modules::light::log_base("", "", "设备名或指令为空，未下发", "请检查触发行的固定字段「设备名」和「指令」", "", "", b);
+            }
+            skipped += 1;
+            continue;
+        };
+        // 读取单行期间可能切换了运行绑定；不再下发属于旧配置的事件。
+        let latest = crate::modules::light::load_config();
+        if crate::modules::light::active_base_binding(&latest) != Some(b) {
+            skipped += 1;
+            continue;
+        }
         // 找不到本地设备：记日志跳过。
-        let Some(dev) = cfg
+        let Some(dev) = latest
             .devices
             .iter()
             .find(|d| device_name_matches(&d.name, &dev_name))
@@ -1659,8 +1113,7 @@ pub async fn apply_base_event(
         // 持续时间 → 秒数：>0 的整数为有限时长；0 / 空 / 非正 / 非整数按循环处理（不停止）。
         let dur = parse_duration_secs(&duration_text);
 
-        // 不做历史快照去重：只要本次指令字段确实变成另一个非空值就触发。
-        // 因此「慢闪 → 清空（不触发）→ 慢闪」最后一次仍会重新下发。
+        // Repeated valid transitions (e.g. 1 → 0 → 1) run again. The WS receiver deduplicates event IDs.
 
         // 指令串固定三段：设备名-指令-持续时间。
         let instruction = format!("{dev_name}-{after_cmd}-{duration_text}");
@@ -1697,8 +1150,14 @@ pub async fn apply_base_event(
             duration: duration_text.clone(),
             base_type: crate::modules::light::base_type_name(b).to_string(),
         };
-        let _ =
-            crate::modules::light::send_action(Some(&dev.id), action, &values, "", Some(ctx)).await;
+        let sent = crate::modules::light::send_action(Some(&dev.id), action, &values, "", Some(ctx)).await;
+        if let Err(error) = confirmed_dispatch(sent) {
+            crate::modules::light::log_base(
+                &dev_name, &after_cmd, "下发未成功，未复位", &error, &instruction, &duration_text, b,
+            );
+            skipped += 1;
+            continue;
+        }
 
         if matches!(action, "off" | "stop") {
             // 熄灭 / 停止是终态动作：立即终止，并清掉上一次残留的自动关闭计时。
@@ -1714,10 +1173,26 @@ pub async fn apply_base_event(
         }
 
         applied += 1;
+        let (note, detail) = match reset_trigger_after_dispatch(b, event_app_id, record_id).await {
+            Ok(true) => {
+                reset += 1;
+                ("下发成功，触发指令已复位为 -1", String::new())
+            }
+            Ok(false) => ("下发成功，触发值已变更，未覆盖", String::new()),
+            Err(error) => {
+                reset_failed += 1;
+                ("下发成功，但触发指令复位失败", error)
+            }
+        };
+        crate::modules::light::log_base(
+            &dev_name, &after_cmd, note, &detail, &instruction, &duration_text, b,
+        );
     }
     Ok(json!({
         "applied": applied,
         "skipped": skipped,
+        "reset": reset,
+        "reset_failed": reset_failed,
         "actions": actions.len()
     }))
 }
@@ -1725,40 +1200,29 @@ pub async fn apply_base_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::light::LightDevice;
-
-    fn dev(name: &str, host: &str, port: u16) -> LightDevice {
-        LightDevice {
-            name: name.to_string(),
-            host: host.to_string(),
-            port,
-            ..Default::default()
+    #[test]
+    fn reset_only_after_success_and_only_for_current_text_one() {
+        assert!(confirmed_dispatch(Ok(json!({"ok":true}))).is_ok());
+        assert!(confirmed_dispatch(Err("连接失败".into())).is_err());
+        assert!(confirmed_dispatch(Ok(json!({"ok":false,"error":"写入失败"}))).is_err());
+        assert!(confirmed_dispatch(Ok(json!({"ok":true,"reply_raw":"7EFF064000060000EF"}))).is_err());
+        assert_eq!(trigger_reset_body("执行开关", &json!([{"type":"text","text":"1"}])),
+            Some(json!({"fields":{"执行开关":"-1"}})));
+        for unchanged in [json!("-1"), json!("0"), json!(""), json!(null), json!(1)] {
+            assert!(trigger_reset_body("执行开关", &unchanged).is_none());
         }
     }
 
     #[test]
-    fn labels_dedupe_preserve_order_and_fallback_addr() {
-        let devices = vec![
-            dev(" 门厅灯 ", "192.168.0.7", 23),
-            dev("", "192.168.0.8", 23),
-            dev("门厅灯", "192.168.0.9", 23), // 与首个同名，去重
-            dev("走廊灯", "192.168.0.10", 24),
-        ];
-        let labels = device_labels(&devices);
-        assert_eq!(
-            labels,
-            vec![
-                "门厅灯".to_string(),
-                "192.168.0.8:23".to_string(),
-                "走廊灯".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn labels_blank_name_falls_back_to_addr() {
-        let devices = vec![dev("   ", "192.168.0.11", 23)];
-        assert_eq!(device_labels(&devices), vec!["192.168.0.11:23".to_string()]);
+    fn a_reset_event_does_not_dispatch_but_the_next_one_does() {
+        let event = |before: &str, after: &str| json!({
+            "action":"record_edited",
+            "before_value":[{"field_id":"fldGate","field_value":before}],
+            "after_value":[{"field_id":"fldGate","field_value":after}]
+        });
+        assert!(!triggers_on_edit(&event("1", "-1"), "fldGate"));
+        assert!(triggers_on_edit(&event("-1", "1"), "fldGate"));
+        assert!(std::ptr::eq(trigger_record_lock("same-row"), trigger_record_lock("same-row")));
     }
 
     #[test]
@@ -1775,6 +1239,67 @@ mod tests {
     }
 
     #[test]
+    fn only_changes_of_the_configured_text_field_to_one_trigger() {
+        let cell = |value: Value| json!({"field_id":"fldGate","field_value":value});
+        let before = json!([cell(json!("0"))]);
+        let f = |after: Value| json!({"action":"record_edited", "before_value":before, "after_value":[cell(after)]});
+        assert!(triggers_on_edit(&f(json!("1")), "fldGate"));
+        assert!(triggers_on_edit(&f(json!("[{\"type\":\"text\",\"text\":\"1\"}]")), "fldGate"));
+        for ignored in [json!("0"),json!("2"),json!("01"),json!("1 "),json!(1),json!(true),json!(null)] {
+            assert!(!triggers_on_edit(&f(ignored), "fldGate"));
+        }
+        let other = json!({"field_id":"fldCmd","field_value":"1"});
+        let one = cell(json!("1"));
+        assert!(!triggers_on_edit(&json!({"action":"record_edited","before_value":[one],"after_value":[one,other]}), "fldGate"));
+        assert!(!triggers_on_edit(&json!({"action":"record_edited","before_value":[],"after_value":[other]}), "fldGate"));
+        assert!(!triggers_on_edit(&json!({"before_value":before,"after_value":[one]}), "fldGate"));
+        assert!(!triggers_on_edit(&json!({"action":"record_added","before_value":[],"after_value":[one]}), "fldGate"));
+        assert!(!triggers_on_edit(&json!({"after_value":[one]}), "fldGate"));
+        assert!(triggers_on_edit(&json!({"action":"record_edited","before_value":[],"after_value":[one]}), "fldGate"));
+        assert!(!triggers_on_edit(&f(json!("1")), "fldOther"));
+        assert!(!is_trigger_text_field(&json!({"type":1,"ui_type":"Barcode"})));
+        assert!(is_trigger_text_field(&json!({"type":1,"ui_type":"Text"})));
+    }
+    #[test]
+    fn trigger_reads_fixed_values_and_ignores_old_mappings() {
+        use crate::modules::light::BaseSyncConfig;
+        let b = BaseSyncConfig {
+            device_field_id: "fldD".into(), device_field_name: "目标设备".into(),
+            cmd_field_id: "fldC".into(), cmd_field_name: "动作".into(),
+            duration_field_id: "fldT".into(), duration_field_name: "秒数".into(),
+            trigger_field_id: "fldGate".into(), trigger_field_name: "执行".into(),
+            ..Default::default()
+        };
+        let mut row = json!({"执行":[{"type":"text","text":"1"}],"目标设备":"旧灯","动作":"熄灭","秒数":50,"设备名":[{"text":"灯甲"}],"指令":"第2曲","持续时间":15});
+        assert_eq!(trigger_row_values(&b, &row), Some(("灯甲".into(), "第2曲".into(), "15".into())));
+        row["持续时间"] = json!(15.0);
+        assert_eq!(trigger_row_values(&b, &row).unwrap().2, "15");
+        row["持续时间"] = json!(0);
+        assert_eq!(trigger_row_values(&b, &row).unwrap().2, "0");
+        row["执行"] = json!("0");
+        assert!(trigger_row_values(&b, &row).is_none());
+        assert!(trigger_row_values(&b, &json!({"执行":"1","目标设备":"旧灯","动作":"熄灭"})).is_none());
+    }
+
+    #[test]
+    fn only_an_independent_text_trigger_requires_manual_binding() {
+        let mut fields = vec![
+            json!({"field_name":"执行","field_id":"fldGate","type":1,"ui_type":"Text"}),
+            json!({"field_name":"设备名","field_id":"dev","type":1,"ui_type":"Text"}),
+            json!({"field_name":"指令","field_id":"cmd","type":3}),
+            json!({"field_name":"持续时间","field_id":"dur","type":2,"ui_type":"Number"}),
+        ];
+        assert_eq!(validate_trigger_columns(&fields, "执行", "").unwrap(), "fldGate");
+        assert!(validate_trigger_columns(&fields, "执行", "old_id").is_err());
+        assert!(validate_trigger_columns(&fields, "设备名", "dev").is_err());
+        fields[2]["type"] = json!(1);
+        assert!(validate_trigger_columns(&fields, "执行", "fldGate").is_ok());
+        fields[3]["type"] = json!(1);
+        assert!(validate_trigger_columns(&fields, "执行", "fldGate").unwrap_err().contains("数字"));
+        fields.pop();
+        assert!(validate_trigger_columns(&fields, "执行", "fldGate").unwrap_err().contains("持续时间"));
+    }
+    #[test]
     fn parse_duration_secs_rules() {
         assert_eq!(parse_duration_secs("10"), Some(10));
         assert_eq!(parse_duration_secs("  30 "), Some(30));
@@ -1783,66 +1308,6 @@ mod tests {
         assert_eq!(parse_duration_secs("abc"), None);
         assert_eq!(parse_duration_secs("12.5"), None);
         assert_eq!(parse_duration_secs("5000"), Some(3600));
-    }
-
-    #[test]
-    fn event_value_text_maps_option_and_unwraps_text_json() {
-        let mut options = HashMap::new();
-        options.insert("optmWu9VaK".to_string(), "慢闪".to_string());
-        let meta = FieldMeta { options };
-        // 单选 option id → 选项文案
-        assert_eq!(event_value_text(&json!("optmWu9VaK"), Some(&meta)), "慢闪");
-        // 未登记的 option id 原样保留
-        assert_eq!(
-            event_value_text(&json!("optUnknown"), Some(&meta)),
-            "optUnknown"
-        );
-        // 内嵌 JSON 文本数组
-        assert_eq!(
-            event_value_text(
-                &json!("[{\"type\":\"text\",\"text\":\"航线1\"}]"),
-                Some(&meta)
-            ),
-            "航线1"
-        );
-        // 数字字符串 / 空 / null
-        assert_eq!(event_value_text(&json!("8"), Some(&meta)), "8");
-        assert_eq!(event_value_text(&json!(""), Some(&meta)), "");
-        assert_eq!(event_value_text(&Value::Null, Some(&meta)), "");
-    }
-
-    #[test]
-    fn event_binding_is_built_from_remote_fields_without_local_document() {
-        let fields = json!([
-            {"field_id":"fldDevice","field_name":"设备名","options":[{"id":"optDev","name":"报警灯 5楼"}]},
-            {"field_id":"fldCommand","field_name":"指令","options":[{"id":"optOff","name":"熄灭"}]},
-            {"field_id":"fldDuration","field_name":"持续时间","options":null}
-        ]);
-        let binding = event_binding_from_fields(
-            "cli_event",
-            "cred_event",
-            "base_event",
-            "tbl_event",
-            fields.as_array().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(binding.app_id, "cli_event");
-        assert_eq!(binding.credential, "cred_event");
-        assert_eq!(binding.device_field_id, "fldDevice");
-        assert_eq!(binding.cmd_field_id, "fldCommand");
-        assert_eq!(binding.duration_field_id, "fldDuration");
-        assert_eq!(binding.field_options["fldDevice"]["optDev"], "报警灯 5楼");
-        assert_eq!(binding.field_options["fldCommand"]["optOff"], "熄灭");
-
-        let missing_command = json!([{"field_id":"fldDevice","field_name":"设备名"}]);
-        assert!(event_binding_from_fields(
-            "cli_event",
-            "cred_event",
-            "base_event",
-            "tbl_event",
-            missing_command.as_array().unwrap(),
-        )
-        .is_err());
     }
 
     #[test]
@@ -1855,47 +1320,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_event_option_requires_refresh() {
-        let actions = json!([{
-            "after_value": [
-                { "field_id": "fldDevice", "field_value": "optNewDevice" },
-                { "field_id": "fldCommand", "field_value": "optOff" }
-            ]
-        }]);
-        let actions = actions.as_array().unwrap();
-        let mut meta = HashMap::new();
-        meta.insert(
-            "fldDevice".to_string(),
-            FieldMeta {
-                options: HashMap::new(),
-            },
-        );
-        meta.insert(
-            "fldCommand".to_string(),
-            FieldMeta {
-                options: HashMap::from([("optOff".to_string(), "熄灭".to_string())]),
-            },
-        );
-        assert!(event_options_need_refresh(
-            actions,
-            "fldDevice",
-            "fldCommand",
-            &meta
-        ));
-
-        meta.get_mut("fldDevice")
-            .unwrap()
-            .options
-            .insert("optNewDevice".to_string(), "1楼".to_string());
-        assert!(!event_options_need_refresh(
-            actions,
-            "fldDevice",
-            "fldCommand",
-            &meta
-        ));
-    }
-
-    #[test]
     fn index_value_list_keys_by_field_id() {
         let arr = json!([
             { "field_id": "fldA", "field_value": "optX" },
@@ -1905,45 +1329,6 @@ mod tests {
         assert_eq!(map.get("fldA").unwrap(), &json!("optX"));
         assert!(map.contains_key("fldB"));
         assert!(!map.contains_key("fldC"));
-    }
-
-    #[test]
-    fn changed_fields_detects_add_remove_and_value_change() {
-        let before = index_value_list(&json!([
-            { "field_id": "fldCmd", "field_value": "optA" },
-            { "field_id": "fldDel", "field_value": "x" },
-            { "field_id": "fldSame", "field_value": "7" }
-        ]));
-        let after = index_value_list(&json!([
-            { "field_id": "fldCmd", "field_value": "optB" },
-            { "field_id": "fldDur", "field_value": "8" },
-            { "field_id": "fldSame", "field_value": "7" }
-        ]));
-        let changed = changed_fields(&after, &before);
-        assert!(changed.contains("fldCmd")); // 值变化
-        assert!(changed.contains("fldDur")); // 新增
-        assert!(changed.contains("fldDel")); // 删除
-        assert!(!changed.contains("fldSame")); // 未变
-    }
-
-    #[test]
-    fn cmd_labels_cover_actions_and_tracks() {
-        let labels = cmd_labels();
-        for want in ["爆闪", "慢闪", "常亮", "熄灭", "停止", "暂停", "继续播放"] {
-            assert!(labels.contains(&want.to_string()), "缺少动作选项 {want}");
-        }
-        // 曲目切换不同步到指令选项。
-        assert!(!labels.contains(&"下一首".to_string()));
-        assert!(!labels.contains(&"上一首".to_string()));
-        for n in 1..=7u32 {
-            assert!(labels.contains(&format!("第{n}曲")));
-        }
-        assert!(!labels.contains(&"第8曲".to_string()));
-        // 「第n曲」含阿拉伯数字，Base 联动解析曲目号应能命中。
-        assert_eq!(
-            crate::modules::light::resolve_base_cmd("第1曲"),
-            Some(("loop_track", vec![1]))
-        );
     }
 
     #[test]

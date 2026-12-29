@@ -167,7 +167,7 @@ impl LightDevice {
 }
 
 /// 多维表格选项字段同步配置：把设备列表全量对齐到指定选项字段的选项清单。
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 pub struct BaseSyncConfig {
     /// 是否启用设备变化自动同步。
     #[serde(default)]
@@ -211,6 +211,11 @@ pub struct BaseSyncConfig {
     /// 持续时间字段名（回显用）。
     #[serde(default)]
     pub duration_field_name: String,
+    /// Only a transition of this bound text field to exactly "1" dispatches a row.
+    #[serde(default)]
+    pub trigger_field_id: String,
+    #[serde(default)]
+    pub trigger_field_name: String,
     /// 本地选项缓存：field_id -> (option id -> 选项文案)。事件体单选回传的是 option id，
     /// 事件解析直接用这份缓存映射文案，不再回查多维表格字段清单。
     #[serde(default)]
@@ -325,7 +330,7 @@ pub struct LightConfig {
     /// 当前页面正在编辑的多维表格配置。
     #[serde(default)]
     pub base_sync: BaseSyncConfig,
-    /// 已保存的全部多维表格绑定：不同凭证、文档、数据表可同时生效，数量不限。
+    /// 唯一显式保存的运行绑定；向量仅用于兼容磁盘上的历史配置格式。
     #[serde(default)]
     pub documents: Vec<BaseSyncConfig>,
     /// 多维表格区域判定联动配置。
@@ -390,20 +395,13 @@ fn migrate(v: &Value) -> LightConfig {
             .unwrap_or_else(|| serde_json::json!({})),
     )
     .unwrap_or_default();
-    let mut documents: Vec<BaseSyncConfig> = serde_json::from_value(
+    let documents: Vec<BaseSyncConfig> = serde_json::from_value(
         v.get("documents")
             .cloned()
             .unwrap_or_else(|| serde_json::json!([])),
     )
     .unwrap_or_default();
-    // 旧版本只有一次初始化迁移：把原同步表单登记为独立绑定；此后运行逻辑不再读取 base_sync。
-    if documents.is_empty()
-        && !base_sync.credential.trim().is_empty()
-        && !base_sync.app_token.trim().is_empty()
-        && !base_sync.table_id.trim().is_empty()
-    {
-        documents.push(base_sync.clone());
-    }
+    // 历史文件只有表单草稿时保持未启用，不自动把草稿当成运行绑定。
 
     if let Some(arr) = v.get("devices").and_then(|x| x.as_array()) {
         let devices: Vec<LightDevice> = arr
@@ -461,8 +459,17 @@ fn migrate(v: &Value) -> LightConfig {
     LightConfig::with_default_device()
 }
 
+fn light_config_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
 pub fn load_config() -> LightConfig {
-    let Ok(text) = std::fs::read_to_string(config_path()) else {
+    let text = {
+        let _guard = light_config_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::read_to_string(config_path())
+    };
+    let Ok(text) = text else {
         return first_run_config();
     };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -492,9 +499,29 @@ pub fn load_config() -> LightConfig {
 }
 
 pub fn save_config(cfg: &LightConfig) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    std::fs::write(config_path(), text).map_err(|e| format!("写入配置失败：{e}"))?;
-    let _ = crate::credentials::restrict(&config_path());
+    write_light_config(cfg, false)
+}
+
+pub(crate) fn save_base_binding(cfg: &LightConfig) -> Result<(), String> {
+    if active_base_binding(cfg).is_none() {
+        return Err("没有可保存的唯一灯控绑定".into());
+    }
+    write_light_config(cfg, true)
+}
+
+fn write_light_config(cfg: &LightConfig, replace_binding: bool) -> Result<(), String> {
+    let _guard = light_config_lock().lock().map_err(|_| "灯控配置锁不可用")?;
+    let path = config_path();
+    let mut out = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    if !replace_binding {
+        // 设备改动、缓存刷新和草稿保存不能拿较早读取的配置恢复旧绑定。
+        let current = std::fs::read_to_string(&path).ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        out["documents"] = current.and_then(|v| v.get("documents").cloned()).unwrap_or_else(|| json!([]));
+    }
+    let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| format!("写入配置失败：{e}"))?;
+    let _ = crate::credentials::restrict(&path);
     Ok(())
 }
 
@@ -1202,6 +1229,60 @@ fn log_entry(v: &Value) {
         // 一次写完一整行：批量下发是并发写同一文件，分多次写会把行拆散、互相穿插。
         let line = format!("{}\n", v);
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// 推送单独分页，游标是下一页在追加日志中的结束字节位置；新推送不会挤动旧页。
+pub fn push_log_page(limit: usize, before: Option<usize>) -> (Vec<Value>, Option<usize>) {
+    let Ok(text) = std::fs::read_to_string(log_path()) else {
+        return (Vec::new(), None);
+    };
+    read_push_log_page(&text, limit, before)
+}
+
+fn read_push_log_page(text: &str, limit: usize, before: Option<usize>) -> (Vec<Value>, Option<usize>) {
+    let committed_end = text.rfind('\n').map_or(0, |last| last + 1);
+    let mut pos = before.unwrap_or(committed_end).min(committed_end);
+    if pos > 0 && text.as_bytes()[pos - 1] != b'\n' {
+        return (Vec::new(), None);
+    }
+    let mut items = Vec::new();
+    let mut next_before = None;
+    for line in text[..pos].split_inclusive('\n').rev() {
+        let end = pos;
+        pos -= line.len();
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if value["kind"] == "push" {
+                if items.len() == limit {
+                    next_before = Some(end);
+                    break;
+                }
+                items.push(value);
+            }
+        }
+    }
+    (items, next_before)
+}
+
+#[cfg(test)]
+mod push_log_tests {
+    use super::{json, read_push_log_page};
+
+    #[test]
+    fn pages_include_unbound_events_and_retries_even_when_new_events_arrive() {
+        let mut text = String::new();
+        let unbound = json!({"kind":"push","base_type":"多维表格（未绑定）","raw_payload":"原始报文"});
+        let retry = json!({"kind":"push","payload":{"header":{"event_id":"evt_test"}}});
+        for entry in [unbound.clone(), retry.clone(), json!({"kind":"cmd"}), retry.clone()] {
+            text.push_str(&format!("{entry}\n"));
+        }
+        let (latest, before) = read_push_log_page(&text, 2, None);
+        assert_eq!(latest, vec![retry.clone(), retry]);
+        assert!(before.is_some());
+        text.push_str("{\"kind\":\"push\",\"note\":\"new\"}\n");
+        let (older, end) = read_push_log_page(&text, 2, before);
+        assert_eq!(older, vec![unbound]);
+        assert!(end.is_none());
     }
 }
 
@@ -2735,14 +2816,17 @@ mod migrate_tests {
     }
 
     #[test]
-    fn document_binding_ignores_app_id_and_prefers_complete_fields() {
+    fn document_binding_requires_trigger_and_matches_event_app_and_table() {
         let binding = BaseSyncConfig {
-            app_id: String::new(),
+            app_id: "cli_test_app".into(),
             credential: "deleted-old-credential".into(),
             app_token: "base_token".into(),
             table_id: "tbl_test".into(),
             device_field_id: "fldDevice".into(),
             cmd_field_id: "fldCommand".into(),
+            duration_field_id: "fldDuration".into(),
+            trigger_field_id: "fldTrigger".into(),
+            trigger_field_name: "执行开关".into(),
             ..Default::default()
         };
         assert!(document_matches(&binding, "base_token", "tbl_test"));
@@ -2754,14 +2838,29 @@ mod migrate_tests {
             table_id: "tbl_test".into(),
             ..Default::default()
         };
-        let cfg = LightConfig {
-            documents: vec![incomplete_new, binding],
+        let mut cfg = LightConfig {
+            base_sync: incomplete_new.clone(),
+            documents: vec![binding.clone()],
             ..Default::default()
         };
-        let selected = select_event_binding(&cfg, "base_token", "tbl_test").unwrap();
+        assert!(select_event_binding(&cfg, "cli_new_app", "base_token", "tbl_test").is_none());
+        assert!(select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_other").is_none());
+        let selected = select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_test").unwrap();
+        assert_eq!(selected.trigger_field_id, "fldTrigger");
         assert_eq!(selected.device_field_id, "fldDevice");
         assert_eq!(selected.cmd_field_id, "fldCommand");
         assert_eq!(selected.credential, "deleted-old-credential");
+
+        // A legacy file can have more than one saved target, with no reliable last-save marker.
+        let newer = BaseSyncConfig { table_id: "tbl_new".into(), trigger_field_id: "fldNew".into(), ..binding.clone() };
+        cfg.documents.push(newer.clone());
+        assert!(select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_test").is_none());
+        assert!(select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_new").is_none());
+        cfg.documents = vec![newer];
+        assert!(select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_test").is_none());
+        assert_eq!(select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_new").unwrap().trigger_field_id, "fldNew");
+        cfg.documents = vec![BaseSyncConfig { trigger_field_id: String::new(), ..binding }];
+        assert!(select_event_binding(&cfg, "cli_test_app", "base_token", "tbl_test").is_none());
     }
 }
 
@@ -2950,10 +3049,6 @@ fn match_action(text: &str) -> Option<&'static str> {
 
 // ---------------- 多维表格记录变更驱动 ----------------
 
-fn field_ready(id: &str, name: &str) -> bool {
-    !id.trim().is_empty() || !name.trim().is_empty()
-}
-
 pub fn credential_app_id(cred: &str) -> Option<String> {
     crate::credentials::saved_brief()
         .into_iter()
@@ -2961,14 +3056,11 @@ pub fn credential_app_id(cred: &str) -> Option<String> {
         .map(|x| x.2)
 }
 
-fn binding_fields_ready(b: &BaseSyncConfig) -> bool {
-    !b.device_field_id.trim().is_empty() && !b.cmd_field_id.trim().is_empty()
-}
-
-/// 每行上一次下发的状态快照：device_id -> `toggle|action|params|dur`，状态没变就不重复下发。
-pub fn base_state() -> &'static Mutex<HashMap<String, String>> {
-    static C: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
+pub(crate) fn binding_fields_ready(b: &BaseSyncConfig) -> bool {
+    use crate::modules::light_base_sync::{COMMAND_COLUMN, DEVICE_COLUMN, DURATION_COLUMN};
+    let trigger = b.trigger_field_name.trim();
+    !b.trigger_field_id.trim().is_empty() && !trigger.is_empty()
+        && ![DEVICE_COLUMN, COMMAND_COLUMN, DURATION_COLUMN].contains(&trigger)
 }
 
 /// 设备 → 到期自动关闭任务句柄：重新开启或手动关闭时取消旧计时。
@@ -3206,8 +3298,7 @@ fn operator_text(operator: &Value) -> String {
         .to_string()
 }
 
-/// 文档是否属于某条推送：只核对真实 obj_token / Wiki token 和数据表。
-/// 绑定上的 App ID、旧凭证 ID、启用状态和创建先后均不参与拦截。
+/// 核对推送所属的多维表格（或对应 Wiki 节点）和数据表。App ID 由下发入口另行核对。
 fn document_matches(b: &BaseSyncConfig, file_token: &str, table_id: &str) -> bool {
     if b.app_token.trim().is_empty()
         || b.table_id.trim().is_empty()
@@ -3224,21 +3315,25 @@ fn all_documents(cfg: &LightConfig) -> Vec<&BaseSyncConfig> {
     cfg.documents.iter().collect()
 }
 
+/// 自动下发只使用唯一已确认的绑定。旧文件若有多个绑定，无法判断最后保存的是哪个，
+/// 必须由用户重新保存；不按事件内容从历史配置中挑一个，也不回退到草稿。
+pub(crate) fn active_base_binding(cfg: &LightConfig) -> Option<&BaseSyncConfig> {
+    let [b] = cfg.documents.as_slice() else { return None; };
+    (!b.app_id.trim().is_empty() && !b.app_token.trim().is_empty() && !b.table_id.trim().is_empty()
+        && binding_fields_ready(b)).then_some(b)
+}
+
 fn select_event_binding(
     cfg: &LightConfig,
+    app_id: &str,
     file_token: &str,
     table_id: &str,
 ) -> Option<BaseSyncConfig> {
-    all_documents(cfg)
-        .into_iter()
-        .filter(|b| document_matches(b, file_token, table_id))
-        .min_by_key(|b| if binding_fields_ready(b) { 0 } else { 1 })
-        .cloned()
+    let b = active_base_binding(cfg)?;
+    (b.app_id == app_id && document_matches(b, file_token, table_id)).then(|| b.clone())
 }
 
-/// Base 记录变更事件：来源 App ID 存在于当前客户端凭证库即可进入处理。
-/// 本地完整绑定仅作接口失败时的离线回退；无论字段由哪个客户端同步，
-/// 都优先按本次事件的 App ID、文档和数据表动态解析字段，不以本地绑定作为前置条件。
+/// 仅使用该应用、文档与表已确认保存的映射；不从未配置的同名列推断设备动作。
 pub fn on_base_record(app_id: &str, payload: &Value) {
     let app_id = app_id.trim();
     if app_id.is_empty()
@@ -3252,33 +3347,13 @@ pub fn on_base_record(app_id: &str, payload: &Value) {
     let ev = payload.get("event").cloned().unwrap_or(Value::Null);
     let file_token = ev.get("file_token").and_then(|v| v.as_str()).unwrap_or("");
     let table_id = ev.get("table_id").and_then(|v| v.as_str()).unwrap_or("");
-    let binding =
-        select_event_binding(&cfg, file_token, table_id).unwrap_or_else(|| BaseSyncConfig {
-            app_id: app_id.to_string(),
-            app_token: file_token.to_string(),
-            table_id: table_id.to_string(),
-            ..Default::default()
-        });
+    let Some(binding) = select_event_binding(&cfg, app_id, file_token, table_id) else { return; };
     let event_app_id = app_id.to_string();
-
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let payload = payload.clone();
         handle.spawn(async move {
-            let binding = match crate::modules::light_base_sync::resolve_event_binding(
-                &event_app_id,
-                &payload,
-            )
-            .await
-            {
-                Ok(resolved) => resolved,
-                Err(_) if binding_fields_ready(&binding) => binding,
-                Err(error) => {
-                    log_base("", "", "事件处理失败", &error, "", "", &binding);
-                    return;
-                }
-            };
             if let Err(error) =
-                crate::modules::light_base_sync::apply_base_event(&cfg, &binding, &payload).await
+                crate::modules::light_base_sync::apply_base_event(&binding, &payload, &event_app_id).await
             {
                 log_base("", "", "事件处理失败", &error, "", "", &binding);
             }
